@@ -1,0 +1,30 @@
+project Grumpydove is
+
+   for Languages use ("Ada", "C++");
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("grumpydove.adb");
+
+   Qt_Include := "/usr/include/x86_64-linux-gnu/qt6";
+
+   package Compiler is
+      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnatwa");
+      for Default_Switches ("C++") use
+        ("-O2", "-g", "-std=c++17", "-fPIC",
+         "-I" & Qt_Include,
+         "-I" & Qt_Include & "/QtCore",
+         "-I" & Qt_Include & "/QtGui",
+         "-I" & Qt_Include & "/QtWidgets");
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-E");
+   end Binder;
+
+   package Linker is
+      for Default_Switches ("Ada") use
+        ("-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++");
+   end Linker;
+
+end Grumpydove;

@@ -1,0 +1,66 @@
+with Interfaces.C; use Interfaces.C;
+with Interfaces.C.Strings;
+with System;
+
+package Qt_Bridge is
+
+   type Folder_Fn is access function
+     (Index : int; Depth : out int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
+   type Open_Fn is access function (Folder : int; Total_K : out long) return int
+   with Convention => C;
+
+   type Cell_Fn is access function
+     (Folder, Row, Column : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
+   type Body_Fn is access function
+     (Folder, Row : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
+   type Sort_Fn is access procedure (Folder, Column, Descending : int)
+   with Convention => C;
+
+   type Read_Fn is access procedure (Folder, Row, Read : int)
+   with Convention => C;
+
+   type Set_Fn is access procedure (Folder, Row, Value : int)
+   with Convention => C;
+
+   type Move_Fn is access function (Folder, Id, Target : int) return int
+   with Convention => C;
+
+   type Commit_Fn is access procedure (Folder : int)
+   with Convention => C;
+
+   type Empty_Fn is access function (Folder : int) return int
+   with Convention => C;
+
+   type Log_Fn is access procedure (Line : Interfaces.C.Strings.chars_ptr)
+   with Convention => C;
+
+   type Id_Of_Fn is access function (Folder, Row : int) return int
+   with Convention => C;
+
+   type Row_Of_Fn is access function (Folder, Id : int) return int
+   with Convention => C;
+
+   function Run
+     (Folder    : Folder_Fn;
+      Open      : Open_Fn;
+      Cell      : Cell_Fn;
+      Message   : Body_Fn;
+      Sort      : Sort_Fn;
+      Mark_Read : Read_Fn;
+      Id_Of     : Id_Of_Fn;
+      Row_Of    : Row_Of_Fn;
+      Move      : Move_Fn;
+      Commit    : Commit_Fn;
+      Empty     : Empty_Fn;
+      Log       : Log_Fn;
+      Priority  : Set_Fn;
+      Label     : Set_Fn) return int
+   with Import, Convention => C, External_Name => "gd_run";
+
+end Qt_Bridge;
