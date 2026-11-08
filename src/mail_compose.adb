@@ -1,0 +1,663 @@
+with Ada.Calendar;
+with Ada.Calendar.Formatting;
+with Ada.Calendar.Time_Zones;
+with Ada.Characters.Handling; use Ada.Characters.Handling;
+with Ada.Containers.Indefinite_Vectors;
+with Ada.Directories;
+with Ada.Strings.Fixed;
+with GNAT.OS_Lib;
+with Interfaces.C; use Interfaces.C;
+with Interfaces.C.Strings;
+with System;
+
+with Mail_Header;
+with Mail_Mime;
+with Mail_Text;
+
+package body Mail_Compose is
+
+   use Ada.Strings.Fixed;
+   package CS renames Interfaces.C.Strings;
+   package String_Vectors is new Ada.Containers.Indefinite_Vectors
+     (Positive, String);
+
+   LF : constant Character := Character'Val (10);
+   CR : constant Character := Character'Val (13);
+
+   Longest_Attachment : constant := 64 * 1024 * 1024;
+   Draft_Attached     : constant String := "X-GrumpyDove-Attached";
+
+   function Protect
+     (Data       : System.Address; Len : int; Mode : int;
+      Recipients : char_array; Signer : char_array;
+      Output     : out CS.chars_ptr; Output_Len : out int;
+      Micalg     : System.Address; Micalg_Cap : int;
+      Status     : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_pgp_protect";
+
+   procedure Free_Output (P : CS.chars_ptr)
+   with Import, Convention => C, External_Name => "gd_pgp_free";
+
+   Counter : Natural := 0;
+
+   function Trim (S : String) return String is
+     (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
+
+   function Is_Ascii (S : String) return Boolean is
+     (for all C of S => Character'Pos (C) < 128);
+
+   Alphabet : constant String :=
+     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+   function Base64 (S : String; Wrap : Boolean) return String is
+      Result : Unbounded_String;
+      Col    : Natural := 0;
+      I      : Natural := S'First;
+
+      function B (K : Natural) return Natural is
+        (if K <= S'Last then Character'Pos (S (K)) else 0);
+   begin
+      while I <= S'Last loop
+         declare
+            N : constant Natural := B (I) * 65_536 + B (I + 1) * 256 + B (I + 2);
+         begin
+            Append (Result, Alphabet (N / 262_144 + 1));
+            Append (Result, Alphabet (N / 4_096 mod 64 + 1));
+            Append (Result,
+                    (if I + 1 <= S'Last then Alphabet (N / 64 mod 64 + 1)
+                     else '='));
+            Append (Result,
+                    (if I + 2 <= S'Last then Alphabet (N mod 64 + 1) else '='));
+         end;
+         I := I + 3;
+         Col := Col + 4;
+         if Wrap and then Col >= 76 then
+            Append (Result, LF);
+            Col := 0;
+         end if;
+      end loop;
+      if Wrap and then Col > 0 then
+         Append (Result, LF);
+      end if;
+      return To_String (Result);
+   end Base64;
+
+   --  RFC 2047, split on UTF-8 boundaries so that each word stays short.
+   function Encoded (S : String) return String is
+      Result : Unbounded_String;
+      I      : Natural := S'First;
+   begin
+      if Is_Ascii (S) then
+         return S;
+      end if;
+      while I <= S'Last loop
+         declare
+            J : Natural := Natural'Min (I + 44, S'Last);
+         begin
+            while J < S'Last
+              and then Character'Pos (S (J + 1)) in 16#80# .. 16#BF#
+            loop
+               J := J + 1;
+            end loop;
+            if Length (Result) > 0 then
+               Append (Result, LF & " ");
+            end if;
+            Append (Result, "=?UTF-8?B?" & Base64 (S (I .. J), False) & "?=");
+            I := J + 1;
+         end;
+      end loop;
+      return To_String (Result);
+   end Encoded;
+
+   Hex_Digits : constant String := "0123456789ABCDEF";
+
+   function Hex (N : Natural) return Character is (Hex_Digits (N + 1));
+
+   function Quoted_Printable (S : String) return String is
+      Result : Unbounded_String;
+      Col    : Natural := 0;
+
+      procedure Emit (T : String) is
+      begin
+         if Col + T'Length > 75 then
+            Append (Result, "=" & LF);
+            Col := 0;
+         end if;
+         Append (Result, T);
+         Col := Col + T'Length;
+      end Emit;
+   begin
+      for I in S'Range loop
+         declare
+            C : constant Character := S (I);
+            P : constant Natural := Character'Pos (C);
+            At_End : constant Boolean := I = S'Last or else S (I + 1) = LF;
+         begin
+            if C = LF then
+               Append (Result, LF);
+               Col := 0;
+            elsif C = '=' or else P > 126 or else P < 32
+              or else (C = ' ' and then At_End)
+            then
+               Emit ("=" & Hex (P / 16) & Hex (P mod 16));
+            else
+               Emit ([1 => C]);
+            end if;
+         end;
+      end loop;
+      return To_String (Result);
+   end Quoted_Printable;
+
+   function Without_CR (S : String) return String is
+      Result : Unbounded_String;
+   begin
+      for C of S loop
+         if C /= CR then
+            Append (Result, C);
+         end if;
+      end loop;
+      return To_String (Result);
+   end Without_CR;
+
+   function Plain_Encoding_Needed (S : String) return Boolean is
+      Col : Natural := 0;
+   begin
+      for C of S loop
+         if Character'Pos (C) > 126 then
+            return True;
+         end if;
+         Col := (if C = LF then 0 else Col + 1);
+         if Col > 76 then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Plain_Encoding_Needed;
+
+   --  The comma-separated elements of an address line, commas inside quotes
+   --  or angle brackets kept.
+   function Split_List (S : String) return String_Vectors.Vector is
+      Result : String_Vectors.Vector;
+      Start  : Natural := S'First;
+      Quote  : Boolean := False;
+      Angle  : Boolean := False;
+   begin
+      for I in S'Range loop
+         case S (I) is
+            when '"' => Quote := not Quote;
+            when '<' => Angle := True;
+            when '>' => Angle := False;
+            when ',' =>
+               if not Quote and then not Angle then
+                  if Trim (S (Start .. I - 1)) /= "" then
+                     Result.Append (Trim (S (Start .. I - 1)));
+                  end if;
+                  Start := I + 1;
+               end if;
+            when others => null;
+         end case;
+      end loop;
+      if Start <= S'Last and then Trim (S (Start .. S'Last)) /= "" then
+         Result.Append (Trim (S (Start .. S'Last)));
+      end if;
+      return Result;
+   end Split_List;
+
+   function Address_Of (Item : String) return String is
+      First : Positive;
+      Last  : Natural;
+   begin
+      Mail_Text.Address (Item, First, Last);
+      return (if Last = 0 then "" else Item (First .. Last));
+   end Address_Of;
+
+   function Encoded_Address (Item : String) return String is
+      Angle : constant Natural := Index (Item, "<");
+   begin
+      if Angle = 0 or else Is_Ascii (Item) then
+         return Item;
+      end if;
+      return Encoded (Trim (Item (Item'First .. Angle - 1))) & " "
+        & Item (Angle .. Item'Last);
+   end Encoded_Address;
+
+   function Address_Line (Name, Value : String) return String is
+      Items  : constant String_Vectors.Vector := Split_List (Value);
+      Result : Unbounded_String := To_Unbounded_String (Name & ": ");
+      First  : Boolean := True;
+   begin
+      for Item of Items loop
+         if not First then
+            Append (Result, "," & LF & " ");
+         end if;
+         Append (Result, Encoded_Address (Item));
+         First := False;
+      end loop;
+      return To_String (Result) & LF;
+   end Address_Line;
+
+   function Image_2 (N : Natural) return String is
+      S : constant String := Trim (Natural'Image (100 + N));
+   begin
+      return S (S'Last - 1 .. S'Last);
+   end Image_2;
+
+   function Date_Now return String is
+      use Ada.Calendar;
+      use Ada.Calendar.Formatting;
+      use type Time_Zones.Time_Offset;
+      Now    : constant Time := Clock;
+      Offset : constant Time_Zones.Time_Offset :=
+        Time_Zones.UTC_Time_Offset (Now);
+      Abs_M  : constant Natural := Natural (abs Offset);
+      Names  : constant array (Day_Name) of String (1 .. 3) :=
+        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+      Months : constant String := "JanFebMarAprMayJunJulAugSepOctNovDec";
+      M      : constant Month_Number :=
+        Formatting.Month (Now, Time_Zone => Offset);
+   begin
+      return Names (Day_Of_Week (Now)) & ", "
+        & Trim (Day_Number'Image (Formatting.Day (Now, Time_Zone => Offset)))
+        & " " & Months (3 * M - 2 .. 3 * M) & " "
+        & Trim (Year_Number'Image (Formatting.Year (Now, Time_Zone => Offset)))
+        & " " & Image_2 (Natural (Formatting.Hour (Now, Time_Zone => Offset)))
+        & ":" & Image_2 (Natural (Formatting.Minute (Now, Time_Zone => Offset)))
+        & ":" & Image_2 (Natural (Formatting.Second (Now)))
+        & " " & (if Offset < 0 then "-" else "+")
+        & Image_2 (Abs_M / 60) & Image_2 (Abs_M mod 60);
+   end Date_Now;
+
+   function Unique return String is
+      use Ada.Calendar;
+      Seconds : constant Duration :=
+        Clock - Time_Of (2000, 1, 1, 0.0);
+   begin
+      Counter := Counter + 1;
+      return Trim (Long_Long_Integer'Image (Long_Long_Integer (Seconds)))
+        & "." & Trim (Integer'Image (GNAT.OS_Lib.Pid_To_Integer
+                                       (GNAT.OS_Lib.Current_Process_Id)))
+        & "." & Trim (Natural'Image (Counter));
+   end Unique;
+
+   function Message_Id (From : String) return String is
+      Addr : constant String := Address_Of (From);
+      At_S : constant Natural := Index (Addr, "@");
+   begin
+      return "<" & Unique & ".grumpydove@"
+        & (if At_S = 0 then "localhost" else Addr (At_S + 1 .. Addr'Last))
+        & ">";
+   end Message_Id;
+
+   function Read_File (Path : String; Error : in out Unbounded_String)
+      return String
+   is
+      use GNAT.OS_Lib;
+      use type Ada.Directories.File_Size;
+   begin
+      if not Is_Regular_File (Path) then
+         Error := To_Unbounded_String ("Cannot attach, no such file: " & Path);
+         return "";
+      end if;
+      if Ada.Directories.Size (Path) > Longest_Attachment then
+         Error := To_Unbounded_String ("Attachment too large: " & Path);
+         return "";
+      end if;
+      declare
+         Fd   : constant File_Descriptor := Open_Read (Path, Binary);
+         Size : constant Natural := Natural (Ada.Directories.Size (Path));
+         type Text_Access is access String;
+         Data : constant Text_Access := new String (1 .. Size);
+         Got  : Natural := 0;
+         N    : Integer;
+      begin
+         if Fd = Invalid_FD then
+            Error := To_Unbounded_String ("Cannot read " & Path);
+            return "";
+         end if;
+         while Got < Size loop
+            N := Read (Fd, Data (Got + 1)'Address, Size - Got);
+            exit when N <= 0;
+            Got := Got + N;
+         end loop;
+         Close (Fd);
+         return Data (1 .. Got);
+      end;
+   end Read_File;
+
+   function Type_Of (Name : String) return String is
+      Low : constant String := To_Lower (Name);
+
+      function Ends (Tail : String) return Boolean is
+        (Low'Length >= Tail'Length
+         and then Low (Low'Last - Tail'Length + 1 .. Low'Last) = Tail);
+   begin
+      return (if Ends (".txt") then "text/plain"
+              elsif Ends (".pdf") then "application/pdf"
+              elsif Ends (".png") then "image/png"
+              elsif Ends (".jpg") or else Ends (".jpeg") then "image/jpeg"
+              elsif Ends (".gif") then "image/gif"
+              elsif Ends (".zip") then "application/zip"
+              elsif Ends (".asc") then "application/pgp-keys"
+              else "application/octet-stream");
+   end Type_Of;
+
+   function Simple (Path : String) return String is
+   begin
+      for I in reverse Path'Range loop
+         if Path (I) = '/' then
+            return Path (I + 1 .. Path'Last);
+         end if;
+      end loop;
+      return Path;
+   end Simple;
+
+   type Parsed_Sheet is record
+      To, From, Subject, Cc, Bcc, Attached, Text : Unbounded_String;
+   end record;
+
+   function Parse (Sheet : String) return Parsed_Sheet is
+      S : constant String := Without_CR (Sheet);
+      R : Parsed_Sheet;
+      I : Natural := S'First;
+   begin
+      while I <= S'Last loop
+         declare
+            J : Natural := I;
+         begin
+            while J <= S'Last and then S (J) /= LF loop
+               J := J + 1;
+            end loop;
+            declare
+               Line  : constant String := S (I .. J - 1);
+               Colon : constant Natural := Index (Line, ":");
+            begin
+               if Trim (Line) = "" then
+                  R.Text := To_Unbounded_String
+                    (if J >= S'Last then "" else S (J + 1 .. S'Last));
+                  return R;
+               end if;
+               if Colon /= 0 then
+                  declare
+                     Name  : constant String :=
+                       To_Lower (Line (Line'First .. Colon - 1));
+                     Value : constant String :=
+                       Trim (Line (Colon + 1 .. Line'Last));
+                  begin
+                     if Name = "to" then
+                        R.To := To_Unbounded_String (Value);
+                     elsif Name = "from" then
+                        R.From := To_Unbounded_String (Value);
+                     elsif Name = "subject" then
+                        R.Subject := To_Unbounded_String (Value);
+                     elsif Name = "cc" then
+                        R.Cc := To_Unbounded_String (Value);
+                     elsif Name = "bcc" then
+                        R.Bcc := To_Unbounded_String (Value);
+                     elsif Name = "attached" then
+                        R.Attached := To_Unbounded_String (Value);
+                     end if;
+                  end;
+               end if;
+               I := J + 1;
+            end;
+         end;
+      end loop;
+      return R;
+   end Parse;
+
+   function Split_Paths (S : String) return String_Vectors.Vector is
+      Result : String_Vectors.Vector;
+      Start  : Natural := S'First;
+   begin
+      for I in S'Range loop
+         if S (I) = ';' then
+            if Trim (S (Start .. I - 1)) /= "" then
+               Result.Append (Trim (S (Start .. I - 1)));
+            end if;
+            Start := I + 1;
+         end if;
+      end loop;
+      if Start <= S'Last and then Trim (S (Start .. S'Last)) /= "" then
+         Result.Append (Trim (S (Start .. S'Last)));
+      end if;
+      return Result;
+   end Split_Paths;
+
+   function Text_Part (Text : String) return String is
+     (if Plain_Encoding_Needed (Text)
+      then "Content-Type: text/plain; charset=utf-8" & LF
+           & "Content-Transfer-Encoding: quoted-printable" & LF & LF
+           & Quoted_Printable (Text)
+      else "Content-Type: text/plain; charset=utf-8" & LF
+           & "Content-Transfer-Encoding: 7bit" & LF & LF & Text);
+
+   function Entity
+     (Text, Attached : String; Error : in out Unbounded_String) return String
+   is
+      Paths : constant String_Vectors.Vector := Split_Paths (Attached);
+      Mark  : constant String := "=_gd_" & Unique;
+      Whole : Unbounded_String;
+   begin
+      if Paths.Is_Empty then
+         return Text_Part (Text);
+      end if;
+      Append (Whole, "Content-Type: multipart/mixed; boundary=""" & Mark & """"
+              & LF & LF & "--" & Mark & LF & Text_Part (Text) & LF);
+      for Path of Paths loop
+         declare
+            Bytes : constant String := Read_File (Path, Error);
+            Name  : constant String := Simple (Path);
+         begin
+            if Length (Error) > 0 then
+               return "";
+            end if;
+            Append (Whole, "--" & Mark & LF
+                    & "Content-Type: " & Type_Of (Name) & "; name="""
+                    & Encoded (Name) & """" & LF
+                    & "Content-Transfer-Encoding: base64" & LF
+                    & "Content-Disposition: attachment; filename="""
+                    & Encoded (Name) & """" & LF & LF & Base64 (Bytes, True));
+         end;
+      end loop;
+      Append (Whole, "--" & Mark & "--" & LF);
+      return To_String (Whole);
+   end Entity;
+
+   function Canonical (S : String) return String is
+      Result : Unbounded_String;
+      Prev   : Character := ' ';
+   begin
+      for C of S loop
+         if C = LF and then Prev /= CR then
+            Append (Result, CR);
+         end if;
+         Append (Result, C);
+         Prev := C;
+      end loop;
+      return To_String (Result);
+   end Canonical;
+
+   function Without_Final_Break (S : String) return String is
+     (if S'Length > 0 and then S (S'Last) = LF
+      then S (S'First .. S'Last - 1) else S);
+
+   function Recipients (R : Parsed_Sheet; Error : in out Unbounded_String)
+      return String
+   is
+      Result : Unbounded_String;
+
+      procedure Add (Line : String) is
+      begin
+         for Item of Split_List (Line) loop
+            if Index (Address_Of (Item), "@") = 0 then
+               Error := To_Unbounded_String ("Not an address: " & Item);
+            else
+               Append (Result, Address_Of (Item) & LF);
+            end if;
+         end loop;
+      end Add;
+   begin
+      Add (To_String (R.To));
+      Add (To_String (R.Cc));
+      Add (To_String (R.Bcc));
+      return To_String (Result);
+   end Recipients;
+
+   function Protected_Entity
+     (Inner  : String; Encrypt, Sign : Boolean; Who, Signer : String;
+      Error  : in out Unbounded_String) return String
+   is
+      Data   : constant String :=
+        (if Encrypt then Inner else Canonical (Without_Final_Break (Inner)));
+      Mode   : constant int := (if Sign then 1 else 0) + (if Encrypt then 2 else 0);
+      Output : CS.chars_ptr;
+      Size   : int;
+      Micalg : aliased String (1 .. 64);
+      Status : aliased String (1 .. 1024);
+      N      : int;
+      Mark   : constant String := "=_gd_" & Unique;
+      use type CS.chars_ptr;
+   begin
+      N := Protect
+        (Data'Address, Data'Length, Mode, To_C (Who), To_C (Signer), Output,
+         Size, Micalg'Address, Micalg'Length, Status'Address, Status'Length);
+      if Output = CS.Null_Ptr then
+         Error := To_Unbounded_String (Status (1 .. Natural (N)));
+         return "";
+      end if;
+      declare
+         Armor : constant String :=
+           To_Ada (CS.Value (Output, size_t (Size)), Trim_Nul => False);
+         Hash  : constant String := Trim (Micalg);
+      begin
+         Free_Output (Output);
+         if Encrypt then
+            return "Content-Type: multipart/encrypted; "
+              & "protocol=""application/pgp-encrypted""; boundary=""" & Mark
+              & """" & LF & LF & "--" & Mark & LF
+              & "Content-Type: application/pgp-encrypted" & LF & LF
+              & "Version: 1" & LF & LF & "--" & Mark & LF
+              & "Content-Type: application/octet-stream; name=""encrypted.asc"""
+              & LF & LF & Without_CR (Armor) & LF & "--" & Mark & "--" & LF;
+         end if;
+         return "Content-Type: multipart/signed; micalg=" & Hash
+           & "; protocol=""application/pgp-signature""; boundary=""" & Mark
+           & """" & LF & LF & "--" & Mark & LF
+           & Without_Final_Break (Inner) & LF & "--" & Mark & LF
+           & "Content-Type: application/pgp-signature; name=""signature.asc"""
+           & LF & LF & Without_CR (Armor) & LF & "--" & Mark & "--" & LF;
+      end;
+   end Protected_Entity;
+
+   procedure Build
+     (Sheet   : String; Queue : Boolean; Kind : Origin_Kind; Origin : String;
+      Encrypt : Boolean; Sign : Boolean;
+      Message : out Unbounded_String; Error : out Unbounded_String)
+   is
+      use Mail_Header;
+      R    : constant Parsed_Sheet := Parse (Sheet);
+      From : constant String := To_String (R.From);
+      Who  : constant String := Recipients (R, Error);
+   begin
+      Message := Null_Unbounded_String;
+      if Length (Error) > 0 then
+         return;
+      end if;
+      if Index (Address_Of (From), "@") = 0 then
+         Error := To_Unbounded_String ("The From line has no address");
+         return;
+      end if;
+      if Queue and then Who = "" then
+         Error := To_Unbounded_String ("No recipient");
+         return;
+      end if;
+      if not Queue and then Encrypt then
+         Error := To_Unbounded_String
+           ("An encrypted message cannot be saved: it would stay in clear");
+         return;
+      end if;
+
+      if Kind = Redirect then
+         Message := To_Unbounded_String
+           ("Resent-Date: " & Date_Now & LF
+            & Address_Line ("Resent-From", From)
+            & Address_Line ("Resent-To", To_String (R.To))
+            & "Resent-Message-ID: " & Message_Id (From) & LF
+            & Origin);
+         return;
+      end if;
+
+      Append (Message, "Date: " & Date_Now & LF);
+      Append (Message, Address_Line ("From", From));
+      if Length (R.To) > 0 then
+         Append (Message, Address_Line ("To", To_String (R.To)));
+      end if;
+      if Length (R.Cc) > 0 then
+         Append (Message, Address_Line ("Cc", To_String (R.Cc)));
+      end if;
+      if Length (R.Bcc) > 0 then
+         Append (Message, Address_Line ("Bcc", To_String (R.Bcc)));
+      end if;
+      Append (Message, "Subject: " & Encoded (To_String (R.Subject)) & LF);
+      Append (Message, "Message-ID: " & Message_Id (From) & LF);
+      if Kind = Reply then
+         declare
+            Parent : constant String := Field (Origin, "message-id");
+            Refs   : constant String := Field (Origin, "references");
+         begin
+            if Parent /= "" then
+               Append (Message, "In-Reply-To: " & Parent & LF);
+               Append (Message, "References: "
+                       & (if Refs = "" then "" else Refs & " ") & Parent & LF);
+            end if;
+         end;
+      end if;
+      Append (Message, "MIME-Version: 1.0" & LF);
+      Append (Message, "User-Agent: GrumpyDove" & LF);
+      if not Queue and then Length (R.Attached) > 0 then
+         Append (Message, Draft_Attached & ": " & To_String (R.Attached) & LF);
+      end if;
+
+      declare
+         Inner : constant String :=
+           Entity (To_String (R.Text), To_String (R.Attached), Error);
+      begin
+         if Length (Error) > 0 then
+            Message := Null_Unbounded_String;
+            return;
+         end if;
+         if Encrypt or else Sign then
+            declare
+               Self : constant String := Address_Of (From) & LF;
+               Done : constant String :=
+                 Protected_Entity
+                   (Inner, Encrypt, Sign, Who & Self, Address_Of (From), Error);
+            begin
+               if Length (Error) > 0 then
+                  Message := Null_Unbounded_String;
+                  return;
+               end if;
+               Append (Message, Done);
+            end;
+         else
+            Append (Message, Inner);
+         end if;
+      end;
+   end Build;
+
+   function Sheet_Of (Raw : String) return String is
+      use Mail_Header;
+
+      function Line (Name, Value : String) return String is
+        (Name & ": " & Value & LF);
+   begin
+      return Line ("To", Decode_Words (Field (Raw, "to")))
+        & Line ("From", Decode_Words (Field (Raw, "from")))
+        & Line ("Subject", Decode_Words (Field (Raw, "subject")))
+        & Line ("Cc", Decode_Words (Field (Raw, "cc")))
+        & Line ("Bcc", Decode_Words (Field (Raw, "bcc")))
+        & Line ("Attached", Field (Raw, To_Lower (Draft_Attached)))
+        & LF & Mail_Mime.Plain_Text (Raw);
+   end Sheet_Of;
+
+end Mail_Compose;

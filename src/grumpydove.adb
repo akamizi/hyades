@@ -34,7 +34,11 @@ begin
       Label     => Mail_Boxes.Set_Label'Access,
       Decrypt   => Mail_Boxes.Decrypt'Access,
       Sender    => Mail_Boxes.Sender'Access,
-      Key_Of    => Mail_Boxes.Key_Of'Access);
+      Key_Of    => Mail_Boxes.Key_Of'Access,
+      Header    => Mail_Boxes.Header_Of'Access,
+      Plain     => Mail_Boxes.Plain_Of'Access,
+      Sheet     => Mail_Boxes.Sheet_Of'Access,
+      Compose   => Mail_Boxes.Compose'Access);
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
 exception
    when Error : others =>

@@ -123,6 +123,13 @@ package body Mail_Mime is
         & (if Length (Names) > 0 then LF & To_String (Names) else "");
    end Readable;
 
+   function Plain_Text (Raw : String) return String is
+      Plain, Html, Names, Key : Unbounded_String;
+   begin
+      Walk (Raw, 0, Plain, Html, Names, Key);
+      return To_String ((if Length (Plain) > 0 then Plain else Html));
+   end Plain_Text;
+
    function Part_Body (Part : String) return String is
      (Decoded_Content
         (Part (Mail_Header.Body_Start (Part) .. Part'Last),

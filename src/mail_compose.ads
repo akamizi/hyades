@@ -1,0 +1,20 @@
+--  Turns the sheet of a composition window into an RFC 5322 message, with
+--  PGP/MIME when asked. The input is the user's own.
+
+with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+
+package Mail_Compose is
+
+   type Origin_Kind is (None, Reply, Forward, Redirect);
+
+   --  Message is the file's content; Error is "" on success. A draft keeps
+   --  the attachments' paths in a private header, and is refused encryption.
+   procedure Build
+     (Sheet   : String; Queue : Boolean; Kind : Origin_Kind; Origin : String;
+      Encrypt : Boolean; Sign : Boolean;
+      Message : out Unbounded_String; Error : out Unbounded_String);
+
+   --  The sheet of a saved draft or queued message.
+   function Sheet_Of (Raw : String) return String;
+
+end Mail_Compose;

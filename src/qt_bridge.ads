@@ -32,6 +32,16 @@ package Qt_Bridge is
      (Folder, Id : int; Buf : System.Address; Cap : int) return int
    with Convention => C;
 
+   type Header_Fn is access function
+     (Folder, Id : int; Name, Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
+   type Compose_Fn is access function
+     (Out_Box : int; Sheet : System.Address; Len : int;
+      Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
+      Status  : System.Address; Cap : int) return int
+   with Convention => C;
+
    type Move_Fn is access function (Folder, Id, Target : int) return int
    with Convention => C;
 
@@ -67,7 +77,11 @@ package Qt_Bridge is
       Label     : Set_Fn;
       Decrypt   : Text_Fn;
       Sender    : Text_Fn;
-      Key_Of    : Text_Fn) return int
+      Key_Of    : Text_Fn;
+      Header    : Header_Fn;
+      Plain     : Text_Fn;
+      Sheet     : Text_Fn;
+      Compose   : Compose_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

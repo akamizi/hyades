@@ -5,6 +5,9 @@ package Mail_Mime is
 
    function Readable (Raw : String) return String;
 
+   --  The text of the message alone, without the attachments' names.
+   function Plain_Text (Raw : String) return String;
+
    --  The content of a single part, its transfer encoding undone.
    function Part_Body (Part : String) return String;
 

@@ -71,6 +71,10 @@ struct Callbacks {
   gd_text_fn decrypt;
   gd_text_fn sender;
   gd_text_fn key_of;
+  gd_header_fn header;
+  gd_text_fn plain;
+  gd_text_fn sheet;
+  gd_compose_fn compose;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -98,6 +102,8 @@ class IconSet {
     small_ = cut(dir + "tbar16.bmp", 16);
     status_ = cut(dir + "il_status.bmp", 16);
     tree_ = cut(dir + "il_mailtree.bmp", 16);
+    queued_ = one(dir + "StatusQueued.bmp");
+    unsent_ = one(dir + "StatusUnsent.bmp");
     headers_ << one(dir + "SortByStatus.bmp") << one(dir + "SortByPriority.bmp")
              << one(dir + "SortByAttachment.bmp");
   }
@@ -107,6 +113,8 @@ class IconSet {
   QIcon status(int i) const { return pick(status_, i); }
   QIcon tree(int i) const { return pick(tree_, i); }
   QIcon header(int i) const { return pick(headers_, i); }
+  QIcon queued() const { return queued_; }
+  QIcon unsent() const { return unsent_; }
 
  private:
   // A missing picture costs its icon and an ERR, never the program.
@@ -141,6 +149,7 @@ class IconSet {
   }
 
   QVector<QIcon> large_, small_, status_, tree_, headers_;
+  QIcon queued_, unsent_;
 };
 
 const IconSet *icons = nullptr;
@@ -154,6 +163,8 @@ QIcon rowIcon(int column, const QString &value) {
            : value == "4" ? icons->status(StatusLow)
            : value == "5" ? icons->status(StatusLowest)
                           : QIcon();
+  if (value == "Q") return icons->queued();
+  if (value == "D") return icons->unsent();
   if (value == "R") return icons->status(StatusReplied);
   if (value == "F") return icons->status(StatusForwarded);
   if (value.isEmpty()) return icons->status(StatusRead);
@@ -390,10 +401,15 @@ class Interface {
     });
     stub(file, "&Send Queued Messages", Qt::CTRL | Qt::Key_T);
     file->addSeparator();
+    add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
+    add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
+    file->addSeparator();
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
 
     QMenu *edit = bar->addMenu("&Edit");
     stub(edit, "&Find...", Qt::CTRL | Qt::Key_F);
+    add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
+        [this] { pasteQuotation(); });
     QMenu *sort = edit->addMenu("S&ort");
     const QList<QPair<QString, int>> sorts = {
         {"by &Status", Status},     {"by &Priority", Priority},
@@ -419,9 +435,19 @@ class Interface {
     QMenu *message = bar->addMenu("Messa&ge");
     add(message, "&New Message", Qt::CTRL | Qt::Key_N,
         [this] { compose("", "", ""); });
-    add(message, "&Reply", Qt::CTRL | Qt::Key_R, [this] { reply(); });
+    add(message, "&Reply", Qt::CTRL | Qt::Key_R, [this] { reply(false); });
+    add(message, "Reply to &All", {}, [this] { reply(true); });
     add(message, "&Forward", {}, [this] { forward(); });
-    stub(message, "Re&direct");
+    add(message, "Re&direct", {}, [this] { redirect(); });
+    add(message, "Send A&gain", {}, [this] { sendAgain(); });
+    QMenu *new_with = message->addMenu("New Message &With");
+    QMenu *reply_with = message->addMenu("Reply W&ith");
+    QObject::connect(new_with, &QMenu::aboutToShow, &window_, [this, new_with] {
+      fillStationery(new_with, false);
+    });
+    QObject::connect(reply_with, &QMenu::aboutToShow, &window_,
+                     [this, reply_with] { fillStationery(reply_with, true); });
+    add(message, "Attac&h File", Qt::CTRL | Qt::Key_H, [this] { attachFile(); });
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
     QMenu *change = message->addMenu("&Change");
@@ -464,6 +490,10 @@ class Interface {
 
     QMenu *tools = bar->addMenu("T&ools");
     stub(tools, "&Filters");
+    add(tools, "&Signature: Standard...", {},
+        [this] { editSignature("standard"); });
+    add(tools, "Signature: A&lternate...", {},
+        [this] { editSignature("alternate"); });
     add(tools, "&Address Book", Qt::CTRL | Qt::Key_L, [this] { openBook(); });
 
     QMenu *pgp = bar->addMenu("&PGP");
@@ -527,14 +557,14 @@ class Interface {
          }},
         {-1, "", {}},
         {ToolNew, "New Message (Ctrl+N)", [this] { compose("", "", ""); }},
-        {ToolReply, "Reply (Ctrl+R)", [this] { reply(); }},
-        {ToolReplyAll, "Reply to All", later("Reply to All")},
+        {ToolReply, "Reply (Ctrl+R)", [this] { reply(false); }},
+        {ToolReplyAll, "Reply to All", [this] { reply(true); }},
         {ToolForward, "Forward", [this] { forward(); }},
         {-1, "", {}},
         {ToolPrevious, "Previous Message", [this] { step(-1); }},
         {ToolNext, "Next Message", [this] { step(1); }},
         {-1, "", {}},
-        {ToolAttach, "Attach File", later("Attach File")},
+        {ToolAttach, "Attach File (Ctrl+H)", [this] { attachFile(); }},
         {-1, "", {}},
         {ToolFind, "Find (Ctrl+F)", later("Find")},
         {-1, "", {}},
@@ -1230,11 +1260,13 @@ class Interface {
                      &QToolButton::clicked, &window_,
                      [this] { deleteSelected(); });
     QObject::connect(iconButton(bar, ToolReply, "Reply"),
-                     &QToolButton::clicked, &window_, [this] { reply(); });
-    connectStub(iconButton(bar, ToolReplyAll, "Reply to All"), "Reply to All");
+                     &QToolButton::clicked, &window_, [this] { reply(false); });
+    QObject::connect(iconButton(bar, ToolReplyAll, "Reply to All"),
+                     &QToolButton::clicked, &window_, [this] { reply(true); });
     QObject::connect(iconButton(bar, ToolForward, "Forward"),
                      &QToolButton::clicked, &window_, [this] { forward(); });
-    connectStub(iconButton(bar, ToolRedirect, "Redirect"), "Redirect");
+    QObject::connect(iconButton(bar, ToolRedirect, "Redirect"),
+                     &QToolButton::clicked, &window_, [this] { redirect(); });
     bar->addStretch();
 
     auto *model = new MailModel(folder, rows, total_k, cb_);
@@ -1321,6 +1353,21 @@ class Interface {
 
   void openMessage(MailModel *model, int row) {
     logf("activate message row %d", row);
+    const QString state = model->text(row, Status);
+    if (state == "D" || state == "Q") {
+      const int draft = model->id(row);
+      const QString kind =
+          header(model->folder(), draft, "content-type").toLower();
+      if (!kind.startsWith("multipart/encrypted") &&
+          !kind.startsWith("multipart/signed")) {
+        QByteArray buffer(1 << 24, Qt::Uninitialized);
+        const int n = cb_.sheet(model->folder(), draft, buffer.data(),
+                                buffer.size());
+        compose("", "", "", 0, -1, -1, draft,
+                QString::fromUtf8(buffer.constData(), n));
+        return;
+      }
+    }
     QElapsedTimer timer;
     timer.start();
     model->setRead(row, true);
@@ -1363,25 +1410,252 @@ class Interface {
          (long long)timer.elapsed());
   }
 
-  void reply() {
-    const int row = currentRow();
-    if (row < 0) return;
-    QString quoted;
-    const QStringList lines = view_->model->body(row).split('\n');
-    for (const QString &line : lines) quoted += ">" + line + "\n";
-    compose(view_->model->text(row, Who),
-            "Re: " + view_->model->text(row, Subject), quoted);
+  QString header(int folder, int id, const char *name) {
+    QByteArray buffer(65536, Qt::Uninitialized);
+    const int n = cb_.header(folder, id, name, buffer.data(), buffer.size());
+    return QString::fromUtf8(buffer.constData(), n);
+  }
+
+  // A window that has been decrypted knows more than the file does.
+  QString messageText(int folder, int id) {
+    const auto open = messages_.constFind(mdi_.activeSubWindow());
+    if (open != messages_.constEnd())
+      return open->text->toPlainText().section("\n\n", 1);
+    QByteArray buffer(1 << 24, Qt::Uninitialized);
+    const int n = cb_.plain(folder, id, buffer.data(), buffer.size());
+    return QString::fromUtf8(buffer.constData(), n);
+  }
+
+  QString quoted(const QString &text) const {
+    QString result;
+    for (const QString &line : text.split('\n')) result += ">" + line + "\n";
+    return result;
+  }
+
+  QString withPrefix(const QString &prefix, const QString &subject) const {
+    return subject.startsWith(prefix, Qt::CaseInsensitive)
+               ? subject
+               : prefix + " " + subject;
+  }
+
+  QString fromLine() const {
+    return QSettings("GrumpyDove", "GrumpyDove").value("from").toString();
+  }
+
+  QString selfAddress() const {
+    const QString from = fromLine();
+    const int open = from.indexOf('<');
+    return open < 0 ? from.trimmed()
+                    : from.mid(open + 1).section('>', 0, 0).trimmed();
+  }
+
+  void reply(bool all, const QString &extra = "") {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    const QString reply_to = header(folder, id, "reply-to");
+    QString to = reply_to.isEmpty() ? header(folder, id, "from") : reply_to;
+    QString cc;
+    if (all) {
+      for (const char *name : {"to", "cc"})
+        for (const QString &item : header(folder, id, name).split(',')) {
+          const QString one = item.trimmed();
+          if (!one.isEmpty() && !one.contains(selfAddress(), Qt::CaseInsensitive))
+            cc += (cc.isEmpty() ? "" : ", ") + one;
+        }
+    }
+    const QString who = header(folder, id, "from");
+    const QString content = "At " + header(folder, id, "date") + ", " + who +
+                            " wrote:\n\n" + quoted(messageText(folder, id)) +
+                            extra;
+    compose(to, withPrefix("Re:", header(folder, id, "subject")), content, 1,
+            folder, id, -1, "", cc);
   }
 
   void forward() {
-    const int row = currentRow();
-    if (row < 0) return;
-    compose("", "Fwd: " + view_->model->text(row, Subject),
-            view_->model->body(row));
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    compose("", withPrefix("Fwd:", header(folder, id, "subject")),
+            "Forwarded message from " + header(folder, id, "from") + ":\n\n" +
+                quoted(messageText(folder, id)),
+            2, folder, id);
   }
 
-  void compose(const QString &to, const QString &subject,
-               const QString &content) {
+  void redirect() {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    compose("", header(folder, id, "subject"),
+            "(The original message goes unchanged to the To line.)", 3, folder,
+            id);
+  }
+
+  void sendAgain() {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    QByteArray buffer(1 << 24, Qt::Uninitialized);
+    const int n = cb_.sheet(folder, id, buffer.data(), buffer.size());
+    compose("", "", "", 0, -1, -1, -1,
+            QString::fromUtf8(buffer.constData(), n));
+  }
+
+  QString dataPath(const QString &name) const {
+    return QString::fromLocal8Bit(qgetenv("HOME")) +
+           "/.local/share/GrumpyDove/" + name;
+  }
+
+  QString fileText(const QString &path) const {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll())
+                                          : QString();
+  }
+
+  void writeFile(const QString &path, const QString &text) {
+    QDir().mkpath(QFileInfo(path).path());
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly)) {
+      file.write(text.toUtf8());
+      if (file.commit()) return;
+    }
+    logf("ERR cannot write %s", qPrintable(path));
+    say("Cannot write " + path);
+  }
+
+  void editSignature(const QString &name) {
+    bool ok = false;
+    const QString path = dataPath("signature-" + name);
+    const QString text = QInputDialog::getMultiLineText(
+        &window_, "Signature", name, fileText(path), &ok);
+    if (ok) writeFile(path, text);
+  }
+
+  struct Composer {
+    int kind;
+    int origin_folder;
+    int origin_id;
+    int draft;
+    QPlainTextEdit *text;
+    QToolButton *encrypt;
+    QToolButton *sign;
+    QComboBox *signature;
+  };
+
+  Composer *activeComposer() {
+    const auto found = composers_.find(mdi_.activeSubWindow());
+    return found == composers_.end() ? nullptr : &found.value();
+  }
+
+  void submit(bool queue) {
+    QMdiSubWindow *sub = mdi_.activeSubWindow();
+    Composer *c = activeComposer();
+    if (!c) {
+      say("No message being written");
+      return;
+    }
+    const int out = folderNamed("Out");
+    if (out < 0) {
+      logf("ERR compose: there is no Out mailbox");
+      say("There is no Out mailbox");
+      return;
+    }
+    QString text = c->text->toPlainText();
+    if (queue && c->kind != 3) {
+      const QString choice = c->signature->currentText().toLower();
+      const QString signature =
+          choice == "none" ? "" : fileText(dataPath("signature-" + choice));
+      if (!signature.isEmpty() && !text.trimmed().endsWith(signature.trimmed()))
+        text += "\n-- \n" + signature;
+    }
+    const QByteArray sheet = text.toUtf8();
+    char status[2048];
+    const int result = cb_.compose(
+        out, sheet.constData(), sheet.size(), queue ? 1 : 0,
+        c->encrypt->isChecked() ? 1 : 0, c->sign->isChecked() ? 1 : 0, c->kind,
+        c->origin_folder, c->origin_id, c->draft, status, sizeof status);
+    if (result <= 0) {
+      const QString why = QString::fromUtf8(status, -result);
+      logf("compose not done: %s", qPrintable(why));
+      QMessageBox::warning(&window_, queue ? "Not queued" : "Not saved",
+                           why.isEmpty() ? "See the log" : why);
+      return;
+    }
+    if (c->kind == 1 || c->kind == 2) refresh(c->origin_folder);
+    refresh(out);
+    logf("%s message %d in Out (encrypt %d, sign %d)",
+         queue ? "queued" : "saved", result, int(c->encrypt->isChecked()),
+         int(c->sign->isChecked()));
+    if (queue) {
+      say("Queued in Out");
+      sub->close();
+    } else {
+      c->draft = result;
+      say("Saved in Out");
+    }
+  }
+
+  void attachFile() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Attach from the message being written");
+      return;
+    }
+    const QString path = QFileDialog::getOpenFileName(&window_, "Attach File");
+    if (path.isEmpty()) return;
+    QTextDocument *doc = c->text->document();
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      if (block.text().trimmed().isEmpty()) break;
+      if (block.text().startsWith("Attached:", Qt::CaseInsensitive)) {
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::EndOfBlock);
+        const bool empty = block.text().trimmed().size() == 9;
+        cursor.insertText((empty ? "" : "; ") + path);
+        return;
+      }
+    }
+    say("The sheet has no Attached line");
+  }
+
+  void pasteQuotation() {
+    Composer *c = activeComposer();
+    if (!c) return;
+    c->text->insertPlainText(quoted(QApplication::clipboard()->text()));
+  }
+
+  void saveStationery() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Save stationery from the message being written");
+      return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        &window_, "Save As Stationery", "Name:", QLineEdit::Normal, "", &ok);
+    if (!ok || name.trimmed().isEmpty() || name.contains('/')) return;
+    writeFile(dataPath("stationery/" + name.trimmed()), c->text->toPlainText());
+    say("Stationery saved: " + name.trimmed());
+  }
+
+  void fillStationery(QMenu *menu, bool as_reply) {
+    menu->clear();
+    const QDir dir(dataPath("stationery"));
+    const QStringList names = dir.entryList(QDir::Files, QDir::Name);
+    if (names.isEmpty()) menu->addAction("(no stationery)")->setEnabled(false);
+    for (const QString &name : names) {
+      QAction *action = menu->addAction(menuLabel(name));
+      QObject::connect(action, &QAction::triggered, &window_,
+                       [this, name, as_reply] {
+        const QString sheet = fileText(dataPath("stationery/" + name));
+        logf("stationery: %s", qPrintable(name));
+        if (as_reply)
+          reply(false, "\n" + sheet.section("\n\n", 1));
+        else
+          compose("", "", "", 0, -1, -1, -1, sheet);
+      });
+    }
+  }
+
+  void compose(const QString &to, const QString &subject, const QString &content,
+               int kind = 0, int origin_folder = -1, int origin_id = -1,
+               int draft = -1, const QString &whole = "",
+               const QString &cc = "") {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
@@ -1391,19 +1665,30 @@ class Interface {
       box->addItems(items);
       box->setFocusPolicy(Qt::NoFocus);
       bar->addWidget(box);
+      return box;
     };
     choice({"Normal", "High", "Low"});
-    choice({empty_signature, "None", "Alternate"});
+    QComboBox *signature = choice({"Standard", "None", "Alternate"});
     choice({"MIME", "Uuencode"});
+    auto toggle = [this, bar](const QString &label) {
+      QToolButton *button = barButton(bar, label);
+      button->setCheckable(true);  // off by default, as agreed
+      return button;
+    };
+    QToolButton *encrypt = toggle("Encrypt");
+    QToolButton *sign = toggle("Sign");
     bar->addStretch();
+    QToolButton *save = barButton(bar, "Save");
     QToolButton *queue = barButton(bar, "Queue");
 
     auto *text = new QPlainTextEdit;
     text->setFont(sheetFont());
     text->setTabChangesFocus(false);
-    text->setPlainText("To: " + to +
-                       "\nFrom: you@example.org\nSubject: " + subject +
-                       "\nCc: \nBcc: \nAttached: \n\n" + content);
+    text->setPlainText(whole.isEmpty()
+                           ? "To: " + to + "\nFrom: " + fromLine() +
+                                 "\nSubject: " + subject + "\nCc: " + cc +
+                                 "\nBcc: \nAttached: \n\n" + content
+                           : whole);
     QTextCursor cursor = text->textCursor();
     cursor.setPosition(4 + to.size());
     text->setTextCursor(cursor);
@@ -1412,10 +1697,14 @@ class Interface {
     QMdiSubWindow *sub =
         child(page, subject.isEmpty() ? "No Recipient, No Subject" : subject,
               text);
-    QObject::connect(queue, &QToolButton::clicked, sub, [this, sub] {
-      window_.statusBar()->showMessage("Would queue the message", 4000);
-      sub->close();
-    });
+    composers_[sub] = Composer{kind, origin_folder, origin_id, draft,
+                               text, encrypt, sign, signature};
+    QObject::connect(sub, &QObject::destroyed, &window_,
+                     [this, sub] { composers_.remove(sub); });
+    QObject::connect(queue, &QToolButton::clicked, &window_,
+                     [this] { submit(true); });
+    QObject::connect(save, &QToolButton::clicked, &window_,
+                     [this] { submit(false); });
   }
 
   QMainWindow window_;
@@ -1428,6 +1717,7 @@ class Interface {
 
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;
+  QHash<QMdiSubWindow *, Composer> composers_;
   QList<Contact> contacts_;
   QMdiSubWindow *book_sub_ = nullptr;
   QTableWidget *book_table_ = nullptr;
@@ -1450,7 +1740,9 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_id_of_fn id_of, gd_row_of_fn row_of, gd_move_fn move,
                       gd_commit_fn commit, gd_empty_fn empty, gd_log_fn log,
                       gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
-                      gd_text_fn sender, gd_text_fn key_of) {
+                      gd_text_fn sender, gd_text_fn key_of,
+                      gd_header_fn header, gd_text_fn plain, gd_text_fn sheet,
+                      gd_compose_fn compose) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -1471,7 +1763,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
 
     Interface interface(
         Callbacks{open, cell, body, sort, mark_read, id_of, row_of, move,
-                  commit, empty, priority, label, decrypt, sender, key_of});
+                  commit, empty, priority, label, decrypt, sender, key_of,
+                  header, plain, sheet, compose});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

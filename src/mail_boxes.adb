@@ -1,3 +1,4 @@
+with Ada.Calendar;
 with Ada.Characters.Handling;
 with Ada.Containers.Generic_Array_Sort;
 with Ada.Containers.Indefinite_Hashed_Maps;
@@ -14,6 +15,7 @@ with GNAT.OS_Lib;
 with GNAT.Strings;
 
 with Mail_Folders;
+with Mail_Compose;
 with Mail_Header;
 with Mail_Log;
 with Mail_Mime;
@@ -100,7 +102,11 @@ package body Mail_Boxes is
       Flags : constant String :=
         (if Mark = 0 then "" else File_Name (Mark + 3 .. File_Name'Last));
    begin
-      if From_New or else Index (Flags, "S") = 0 then
+      if Index (Flags, "q") /= 0 then
+         return 'Q';
+      elsif Index (Flags, "D") /= 0 then
+         return 'D';
+      elsif From_New or else Index (Flags, "S") = 0 then
          return 'U';
       elsif Index (Flags, "R") /= 0 then
          return 'R';
@@ -486,6 +492,14 @@ package body Mail_Boxes is
          return -1;
    end Open;
 
+   function C_String (P : System.Address) return String is
+      function Strlen (S : System.Address) return size_t
+      with Import, Convention => C, External_Name => "strlen";
+      Text : String (1 .. Natural (Strlen (P))) with Import, Address => P;
+   begin
+      return Text;
+   end C_String;
+
    function Put (S : String; Buf : System.Address; Cap : int) return int is
       N      : constant Natural := Natural'Min (S'Length, Natural (Cap));
       Target : String (1 .. N) with Import, Address => Buf;
@@ -619,6 +633,34 @@ package body Mail_Boxes is
          Report (Ada.Exceptions.Exception_Information (Error));
          return 0;
    end Sender;
+
+   function Header_Of
+     (Folder, Id : int; Name : System.Address; Buf : System.Address; Cap : int)
+      return int
+   is
+   begin
+      declare
+         use Mail_Header;
+         Key : constant String := C_String (Name);
+         M   : Message renames
+           Boxes (Folder).Messages.Constant_Reference (Positive (Id));
+         Raw : constant String := Read_File (To_String (M.Path), Head_Size);
+      begin
+         return Put (Decode_Words (Field (Raw, Key)), Buf, Cap);
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Header_Of;
+
+   function Plain_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is (With_Whole (Folder, Id, Buf, Cap, Mail_Mime.Plain_Text'Access));
+
+   function Sheet_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is (With_Whole (Folder, Id, Buf, Cap, Mail_Compose.Sheet_Of'Access));
 
    procedure Sort (Folder, Column, Descending : int) is
    begin
@@ -1013,6 +1055,177 @@ package body Mail_Boxes is
          Report (Ada.Exceptions.Exception_Information (Error));
          return Count;
    end Empty;
+
+   Sequence : Natural := 0;
+
+   function Fresh_Name return String is
+      use Ada.Calendar;
+   begin
+      Sequence := Sequence + 1;
+      return Trimmed (Long_Long_Integer'Image
+                        (Long_Long_Integer
+                           (Clock - Time_Of (2000, 1, 1, 0.0))))
+        & "." & Trimmed (Integer'Image
+                           (GNAT.OS_Lib.Pid_To_Integer
+                              (GNAT.OS_Lib.Current_Process_Id)))
+        & "." & Trimmed (Sequence'Image) & ".grumpydove";
+   end Fresh_Name;
+
+   --  The file appears whole or not at all: tmp/ first, then one rename.
+   function Stored (Dir, File, Content : String) return Boolean is
+      use GNAT.OS_Lib;
+      Temp : constant String := Dir & "/tmp/" & File;
+      Fd   : constant File_Descriptor := Create_File (Temp, Binary);
+      Ok   : Boolean;
+   begin
+      if Fd = Invalid_FD then
+         Report ("cannot create " & Temp);
+         return False;
+      end if;
+      Ok := Write (Fd, Content'Address, Content'Length) = Content'Length
+        and then Sync (int (Fd)) = 0;
+      Close (Fd);
+      if not Ok then
+         Report ("cannot write " & Temp);
+         Delete_File (Temp, Ok);
+         return False;
+      end if;
+      return Renamed (Temp, Dir & "/cur/" & File);
+   end Stored;
+
+   procedure Mark_Origin (Folder, Id : int; Flag : Character) is
+      B    : constant Box_Access := Boxes (Folder);
+      M    : Message := B.Messages (Positive (Id));
+      Was  : constant String := To_String (M.Path);
+      Name : constant String := File_Part (Was);
+      Mark : constant Natural := Ada.Strings.Fixed.Index (Name, ":2,");
+      Base : constant String := Base_Of (Name);
+      Old  : constant String :=
+        (if Mark = 0 then "" else Name (Mark + 3 .. Name'Last));
+   begin
+      if Ada.Strings.Fixed.Index (Old, [1 => Flag]) /= 0 then
+         return;
+      end if;
+      declare
+         Merged : String := Old & Flag;
+         Now    : Unbounded_String;
+      begin
+         for I in Merged'Range loop  -- Maildir wants the flags in order
+            for J in I + 1 .. Merged'Last loop
+               if Merged (J) < Merged (I) then
+                  declare
+                     T : constant Character := Merged (I);
+                  begin
+                     Merged (I) := Merged (J);
+                     Merged (J) := T;
+                  end;
+               end if;
+            end loop;
+         end loop;
+         Now := To_Unbounded_String
+           (Maildir_Of (Was) & "/cur/" & Base & ":2," & Merged);
+         if Renamed (Was, To_String (Now)) then
+            M.Path := Now;
+            M.Status := Status_Of (File_Part (To_String (Now)), False);
+            B.Messages.Replace_Element (Positive (Id), M);
+         end if;
+      end;
+   end Mark_Origin;
+
+   function Compose
+     (Out_Box : int; Sheet : System.Address; Len : int;
+      Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
+      Status  : System.Address; Cap : int) return int
+   is
+   begin
+      declare
+         use Mail_Compose;
+         Text    : String (1 .. Natural (Len)) with Import, Address => Sheet;
+         Dir     : constant String := Mail_Folders.Path_Of (Out_Box);
+         Which   : constant Origin_Kind := Origin_Kind'Val (Natural (Kind));
+         Origin  : Text_Access;
+         Content : Unbounded_String;
+         Failure : Unbounded_String;
+         Saved_Id : int := 0;
+         Total   : long;
+         Rows    : constant int := Open (Out_Box, Total);
+         pragma Unreferenced (Rows);
+      begin
+         if Dir = "" then
+            Report ("no Out mailbox");
+            return -Put ("There is no Out mailbox", Status, Cap);
+         end if;
+         if Which /= None then
+            Origin := Read_All
+              (To_String (Boxes (Origin_Folder).Messages
+                            (Positive (Origin_Id)).Path));
+            if Origin = null then
+               Report ("cannot read the original message");
+               return -Put ("Cannot read the original", Status, Cap);
+            end if;
+         end if;
+         Build (Text, Queue /= 0, Which,
+                (if Origin = null then "" else Origin.all),
+                Encrypt /= 0, Sign /= 0, Content, Failure);
+         Free_Text (Origin);
+         if Length (Failure) > 0 then
+            declare
+               N : constant int := Put (To_String (Failure), Status, Cap);
+            begin
+               Mail_Log.Write ("compose refused: " & To_String (Failure));
+               return -N;
+            end;
+         end if;
+         declare
+            File : constant String :=
+              Fresh_Name & ":2," & (if Queue /= 0 then "Sq" else "DS");
+            Full : constant String := Dir & "/cur/" & File;
+            Data : constant String := To_String (Content);
+         begin
+            if not Stored (Dir, File, Data) then
+               return -Put ("Cannot write the message", Status, Cap);
+            end if;
+            declare
+               B : constant Box_Access := Boxes (Out_Box);
+               M : Message := Parsed (Full);
+            begin
+               Set_Keys (M);
+               M.Path := To_Unbounded_String (Full);
+               M.Status := Status_Of (File, False);
+               B.Messages.Append (M);
+               B.Total := B.Total + long (M.Size_K);
+               Saved_Id := int (B.Messages.Length);
+            end;
+         end;
+         if Draft >= 0 then
+            declare
+               B    : constant Box_Access := Boxes (Out_Box);
+               M    : Message := B.Messages (Positive (Draft));
+               Done : Boolean;
+            begin
+               GNAT.OS_Lib.Delete_File (To_String (M.Path), Done);
+               if Done then
+                  Mail_Log.Write ("replaced draft " & To_String (M.Path));
+                  B.Total := B.Total - long (M.Size_K);
+                  M.Gone := True;
+                  B.Messages.Replace_Element (Positive (Draft), M);
+               else
+                  Report ("cannot remove old draft " & To_String (M.Path));
+               end if;
+            end;
+         end if;
+         Commit (Out_Box);
+         if Queue /= 0 and then Kind in 1 .. 2 then
+            Mark_Origin
+              (Origin_Folder, Origin_Id, (if Kind = 1 then 'R' else 'P'));
+         end if;
+         return Saved_Id;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Compose;
 
    function Id_Of (Folder, Row : int) return int is
    begin

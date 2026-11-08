@@ -4,6 +4,7 @@
 
 #include <gpgme.h>
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -141,6 +142,116 @@ extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
 
 extern "C" void gd_pgp_free(char *plain) {
   if (plain) gpgme_free(plain);
+}
+
+namespace {
+
+// The first key naming address that can do the job: no guessing among expired,
+// revoked or disabled ones.
+gpgme_key_t usable_key(gpgme_ctx_t ctx, const std::string &address, bool secret,
+                       bool for_signing) {
+  gpgme_key_t found = nullptr;
+  gpgme_key_t key = nullptr;
+  gpgme_error_t error = gpgme_op_keylist_start(ctx, address.c_str(), secret);
+  while (!error && !(error = gpgme_op_keylist_next(ctx, &key))) {
+    bool names = false;
+    for (gpgme_user_id_t uid = key->uids; uid; uid = uid->next)
+      if (uid->email && strcasecmp(uid->email, address.c_str()) == 0 &&
+          !uid->revoked)
+        names = true;
+    const bool able = for_signing ? key->can_sign : key->can_encrypt;
+    if (!found && names && able && !key->expired && !key->revoked &&
+        !key->disabled && !key->invalid) {
+      found = key;
+    } else {
+      gpgme_key_unref(key);
+    }
+  }
+  gpgme_op_keylist_end(ctx);
+  return found;
+}
+
+}  // namespace
+
+extern "C" int gd_pgp_protect(const char *data, int len, int mode,
+                              const char *recipients, const char *signer,
+                              char **output, int *output_len, char *micalg,
+                              int micalg_cap, char *status, int cap) {
+  *output = nullptr;
+  *output_len = 0;
+  if (micalg_cap > 0) std::memset(micalg, ' ', micalg_cap);
+  Context c;
+  if (c.error) return put(message(c.error), status, cap);
+
+  const bool sign = mode & 1;
+  const bool encrypt = mode & 2;
+  std::vector<gpgme_key_t> keys;
+  auto release = [&keys] {
+    for (gpgme_key_t key : keys)
+      if (key) gpgme_key_unref(key);
+  };
+
+  if (sign) {
+    gpgme_key_t key = usable_key(c.ctx, signer, true, true);
+    if (!key)
+      return put(std::string("No secret key to sign as ") + signer, status, cap);
+    gpgme_signers_add(c.ctx, key);
+    gpgme_key_unref(key);
+  }
+  if (encrypt) {
+    std::string list(recipients);
+    size_t at = 0;
+    while (at < list.size()) {
+      size_t end = list.find('\n', at);
+      if (end == std::string::npos) end = list.size();
+      const std::string address = list.substr(at, end - at);
+      at = end + 1;
+      if (address.empty()) continue;
+      gpgme_key_t key = usable_key(c.ctx, address, false, false);
+      if (!key) {
+        release();
+        return put("No usable key for " + address + ": not sent in clear",
+                   status, cap);
+      }
+      keys.push_back(key);
+    }
+    keys.push_back(nullptr);
+  }
+
+  Data input;
+  gpgme_data_t out = nullptr;
+  gpgme_error_t error = gpgme_data_new_from_mem(&input.data, data, len, 0);
+  if (!error) error = gpgme_data_new(&out);
+  if (!error) {
+    // Which keys may be used is decided above and in the Address Book.
+    if (encrypt && sign)
+      error = gpgme_op_encrypt_sign(c.ctx, keys.data(), GPGME_ENCRYPT_ALWAYS_TRUST,
+                                    input.data, out);
+    else if (encrypt)
+      error = gpgme_op_encrypt(c.ctx, keys.data(), GPGME_ENCRYPT_ALWAYS_TRUST,
+                               input.data, out);
+    else
+      error = gpgme_op_sign(c.ctx, input.data, out, GPGME_SIG_MODE_DETACH);
+  }
+  release();
+  if (error) {
+    if (out) gpgme_data_release(out);
+    return put("Not protected: " + message(error), status, cap);
+  }
+  if (sign && !encrypt) {
+    gpgme_sign_result_t result = gpgme_op_sign_result(c.ctx);
+    if (result && result->signatures) {
+      const char *name = gpgme_hash_algo_name(result->signatures->hash_algo);
+      std::string value = "pgp-";
+      for (const char *p = name ? name : "sha256"; *p; ++p)
+        value += char(tolower(*p));
+      put(value, micalg, micalg_cap);
+    }
+  }
+  size_t size = 0;
+  *output = gpgme_data_release_and_get_mem(out, &size);
+  *output_len = int(size);
+  return 0;
 }
 
 std::vector<PgpKey> pgp_keys(std::string *error_text) {

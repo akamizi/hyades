@@ -35,6 +35,31 @@ package Mail_Boxes is
       return int
    with Convention => C;
 
+   --  One decoded header of a message; Name is NUL-terminated and lower case.
+   function Header_Of
+     (Folder, Id : int; Name : System.Address; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   --  The text of a message, or its sheet if it is a draft or queued.
+   function Plain_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   function Sheet_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   --  Writes the message of a composition window into mailbox Out_Box.
+   --  Kind: 0 new, 1 reply, 2 forward, 3 redirect. Origin_Folder/Id name the
+   --  original when Kind /= 0; Draft is the Id it replaces, or -1. Returns
+   --  the new message's Id, or minus the length of Status saying why not.
+   function Compose
+     (Out_Box : int; Sheet : System.Address; Len : int;
+      Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
+      Status  : System.Address; Cap : int) return int
+   with Convention => C;
+
    procedure Sort (Folder, Column, Descending : int)
    with Convention => C;
 
