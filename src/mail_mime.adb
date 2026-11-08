@@ -1,48 +1,24 @@
 with Ada.Characters.Handling; use Ada.Characters.Handling;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with Ada.Unchecked_Deallocation;
 
 with Mail_Decode;
 with Mail_Header;
+with Mail_Text;
 
 package body Mail_Mime is
 
    Max_Depth : constant := 8;
    LF        : constant Character := Character'Val (10);
-   CR        : constant Character := Character'Val (13);
-
-   function Trim (S : String) return String is
-     (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
 
    --  A parameter of a header value, or "". Names are lower case.
    function Param (Value, Name : String) return String is
-      use Ada.Strings.Fixed;
-      Low : constant String (Value'Range) := To_Lower (Value);
-      At_Name : constant Natural := Index (Low, Name & "=");
+      First : Positive;
+      Last  : Natural;
    begin
-      if At_Name = 0 then
-         return "";
-      end if;
-      declare
-         Start : constant Positive := At_Name + Name'Length + 1;
-         Tail  : constant String := Value (Start .. Value'Last);
-      begin
-         if Tail'Length > 0 and then Tail (Tail'First) = '"' then
-            declare
-               Close : constant Natural :=
-                 Index (Tail (Tail'First + 1 .. Tail'Last), """");
-            begin
-               return (if Close = 0 then Tail (Tail'First + 1 .. Tail'Last)
-                       else Tail (Tail'First + 1 .. Close - 1));
-            end;
-         end if;
-         declare
-            Semi : constant Natural := Index (Tail, ";");
-         begin
-            return Trim
-              (if Semi = 0 then Tail else Tail (Tail'First .. Semi - 1));
-         end;
-      end;
+      Mail_Text.Param (Value, Name, First, Last);
+      return (if Last = 0 then "" else Value (First .. Last));
    end Param;
 
    function Decoded_Content (Text, Encoding : String) return String is
@@ -60,78 +36,20 @@ package body Mail_Mime is
    end Decoded_Content;
 
    function Without_Tags (Html : String) return String is
-      use Ada.Strings.Fixed;
-      Low    : constant String (Html'Range) := To_Lower (Html);
-      Result : Unbounded_String;
-      I      : Natural := Html'First;
-
-      function Skip_Block (Tag : String) return Boolean is
-      begin
-         if I + Tag'Length - 1 <= Html'Last
-           and then Low (I .. I + Tag'Length - 1) = Tag
-         then
-            declare
-               Close : constant Natural :=
-                 Index (Low (I .. Low'Last), "</" & Tag (Tag'First + 1 .. Tag'Last));
-            begin
-               I := (if Close = 0 then Html'Last + 1 else Close + 2);
-            end;
-            return True;
-         end if;
-         return False;
-      end Skip_Block;
-
-      function Entity_At (Name : String; Text : String) return Boolean is
-      begin
-         if I + Name'Length - 1 <= Html'Last
-           and then Low (I .. I + Name'Length - 1) = Name
-         then
-            Append (Result, Text);
-            I := I + Name'Length;
-            return True;
-         end if;
-         return False;
-      end Entity_At;
+      type Text_Access is access String;
+      procedure Free is new Ada.Unchecked_Deallocation (String, Text_Access);
+      Result : Text_Access := new String (1 .. Html'Length);
+      Last   : Natural;
    begin
-      while I <= Html'Last loop
-         if Html (I) = '<' then
-            if not Skip_Block ("<style") and then not Skip_Block ("<script")
-            then
-               declare
-                  Is_Break : constant Boolean :=
-                    I + 2 <= Html'Last
-                    and then (Low (I + 1 .. I + 2) = "br"
-                              or else Low (I + 1 .. I + 2) = "p>"
-                              or else Low (I + 1 .. I + 2) = "/p"
-                              or else Low (I + 1 .. I + 2) = "tr");
-                  Close    : constant Natural := Index (Html (I .. Html'Last), ">");
-               begin
-                  if Is_Break then
-                     Append (Result, LF);
-                  end if;
-                  I := (if Close = 0 then Html'Last + 1 else Close + 1);
-               end;
-            end if;
-         elsif Html (I) = '&'
-           and then (Entity_At ("&nbsp;", " ") or else Entity_At ("&amp;", "&")
-                     or else Entity_At ("&lt;", "<")
-                     or else Entity_At ("&gt;", ">")
-                     or else Entity_At ("&quot;", """"))
-         then
-            null;
-         elsif Html (I) in LF | CR then
-            I := I + 1;
-         else
-            Append (Result, Html (I));
-            I := I + 1;
-         end if;
-      end loop;
-      return To_String (Result);
+      Mail_Text.Strip_Tags (Html, Result.all, Last);
+      return R : constant String := Result (1 .. Last) do
+         Free (Result);
+      end return;
    end Without_Tags;
 
    procedure Walk
      (Part  : String; Depth : Natural;
-      Plain, Html, Names : in out Unbounded_String)
+      Plain, Html, Names, Key : in out Unbounded_String)
    is
       use Ada.Strings.Fixed;
       use Mail_Header;
@@ -151,38 +69,34 @@ package body Mail_Mime is
       if Depth < Max_Depth and then Index (Kind, "multipart/") = Kind'First
       then
          declare
-            Mark    : constant String := "--" & Param (Kind_Raw, "boundary");
-            I       : Positive := Content'First;
-            Opened  : Natural := 0;
+            Mark   : constant String := "--" & Param (Kind_Raw, "boundary");
+            Pos    : Positive := Content'First;
+            Opened : Natural := 0;
+            Start, Next : Positive;
+            Found, Closing : Boolean;
          begin
-            if Mark'Length = 2 then
+            if Mark'Length = 2 or else Mark'Length > 200 then
                return;
             end if;
-            while I <= Content'Last loop
-               declare
-                  J    : constant Natural := Line_End (Content, I);
-                  Line : constant String :=
-                    Trim (Content
-                          (I .. (if J > I and then Content (J - 1) = CR
-                                 then J - 2 else J - 1)));
-                  Is_Mark : constant Boolean :=
-                    Line'Length >= Mark'Length
-                    and then Line (Line'First .. Line'First + Mark'Length - 1)
-                             = Mark;
-               begin
-                  if Is_Mark then
-                     if Opened /= 0 then
-                        Walk (Content (Opened .. I - 1), Depth + 1,
-                              Plain, Html, Names);
-                     end if;
-                     exit when Line = Mark & "--";
-                     Opened := Natural'Min (J + 1, Content'Last + 1);
-                  end if;
-                  exit when J >= Content'Last;
-                  I := J + 1;
-               end;
+            loop
+               Mail_Text.Next_Mark
+                 (Content, Mark, Pos, Start, Next, Found, Closing);
+               exit when not Found;
+               if Opened /= 0 then
+                  Walk (Content (Opened .. Start - 1), Depth + 1,
+                        Plain, Html, Names, Key);
+               end if;
+               exit when Closing or else Next > Content'Last;
+               Opened := Next;
+               Pos := Next;
             end loop;
          end;
+      elsif Index (Kind, "application/pgp-keys") = Kind'First then
+         if Length (Key) = 0 then
+            Key := To_Unbounded_String (Decoded_Content (Content, Encoding));
+         end if;
+         Append (Names, "Attachment: "
+                 & (if File = "" then "(public key)" else To_UTF_8 (File)) & LF);
       elsif File /= "" or else Index (To_Lower (Place), "attachment") /= 0
       then
          Append (Names, "Attachment: "
@@ -201,12 +115,27 @@ package body Mail_Mime is
    end Walk;
 
    function Readable (Raw : String) return String is
-      Plain, Html, Names : Unbounded_String;
+      Plain, Html, Names, Key : Unbounded_String;
    begin
-      Walk (Raw, 0, Plain, Html, Names);
+      Walk (Raw, 0, Plain, Html, Names, Key);
       return To_String
         ((if Length (Plain) > 0 then Plain else Html))
         & (if Length (Names) > 0 then LF & To_String (Names) else "");
    end Readable;
+
+   function Part_Body (Part : String) return String is
+     (Decoded_Content
+        (Part (Mail_Header.Body_Start (Part) .. Part'Last),
+         To_Lower (Mail_Header.Field (Part, "content-transfer-encoding"))));
+
+   function Attached_Key (Raw : String) return String is
+      Plain, Html, Names, Key : Unbounded_String;
+   begin
+      Walk (Raw, 0, Plain, Html, Names, Key);
+      return To_String (Key);
+   end Attached_Key;
+
+   function From_Base64 (S : String) return String is
+     (Decoded_Content (S, "base64"));
 
 end Mail_Mime;

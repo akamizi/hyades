@@ -31,7 +31,10 @@ begin
       Empty     => Mail_Boxes.Empty'Access,
       Log       => Mail_Log.Write_C'Access,
       Priority  => Mail_Boxes.Set_Priority'Access,
-      Label     => Mail_Boxes.Set_Label'Access);
+      Label     => Mail_Boxes.Set_Label'Access,
+      Decrypt   => Mail_Boxes.Decrypt'Access,
+      Sender    => Mail_Boxes.Sender'Access,
+      Key_Of    => Mail_Boxes.Key_Of'Access);
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
 exception
    when Error : others =>

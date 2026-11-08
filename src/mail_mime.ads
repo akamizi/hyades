@@ -5,4 +5,12 @@ package Mail_Mime is
 
    function Readable (Raw : String) return String;
 
+   --  The content of a single part, its transfer encoding undone.
+   function Part_Body (Part : String) return String;
+
+   --  The content of the first application/pgp-keys part, or "".
+   function Attached_Key (Raw : String) return String;
+
+   function From_Base64 (S : String) return String;
+
 end Mail_Mime;

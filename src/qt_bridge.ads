@@ -28,6 +28,10 @@ package Qt_Bridge is
    type Set_Fn is access procedure (Folder, Row, Value : int)
    with Convention => C;
 
+   type Text_Fn is access function
+     (Folder, Id : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
    type Move_Fn is access function (Folder, Id, Target : int) return int
    with Convention => C;
 
@@ -60,7 +64,10 @@ package Qt_Bridge is
       Empty     : Empty_Fn;
       Log       : Log_Fn;
       Priority  : Set_Fn;
-      Label     : Set_Fn) return int
+      Label     : Set_Fn;
+      Decrypt   : Text_Fn;
+      Sender    : Text_Fn;
+      Key_Of    : Text_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

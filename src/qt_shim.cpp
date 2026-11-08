@@ -1,6 +1,7 @@
 // The interface of the spike: Eudora Pro's layout over rows that Ada owns.
 // No Q_OBJECT anywhere, so the build needs no moc: signals go to lambdas.
 
+#include "gpg_shim.h"
 #include "qt_shim.h"
 
 #include <QtWidgets>
@@ -67,6 +68,9 @@ struct Callbacks {
   gd_empty_fn empty;
   gd_set_fn priority;
   gd_set_fn label;
+  gd_text_fn decrypt;
+  gd_text_fn sender;
+  gd_text_fn key_of;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -158,8 +162,8 @@ QIcon rowIcon(int column, const QString &value) {
 
 class MailModel : public QAbstractTableModel {
  public:
-  MailModel(int folder, int rows, Callbacks callbacks)
-      : folder_(folder), rows_(rows), cb_(callbacks) {}
+  MailModel(int folder, int rows, long total_k, Callbacks callbacks)
+      : folder_(folder), rows_(rows), total_k_(total_k), cb_(callbacks) {}
 
   int rowCount(const QModelIndex &parent) const override {
     return parent.isValid() ? 0 : rows_;
@@ -236,6 +240,7 @@ class MailModel : public QAbstractTableModel {
     emit dataChanged(index(row, Label), index(row, Label));
   }
 
+  int folder() const { return folder_; }
   long totalK() const { return total_k_; }
   int id(int row) const { return cb_.id_of(folder_, row); }
 
@@ -253,7 +258,7 @@ class MailModel : public QAbstractTableModel {
  private:
   int folder_;
   int rows_;
-  long total_k_ = 0;
+  long total_k_;
   Callbacks cb_;
 };
 
@@ -340,8 +345,8 @@ class Interface {
   }
 
   ~Interface() {
-    // views_ dies before mdi_, whose windows would then report to it.
-    for (auto &entry : views_) entry.second.sub->disconnect(&window_);
+    // Members die before mdi_, whose windows would then report to them.
+    for (QMdiSubWindow *sub : mdi_.subWindowList()) sub->disconnect(&window_);
   }
 
  private:
@@ -450,13 +455,28 @@ class Interface {
 
     QMenu *special = bar->addMenu("&Special");
     stub(special, "Make &Filter...");
+    add(special, "&Add Sender's Key", {}, [this] { addSendersKey(false); });
+    add(special, "&Look Up Sender's Key Online", {},
+        [this] { addSendersKey(true); });
     stub(special, "Make &Nickname...", Qt::CTRL | Qt::Key_K);
     special->addSeparator();
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
 
     QMenu *tools = bar->addMenu("T&ools");
     stub(tools, "&Filters");
-    stub(tools, "&Nicknames", Qt::CTRL | Qt::Key_L);
+    add(tools, "&Address Book", Qt::CTRL | Qt::Key_L, [this] { openBook(); });
+
+    QMenu *pgp = bar->addMenu("&PGP");
+    add(pgp, "&Keys...", {}, [this] { openKeys(); });
+    add(pgp, "&Generate Key Pair...", {}, [this] { generateKey(); });
+    add(pgp, "&Import Key...", {}, [this] { importKeyFile(); });
+    add(pgp, "E&xport Key...", {}, [this] { exportKey(); });
+    pgp->addSeparator();
+    stub(pgp, "&Encrypt Message");
+    stub(pgp, "&Sign Message");
+    pgp->addSeparator();
+    add(pgp, "&Decrypt Message", {}, [this] { decryptCurrent(); });
+    add(pgp, "&Verify Signature", {}, [this] { verifyCurrent(); });
 
     QMenu *themes = bar->addMenu("T&hemes");
     auto *theme_group = new QActionGroup(&window_);
@@ -518,7 +538,7 @@ class Interface {
         {-1, "", {}},
         {ToolFind, "Find (Ctrl+F)", later("Find")},
         {-1, "", {}},
-        {ToolBook, "Nicknames (Ctrl+L)", later("Nicknames")},
+        {ToolBook, "Address Book (Ctrl+L)", [this] { openBook(); }},
         {-1, "", {}},
         {ToolPrint, "Print", later("Print")},
         {-1, "", {}},
@@ -733,6 +753,443 @@ class Interface {
     logf("empty trash: %d messages", removed);
   }
 
+  // ------- PGP and the Address Book -------
+
+  struct Contact {
+    QString name, address, fingerprint;
+    bool verified = false;
+  };
+
+  QString bookPath() const {
+    return QString::fromLocal8Bit(qgetenv("HOME")) +
+           "/.local/share/GrumpyDove/addressbook";
+  }
+
+  void loadBook() {
+    contacts_.clear();
+    QFile file(bookPath());
+    if (!file.open(QIODevice::ReadOnly)) return;
+    for (const QByteArray &line : file.readAll().split('\n')) {
+      const QList<QByteArray> cells = line.split('\t');
+      if (cells.size() != 4) continue;
+      contacts_ << Contact{QString::fromUtf8(cells[0]),
+                           QString::fromUtf8(cells[1]),
+                           QString::fromUtf8(cells[2]), cells[3] == "verified"};
+    }
+  }
+
+  void saveBook() {
+    QDir().mkpath(QFileInfo(bookPath()).path());
+    QSaveFile file(bookPath());
+    if (file.open(QIODevice::WriteOnly)) {
+      for (const Contact &c : contacts_)
+        file.write((c.name + '\t' + c.address + '\t' + c.fingerprint + '\t' +
+                    (c.verified ? "verified" : "unverified") + '\n')
+                       .toUtf8());
+      if (file.commit()) return;
+    }
+    logf("ERR address book: cannot write %s", qPrintable(bookPath()));
+  }
+
+  QHash<QString, PgpKey> keyring() const {
+    std::string error;
+    QHash<QString, PgpKey> keys;
+    for (const PgpKey &key : pgp_keys(&error))
+      keys.insert(QString::fromStdString(key.fingerprint), key);
+    if (!error.empty()) logf("ERR keys: %s", error.c_str());
+    return keys;
+  }
+
+  QTableWidget *table(const QStringList &headers) {
+    auto *widget = new QTableWidget(0, headers.size());
+    widget->setHorizontalHeaderLabels(headers);
+    widget->setSelectionBehavior(QAbstractItemView::SelectRows);
+    widget->setSelectionMode(QAbstractItemView::SingleSelection);
+    widget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    widget->verticalHeader()->hide();
+    widget->horizontalHeader()->setStretchLastSection(true);
+    widget->setShowGrid(false);
+    return widget;
+  }
+
+  void fill(QTableWidget *widget, int row, const QStringList &cells) {
+    for (int column = 0; column < cells.size(); ++column)
+      widget->setItem(row, column, new QTableWidgetItem(cells[column]));
+  }
+
+  void refreshBook() {
+    if (!book_table_) return;
+    const auto keys = keyring();
+    book_table_->setRowCount(contacts_.size());
+    for (int i = 0; i < contacts_.size(); ++i) {
+      const Contact &c = contacts_[i];
+      const auto key = keys.constFind(c.fingerprint);
+      const bool have = key != keys.constEnd();
+      fill(book_table_, i,
+           {c.name, c.address, c.fingerprint,
+            c.verified ? "verified" : "unverified",
+            have ? QString::fromStdString(key->validity) : "not in keyring",
+            have ? QString::fromStdString(key->expires) : ""});
+    }
+  }
+
+  void openBook() {
+    if (book_sub_) {
+      mdi_.setActiveSubWindow(book_sub_);
+      return;
+    }
+    loadBook();
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    QHBoxLayout *bar = commandBar(outer);
+    QToolButton *mark = barButton(bar, "Mark Verified");
+    QToolButton *unmark = barButton(bar, "Mark Unverified");
+    QToolButton *remove = barButton(bar, "Remove");
+    bar->addStretch();
+    book_table_ = table(
+        {"Name", "Address", "Fingerprint", "Status", "Validity", "Expires"});
+    book_table_->setColumnWidth(0, 150);
+    book_table_->setColumnWidth(1, 190);
+    book_table_->setColumnWidth(2, 310);
+    outer->addWidget(book_table_);
+    auto setVerified = [this](bool verified) {
+      const int row = book_table_->currentRow();
+      if (row < 0 || row >= contacts_.size()) return;
+      contacts_[row].verified = verified;
+      logf("address book: %s marked %s",
+           qPrintable(contacts_[row].address),
+           verified ? "verified" : "unverified");
+      saveBook();
+      refreshBook();
+    };
+    QObject::connect(mark, &QToolButton::clicked, &window_,
+                     [setVerified] { setVerified(true); });
+    QObject::connect(unmark, &QToolButton::clicked, &window_,
+                     [setVerified] { setVerified(false); });
+    QObject::connect(remove, &QToolButton::clicked, &window_, [this] {
+      const int row = book_table_->currentRow();
+      if (row < 0 || row >= contacts_.size()) return;
+      logf("address book: removed %s", qPrintable(contacts_[row].address));
+      contacts_.removeAt(row);
+      saveBook();
+      refreshBook();
+    });
+    book_sub_ = child(page, "Address Book", book_table_);
+    book_sub_->resize(900, 360);
+    QObject::connect(book_sub_, &QObject::destroyed, &window_, [this] {
+      book_sub_ = nullptr;
+      book_table_ = nullptr;
+    });
+    refreshBook();
+  }
+
+  void refreshKeys() {
+    if (!keys_table_) return;
+    std::string error;
+    const std::vector<PgpKey> keys = pgp_keys(&error);
+    if (!error.empty()) logf("ERR keys: %s", error.c_str());
+    keys_table_->setSortingEnabled(false);  // or rows move while being filled
+    keys_table_->setRowCount(int(keys.size()));
+    for (int i = 0; i < int(keys.size()); ++i)
+      fill(keys_table_, i,
+           {QString::fromStdString(keys[i].name),
+            QString::fromStdString(keys[i].email),
+            QString::fromStdString(keys[i].fingerprint),
+            QString::fromStdString(keys[i].validity),
+            QString::fromStdString(keys[i].expires),
+            keys[i].secret ? "yes" : ""});
+    keys_table_->setSortingEnabled(true);
+  }
+
+  QString keyBackupPath() const {
+    return QString::fromLocal8Bit(qgetenv("HOME")) +
+           "/.local/state/GrumpyDove/removed-keys.asc";
+  }
+
+  // Public keys go to the backup first: no copy, no removal.
+  int removeKeys(const QStringList &prints, bool allow_secret) {
+    int removed = 0;
+    QDir().mkpath(QFileInfo(keyBackupPath()).path());
+    QFile backup(keyBackupPath());
+    if (!backup.open(QIODevice::Append)) {
+      logf("ERR keys: cannot write %s", qPrintable(keyBackupPath()));
+      say("Nothing removed: the backup cannot be written");
+      return 0;
+    }
+    for (const QString &print : prints) {
+      std::string armored;
+      std::string error = pgp_export(print.toStdString(), &armored);
+      if (error.empty() &&
+          backup.write(armored.data(), qint64(armored.size())) !=
+              qint64(armored.size()))
+        error = "backup failed";
+      backup.flush();
+      if (error.empty()) error = pgp_delete(print.toStdString(), allow_secret);
+      if (error.empty()) {
+        logf("keys: removed %s", qPrintable(print));
+        ++removed;
+      } else {
+        logf("ERR keys: %s not removed: %s", qPrintable(print), error.c_str());
+      }
+    }
+    refreshKeys();
+    refreshBook();
+    say(QString("Removed %1 of %2 keys; public copies in %3")
+            .arg(removed)
+            .arg(prints.size())
+            .arg(keyBackupPath()));
+    return removed;
+  }
+
+  void removeSelectedKey() {
+    const int row = keys_table_ ? keys_table_->currentRow() : -1;
+    if (row < 0) {
+      say("Select a key, then Remove");
+      return;
+    }
+    const QString print = keys_table_->item(row, 2)->text();
+    const QString who = keys_table_->item(row, 0)->text();
+    const bool secret = keys_table_->item(row, 5)->text() == "yes";
+    const QString text =
+        secret ? QString("%1 is one of YOUR SECRET KEYS.\n\n%2\n\nRemoving it "
+                         "cannot be undone: mail encrypted to it can never be "
+                         "read again, and the backup holds only the public "
+                         "part. gpg-agent will ask you to confirm too.\n\n"
+                         "Remove it?")
+                     .arg(who, print)
+               : QString("Remove the public key of %1?\n\n%2\n\nA copy goes to "
+                         "%3.")
+                     .arg(who, print, keyBackupPath());
+    const auto answer =
+        secret ? QMessageBox::warning(&window_, "Remove Key", text,
+                                      QMessageBox::Yes | QMessageBox::No,
+                                      QMessageBox::No)
+               : QMessageBox::question(&window_, "Remove Key", text);
+    if (answer == QMessageBox::Yes) removeKeys({print}, secret);
+  }
+
+  void openKeys() {
+    if (keys_sub_) {
+      mdi_.setActiveSubWindow(keys_sub_);
+      refreshKeys();
+      return;
+    }
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    QHBoxLayout *bar = commandBar(outer);
+    QObject::connect(barButton(bar, "Import"), &QToolButton::clicked, &window_,
+                     [this] { importKeyFile(); });
+    QObject::connect(barButton(bar, "Export"), &QToolButton::clicked, &window_,
+                     [this] { exportKey(); });
+    QObject::connect(barButton(bar, "Generate"), &QToolButton::clicked,
+                     &window_, [this] { generateKey(); });
+    QObject::connect(barButton(bar, "Remove"), &QToolButton::clicked, &window_,
+                     [this] { removeSelectedKey(); });
+    bar->addStretch();
+    keys_table_ =
+        table({"Name", "Address", "Fingerprint", "Validity", "Expires", "Secret"});
+    keys_table_->setColumnWidth(0, 150);
+    keys_table_->setColumnWidth(1, 190);
+    keys_table_->setColumnWidth(2, 310);
+    // "expired" sorts first; every other column sorts from its header.
+    keys_table_->horizontalHeader()->setSortIndicator(3, Qt::AscendingOrder);
+    outer->addWidget(keys_table_);
+    keys_sub_ = child(page, "PGP Keys", keys_table_);
+    keys_sub_->resize(900, 360);
+    QObject::connect(keys_sub_, &QObject::destroyed, &window_, [this] {
+      keys_sub_ = nullptr;
+      keys_table_ = nullptr;
+    });
+    refreshKeys();
+  }
+
+  void say(const QString &text) {
+    window_.statusBar()->showMessage(text, 6000);
+  }
+
+  void importKeyFile() {
+    const QString path =
+        QFileDialog::getOpenFileName(&window_, "Import PGP Key");
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+      say("Cannot read " + path);
+      return;
+    }
+    const QByteArray data = file.readAll();
+    std::string fingerprint;
+    const std::string error = pgp_import(data.toStdString(), &fingerprint);
+    if (!error.empty()) logf("ERR import: %s", error.c_str());
+    say(error.empty() ? "Key imported: " + QString::fromStdString(fingerprint)
+                      : "Not imported: " + QString::fromStdString(error));
+    refreshKeys();
+    refreshBook();
+  }
+
+  void exportKey() {
+    if (!keys_table_ || keys_table_->currentRow() < 0) {
+      openKeys();
+      say("Select a key, then Export");
+      return;
+    }
+    const QString print =
+        keys_table_->item(keys_table_->currentRow(), 2)->text();
+    const QString path = QFileDialog::getSaveFileName(
+        &window_, "Export PGP Public Key", print + ".asc");
+    if (path.isEmpty()) return;
+    std::string armored;
+    const std::string error = pgp_export(print.toStdString(), &armored);
+    QSaveFile file(path);
+    if (error.empty() && file.open(QIODevice::WriteOnly) &&
+        file.write(armored.data(), qint64(armored.size())) ==
+            qint64(armored.size()) &&
+        file.commit()) {
+      logf("exported public key %s", qPrintable(print));
+      say("Exported to " + path);
+      return;
+    }
+    logf("ERR export: %s", error.c_str());
+    say("Not exported");
+  }
+
+  void generateKey() {
+    bool ok = false;
+    const QString id = QInputDialog::getText(
+        &window_, "Generate Key Pair", "Name <address>:", QLineEdit::Normal, "",
+        &ok);
+    if (!ok || id.trimmed().isEmpty()) return;
+    say("Generating the key: gpg-agent will ask for a passphrase");
+    QApplication::processEvents();
+    const std::string error = pgp_generate(id.trimmed().toStdString());
+    if (!error.empty()) logf("ERR generate: %s", error.c_str());
+    say(error.empty() ? "Key generated"
+                      : "Not generated: " + QString::fromStdString(error));
+    refreshKeys();
+  }
+
+  // The message of the active window, or the one selected in the mailbox.
+  bool currentMessage(int *folder, int *id) {
+    QMdiSubWindow *active = mdi_.activeSubWindow();
+    const auto open = messages_.constFind(active);
+    if (open != messages_.constEnd()) {
+      *folder = open->folder;
+      *id = open->id;
+      return true;
+    }
+    const int row = currentRow();
+    if (row < 0) return false;
+    *folder = view_->model->folder();
+    *id = view_->model->id(row);
+    return true;
+  }
+
+  void decryptCurrent() {
+    const auto open = messages_.constFind(mdi_.activeSubWindow());
+    if (open == messages_.constEnd()) {
+      say("Open the message first");
+      return;
+    }
+    say("Decrypting: gpg-agent may ask for a passphrase");
+    QApplication::processEvents();
+    QByteArray buffer(1 << 24, Qt::Uninitialized);
+    const int n =
+        cb_.decrypt(open->folder, open->id, buffer.data(), buffer.size());
+    open->text->setPlainText(QString::fromUtf8(buffer.constData(), n));
+    buffer.fill('\0');  // the text must stay nowhere but in the window
+    logf("decrypt requested for message %d of folder %d", open->id,
+         open->folder);
+  }
+
+  void verifyCurrent() {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    const auto open = messages_.constFind(mdi_.activeSubWindow());
+    if (open == messages_.constEnd()) {
+      say("Open the message: its first line has the outcome");
+      return;
+    }
+    const QString first = open->text->toPlainText().section('\n', 0, 0);
+    say(first.startsWith("PGP: ") ? first : "No PGP in this message");
+  }
+
+  // A key never replaces the one recorded for an address.
+  void record(const QString &name, const QString &address,
+              const QString &print) {
+    loadBook();
+    for (Contact &c : contacts_) {
+      if (c.address.compare(address, Qt::CaseInsensitive) != 0) continue;
+      if (c.fingerprint == print) {
+        say("Already in the Address Book: " + address);
+        return;
+      }
+      logf("ERR address book: a different key for %s: recorded %s, offered %s",
+           qPrintable(address), qPrintable(c.fingerprint), qPrintable(print));
+      QMessageBox::warning(
+          &window_, "A different key",
+          QString("The Address Book has another key for %1.\n\nRecorded: %2\n"
+                  "Offered:  %3\n\nIt may be a renewed key, or an "
+                  "impersonation. The recorded key has been kept: compare "
+                  "the fingerprints with the person, and remove the entry "
+                  "if the new key is right.")
+              .arg(address, c.fingerprint, print));
+      return;
+    }
+    contacts_ << Contact{name, address, print, false};
+    saveBook();
+    logf("address book: added %s with key %s", qPrintable(address),
+         qPrintable(print));
+    say("Added to the Address Book, unverified: " + address);
+    refreshBook();
+  }
+
+  void addKeyFrom(int folder, int id, bool online) {
+    char sender[2048];
+    const int n = cb_.sender(folder, id, sender, sizeof sender);
+    const QStringList who = QString::fromUtf8(sender, n).split('\t');
+    if (who.size() != 2 || who[1].isEmpty()) {
+      say("This message has no sender's address");
+      return;
+    }
+    const QString address = who[1];
+    std::string fingerprint, error;
+    if (online) {
+      say("Looking up the key of " + address);
+      QApplication::processEvents();
+      error = pgp_locate(address.toStdString(), &fingerprint);
+    } else {
+      QByteArray buffer(1 << 22, Qt::Uninitialized);
+      const int size = cb_.key_of(folder, id, buffer.data(), buffer.size());
+      if (size == 0) {
+        say("This message carries no key: try Look Up Sender's Key Online");
+        return;
+      }
+      error = pgp_import(std::string(buffer.constData(), size), &fingerprint);
+    }
+    if (!error.empty()) {
+      logf("ERR key of %s: %s", qPrintable(address), error.c_str());
+      say("No key: " + QString::fromStdString(error));
+      return;
+    }
+    if (!pgp_key_names(fingerprint, address.toStdString())) {
+      logf("ERR key %s does not name %s", fingerprint.c_str(),
+           qPrintable(address));
+      QMessageBox::warning(
+          &window_, "Key of someone else",
+          QString("The key %1 does not name the sender, %2. It was not added "
+                  "to the Address Book.")
+              .arg(QString::fromStdString(fingerprint), address));
+      refreshKeys();
+      return;
+    }
+    record(who[0], address, QString::fromStdString(fingerprint));
+    refreshKeys();
+  }
+
+  void addSendersKey(bool online) {
+    int folder = 0, id = 0;
+    if (currentMessage(&folder, &id)) addKeyFrom(folder, id, online);
+  }
+
   void openNamed(const QString &name) {
     for (int i = 0; i < folders.size(); ++i)
       if (folders[i].name == name) {
@@ -780,7 +1237,7 @@ class Interface {
     connectStub(iconButton(bar, ToolRedirect, "Redirect"), "Redirect");
     bar->addStretch();
 
-    auto *model = new MailModel(folder, rows, cb_);
+    auto *model = new MailModel(folder, rows, total_k, cb_);
     auto *table = new QTableView;
     model->setParent(table);
     table->setModel(model);
@@ -803,8 +1260,8 @@ class Interface {
     const int widths[Columns - 1] = {22, 22, 22, 56, 180, 140, 44};
     for (int column = 0; column < Columns - 1; ++column)
       header->resizeSection(column, widths[column]);
+    header->setSortIndicator(Date, Qt::AscendingOrder);
     table->setSortingEnabled(true);
-    table->sortByColumn(Date, Qt::AscendingOrder);
     outer->addWidget(table);
 
     QObject::connect(table, &QTableView::activated, &window_,
@@ -825,8 +1282,6 @@ class Interface {
     sub->resize(820, 520);
     View &view = views_[folder];
     view = View{sub, table, model, counter};
-    model->reload();
-    table->sortByColumn(Date, Qt::AscendingOrder);
     view_ = &view;
     sub->show();
 
@@ -884,12 +1339,26 @@ class Interface {
     line->setFocusPolicy(Qt::ClickFocus);
     bar->addWidget(line, 1);
 
-    auto *text = new QPlainTextEdit(model->body(row));
+    const QString content = model->body(row);
+    const int id = model->id(row);
+    const int folder = model->folder();
+    if (content.startsWith("PGP: Unknown key"))
+      QObject::connect(barButton(bar, "Add Key"), &QToolButton::clicked,
+                       &window_, [this, folder, id] {
+                         addKeyFrom(folder, id, false);
+                       });
+    if (content.startsWith("PGP: Encrypted"))
+      QObject::connect(barButton(bar, "Decrypt"), &QToolButton::clicked,
+                       &window_, [this] { decryptCurrent(); });
+    auto *text = new QPlainTextEdit(content);
     text->setReadOnly(true);
     text->setFont(sheetFont());
     outer->addWidget(text);
 
-    child(page, who + ", " + subject, text);
+    QMdiSubWindow *sub = child(page, who + ", " + subject, text);
+    messages_[sub] = OpenMessage{folder, id, text};
+    QObject::connect(sub, &QObject::destroyed, &window_,
+                     [this, sub] { messages_.remove(sub); });
     logf("open message \"%s\": %lld ms", qPrintable(subject),
          (long long)timer.elapsed());
   }
@@ -951,7 +1420,19 @@ class Interface {
 
   QMainWindow window_;
   QMdiArea mdi_;
+  struct OpenMessage {
+    int folder;
+    int id;
+    QPlainTextEdit *text;
+  };
+
   Callbacks cb_;
+  QHash<QMdiSubWindow *, OpenMessage> messages_;
+  QList<Contact> contacts_;
+  QMdiSubWindow *book_sub_ = nullptr;
+  QTableWidget *book_table_ = nullptr;
+  QMdiSubWindow *keys_sub_ = nullptr;
+  QTableWidget *keys_table_ = nullptr;
   std::map<int, View> views_;
   View *view_ = nullptr;
 };
@@ -968,7 +1449,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_body_fn body, gd_sort_fn sort, gd_read_fn mark_read,
                       gd_id_of_fn id_of, gd_row_of_fn row_of, gd_move_fn move,
                       gd_commit_fn commit, gd_empty_fn empty, gd_log_fn log,
-                      gd_set_fn priority, gd_set_fn label) {
+                      gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
+                      gd_text_fn sender, gd_text_fn key_of) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -989,7 +1471,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
 
     Interface interface(
         Callbacks{open, cell, body, sort, mark_read, id_of, row_of, move,
-                  commit, empty, priority, label});
+                  commit, empty, priority, label, decrypt, sender, key_of});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

@@ -1,9 +1,9 @@
---  Reads the fields of a raw message on top of Mail_Decode, which is proved.
---  This unit, with its dates and encoded words, is plain Ada: no proof yet.
+--  What the rest of the program asks of a raw message, as strings. The reading
+--  itself is proved, in Mail_Decode and Mail_Text; this unit only sizes the
+--  buffers, on the heap since a part can be megabytes.
 
 package Mail_Header is
 
-   --  The index of the first character after the header block.
    function Body_Start (Raw : String) return Positive;
 
    function Line_End (Raw : String; From : Positive) return Positive;
@@ -16,6 +16,9 @@ package Mail_Header is
 
    --  The display name of a From value, or its address.
    function Who (From : String) return String;
+
+   --  The address of a From value, or "".
+   function Address (From : String) return String;
 
    --  Valid UTF-8 is returned as it is; anything else is read as Latin-1.
    function To_UTF_8 (S : String) return String;

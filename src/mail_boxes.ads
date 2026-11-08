@@ -19,6 +19,22 @@ package Mail_Boxes is
      (Folder, Row : int; Buf : System.Address; Cap : int) return int
    with Convention => C;
 
+   --  PGP's Decrypt Message: a status line, an empty line and the text. The
+   --  text is returned to the caller and goes nowhere else.
+   function Decrypt (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   --  "Name<TAB>address" of the sender.
+   function Sender (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   --  A key carried by the message, or nothing.
+   function Key_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
    procedure Sort (Folder, Column, Descending : int)
    with Convention => C;
 

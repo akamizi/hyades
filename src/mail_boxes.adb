@@ -1,17 +1,23 @@
 with Ada.Characters.Handling;
 with Ada.Containers.Generic_Array_Sort;
+with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Exceptions;
 with Ada.Strings.Fixed;
+with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with Ada.Text_IO;
 with Ada.Unchecked_Deallocation;
+with GNAT.Directory_Operations;
 with GNAT.OS_Lib;
+with GNAT.Strings;
 
 with Mail_Folders;
 with Mail_Header;
 with Mail_Log;
 with Mail_Mime;
+with Mail_Pgp;
 
 package body Mail_Boxes is
 
@@ -22,7 +28,7 @@ package body Mail_Boxes is
 
    type Message is record
       Path, Who, Subject, Date : Unbounded_String;
-      Who_Key, Subject_Key     : Unbounded_String;
+      Who_Key, Subject_Key     : GNAT.Strings.String_Access;
       Minutes  : Long_Long_Integer := 0;
       Size_K   : Natural := 0;
       Status   : Character := ' ';
@@ -50,8 +56,6 @@ package body Mail_Boxes is
    Bullet : constant String :=
      Character'Val (16#E2#) & Character'Val (16#80#) & Character'Val (16#A2#);
 
-   Sorting     : Box_Access;
-   Sort_Column : int := 5;
    Sort_Down   : Boolean := False;
 
    procedure Report (What : String) is
@@ -125,9 +129,34 @@ package body Mail_Boxes is
       return Low;
    end Subject_Key;
 
-   procedure Add (B : Box_Access; Path, File_Name : String;
-                  Size : Dirs.File_Size; From_New : Boolean)
-   is
+   function Last_Slash (Path : String) return Natural is
+   begin
+      for I in reverse Path'Range loop
+         if Path (I) = '/' then
+            return I;
+         end if;
+      end loop;
+      return 0;
+   end Last_Slash;
+
+   function File_Part (Path : String) return String is
+     (Path (Last_Slash (Path) + 1 .. Path'Last));
+
+   --  The Maildir that holds Path, which is in its cur/ or new/.
+   function Maildir_Of (Path : String) return String is
+      Dir : constant String := Path (Path'First .. Last_Slash (Path) - 1);
+   begin
+      return Dir (Dir'First .. Last_Slash (Dir) - 1);
+   end Maildir_Of;
+
+   procedure Set_Keys (M : in out Message) is
+   begin
+      M.Who_Key := new String'
+        (Ada.Characters.Handling.To_Lower (To_String (M.Who)));
+      M.Subject_Key := new String'(Subject_Key (To_String (M.Subject)));
+   end Set_Keys;
+
+   function Parsed (Path : String) return Message is
       use Ada.Strings.Fixed;
       use Mail_Header;
       use type Dirs.File_Size;
@@ -139,13 +168,11 @@ package body Mail_Boxes is
       Label    : constant String := Field (Raw, "x-grumpydove-label");
       Kind     : constant String := Field (Raw, "content-type");
    begin
-      M.Path := To_Unbounded_String (Path);
       M.Who := To_Unbounded_String (Who (Field (Raw, "from")));
       M.Subject := To_Unbounded_String (Decode_Words (Field (Raw, "subject")));
       Parse_Date (Field (Raw, "date"), M.Minutes, Text, Last);
       M.Date := To_Unbounded_String (Text (1 .. Last));
-      M.Size_K := Natural ((Size + 1023) / 1024);
-      M.Status := Status_Of (File_Name, From_New);
+      M.Size_K := Natural ((Dirs.Size (Path) + 1023) / 1024);
       if Priority'Length > 0 and then Priority (Priority'First) in '1' .. '5'
       then
          M.Priority :=
@@ -154,51 +181,254 @@ package body Mail_Boxes is
       if Label'Length > 0 and then Label (Label'First) in '1' .. '7' then
          M.Label := Character'Pos (Label (Label'First)) - Character'Pos ('0');
       end if;
-      M.Who_Key := To_Unbounded_String
-        (Ada.Characters.Handling.To_Lower (To_String (M.Who)));
-      M.Subject_Key := To_Unbounded_String (Subject_Key (To_String (M.Subject)));
       M.Attached := Index (Kind, "ultipart/mixed") /= 0;
-      B.Messages.Append (M);
-      B.Total := B.Total + long (M.Size_K);
-   end Add;
+      return M;
+   end Parsed;
 
-   procedure Load_Dir (B : Box_Access; Dir : String; From_New : Boolean) is
-      use Dirs;
-      Search : Search_Type;
-      Item   : Directory_Entry_Type;
+   ---------------
+   -- Summaries --
+   ---------------
+
+   Summary_Name : constant String := "/.grumpydove-summary";
+   Summary_Head : constant String := "grumpydove-summary 1";
+   Tab          : constant Character := Character'Val (9);
+
+   package Summary_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => Message, Hash => Ada.Strings.Hash,
+      Equivalent_Keys => "=");
+
+   function Base_Of (File_Name : String) return String is
+      Mark : constant Natural := Ada.Strings.Fixed.Index (File_Name, ":2,");
    begin
-      if not Exists (Dir) then  -- Thunderbird creates new/ only when needed
+      return (if Mark = 0 then File_Name
+              else File_Name (File_Name'First .. Mark - 1));
+   end Base_Of;
+
+   function Clean (S : String) return String is
+      Result : String := S;
+   begin
+      for C of Result loop
+         if C in Tab | Character'Val (10) | Character'Val (13) then
+            C := ' ';
+         end if;
+      end loop;
+      return Result;
+   end Clean;
+
+   function Entry_Line (Base : String; M : Message) return String is
+     (Base & Tab & Trimmed (M.Size_K'Image) & Tab & Trimmed (M.Minutes'Image)
+      & Tab & Trimmed (M.Priority'Image) & Tab & Trimmed (M.Label'Image) & Tab
+      & (if M.Attached then "1" else "0") & Tab & Clean (To_String (M.Date))
+      & Tab & Clean (To_String (M.Who))
+      & Tab & Clean (To_String (M.Subject)));
+
+   type Text_Access is access String;
+   procedure Free_Text is new Ada.Unchecked_Deallocation (String, Text_Access);
+
+   function Read_All (Path : String) return Text_Access is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Path, Binary);
+   begin
+      if Fd = Invalid_FD then
+         return null;
+      end if;
+      declare
+         Data : Text_Access := new String (1 .. Natural (File_Length (Fd)));
+         Got  : Natural := 0;
+         N    : Integer;
+      begin
+         while Got < Data'Last loop
+            N := Read (Fd, Data (Got + 1)'Address, Data'Last - Got);
+            exit when N <= 0;
+            Got := Got + N;
+         end loop;
+         Close (Fd);
+         if Got /= Data'Last then
+            Free_Text (Data);
+         end if;
+         return Data;
+      end;
+   end Read_All;
+
+   --  One line of the summary, later lines overriding earlier ones. A line
+   --  that does not parse is ignored, and its message read again.
+   procedure Take_Line (Line : String; Map : in out Summary_Maps.Map) is
+      Stops : array (1 .. 8) of Natural := [others => 0];
+      Count : Natural := 0;
+      M     : Message;
+   begin
+      if Line'Length > 1 and then Line (Line'First) = '-' then
+         Map.Exclude (Line (Line'First + 1 .. Line'Last));
          return;
       end if;
-      Start_Search (Search, Dir, "", [Ordinary_File => True, others => False]);
-      while More_Entries (Search) loop
-         Get_Next_Entry (Search, Item);
+      for I in Line'Range loop
+         if Line (I) = Tab and then Count < 8 then
+            Count := Count + 1;
+            Stops (Count) := I;
+         end if;
+      end loop;
+      if Count /= 8 then
+         return;
+      end if;
+      M.Size_K := Natural'Value (Line (Stops (1) + 1 .. Stops (2) - 1));
+      M.Minutes :=
+        Long_Long_Integer'Value (Line (Stops (2) + 1 .. Stops (3) - 1));
+      M.Priority := Natural'Value (Line (Stops (3) + 1 .. Stops (4) - 1));
+      M.Label := Natural'Value (Line (Stops (4) + 1 .. Stops (5) - 1));
+      M.Attached := Line (Stops (5) + 1 .. Stops (6) - 1) = "1";
+      M.Date := To_Unbounded_String (Line (Stops (6) + 1 .. Stops (7) - 1));
+      M.Who := To_Unbounded_String (Line (Stops (7) + 1 .. Stops (8) - 1));
+      M.Subject := To_Unbounded_String (Line (Stops (8) + 1 .. Line'Last));
+      Map.Include (Line (Line'First .. Stops (1) - 1), M);
+   exception
+      when others =>
+         null;
+   end Take_Line;
+
+   --  Returns how many lines the file held.
+   procedure Read_Summary
+     (Dir : String; Map : in out Summary_Maps.Map; Lines : out Natural)
+   is
+      Data : Text_Access := Read_All (Dir & Summary_Name);
+      I    : Natural := 1;
+      LF   : constant Character := Character'Val (10);
+   begin
+      Lines := 0;
+      if Data = null then
+         return;
+      end if;
+      while I <= Data'Last loop
+         declare
+            J : Natural := I;
          begin
-            Add (B, Full_Name (Item), Simple_Name (Item), Size (Item),
-                 From_New);
-         exception
-            when Error : others =>
-               Report (Full_Name (Item) & ": "
-                       & Ada.Exceptions.Exception_Message (Error));
+            while J <= Data'Last and then Data (J) /= LF loop
+               J := J + 1;
+            end loop;
+            if Lines = 0 and then Data (I .. J - 1) /= Summary_Head then
+               Mail_Log.Write ("summary of " & Dir & " has an unknown format");
+               Map.Clear;
+               exit;
+            end if;
+            if Lines > 0 and then J <= Data'Last then  -- a torn last line is not taken
+               Take_Line (Data (I .. J - 1), Map);
+            end if;
+            Lines := Lines + 1;
+            I := J + 1;
          end;
       end loop;
-      End_Search (Search);
+      Free_Text (Data);
+   end Read_Summary;
+
+   procedure Append_Summary (Dir, Line : String) is
+      use Ada.Text_IO;
+      Path : constant String := Dir & Summary_Name;
+      File : File_Type;
+   begin
+      if not Dirs.Exists (Path) then
+         return;  -- nothing to correct: the next opening reads the messages
+      end if;
+      Open (File, Append_File, Path);
+      Put_Line (File, Line);
+      Close (File);
+   exception
+      when Error : others =>
+         Report ("cannot append to " & Path & ": "
+                 & Ada.Exceptions.Exception_Information (Error));
+   end Append_Summary;
+
+   procedure Write_Summary (Dir : String; B : Box_Access) is
+      use Ada.Text_IO;
+      Path : constant String := Dir & Summary_Name;
+      Temp : constant String := Path & ".tmp";
+      File : File_Type;
+      Done : Boolean;
+   begin
+      Create (File, Out_File, Temp);
+      Put_Line (File, Summary_Head);
+      for M of B.Messages loop
+         Put_Line (File, Entry_Line (Base_Of (File_Part (To_String (M.Path))), M));
+      end loop;
+      Close (File);
+      GNAT.OS_Lib.Rename_File (Temp, Path, Done);
+      if not Done then
+         Report ("cannot rename " & Temp);
+      end if;
+   exception
+      when Error : others =>
+         Report ("cannot write " & Path & ": "
+                 & Ada.Exceptions.Exception_Information (Error));
+   end Write_Summary;
+
+   --  Names only: readdir costs nothing, a stat for each file would.
+   procedure Load_Dir
+     (B     : Box_Access; Dir : String; From_New : Boolean;
+      Known : Summary_Maps.Map; Found, Fresh : in out Natural)
+   is
+      use GNAT.Directory_Operations;
+      Handle : Dir_Type;
+      Name   : String (1 .. 1024);
+      Last   : Natural;
+   begin
+      if not Dirs.Exists (Dir) then  -- Thunderbird creates new/ only when needed
+         return;
+      end if;
+      Open (Handle, Dir);
+      loop
+         Read (Handle, Name, Last);
+         exit when Last = 0;
+         if Name (1) /= '.' then
+            declare
+               File : constant String := Name (1 .. Last);
+               Path : constant String := Dir & "/" & File;
+               Base : constant String := Base_Of (File);
+               At_Base : constant Summary_Maps.Cursor := Known.Find (Base);
+               M    : Message;
+            begin
+               if Summary_Maps.Has_Element (At_Base) then
+                  M := Summary_Maps.Element (At_Base);
+                  Found := Found + 1;
+               else
+                  M := Parsed (Path);
+                  Fresh := Fresh + 1;
+               end if;
+               Set_Keys (M);
+               M.Path := To_Unbounded_String (Path);
+               M.Status := Status_Of (File, From_New);
+               B.Messages.Append (M);
+               B.Total := B.Total + long (M.Size_K);
+            exception
+               when Error : others =>
+                  Report (Path & ": "
+                          & Ada.Exceptions.Exception_Information (Error));
+            end;
+         end if;
+      end loop;
+      Close (Handle);
    end Load_Dir;
 
-   function Earlier (Left, Right : Positive) return Boolean is
-      A : Message renames Sorting.Messages.Constant_Reference (Left);
-      B : Message renames Sorting.Messages.Constant_Reference (Right);
+   ----------
+   -- Sort --
+   ----------
 
-      function Less (X, Y : Message) return Boolean is
-        (case Sort_Column is
-            when 0      => X.Status < Y.Status,
-            when 1      => X.Priority < Y.Priority,
-            when 2      => X.Attached > Y.Attached,
-            when 3      => X.Label < Y.Label,
-            when 4      => X.Who_Key < Y.Who_Key,
-            when 6      => X.Size_K < Y.Size_K,
-            when 7      => X.Subject_Key < Y.Subject_Key,
-            when others => X.Minutes < Y.Minutes);
+   type Sort_Key is record
+      Number  : Long_Long_Integer := 0;
+      Text    : GNAT.Strings.String_Access;
+      Minutes : Long_Long_Integer := 0;
+   end record;
+   type Key_Array is array (Positive range <>) of Sort_Key;
+   type Key_Access is access Key_Array;
+   procedure Free_Keys is new Ada.Unchecked_Deallocation (Key_Array, Key_Access);
+
+   Keys : Key_Access;
+
+   function Earlier (Left, Right : Positive) return Boolean is
+      use type GNAT.Strings.String_Access;
+      A : Sort_Key renames Keys (Left);
+      B : Sort_Key renames Keys (Right);
+
+      function Less (X, Y : Sort_Key) return Boolean is
+        (if X.Text /= null then X.Text.all < Y.Text.all
+         else X.Number < Y.Number);
    begin
       if Less (A, B) then
          return not Sort_Down;
@@ -230,8 +460,20 @@ package body Mail_Boxes is
             if Path = "" then
                return -1;
             end if;
-            Load_Dir (B, Path & "/cur", False);
-            Load_Dir (B, Path & "/new", True);
+            declare
+               Known : Summary_Maps.Map;
+               Lines, Found, Fresh : Natural := 0;
+            begin
+               Read_Summary (Path, Known, Lines);
+               Load_Dir (B, Path & "/cur", False, Known, Found, Fresh);
+               Load_Dir (B, Path & "/new", True, Known, Found, Fresh);
+               Mail_Log.Write
+                 ("summary of " & Path & ":" & Found'Image & " known,"
+                  & Fresh'Image & " read," & Lines'Image & " lines");
+               if Fresh > 0 or else Lines /= Found + 1 then
+                  Write_Summary (Path, B);
+               end if;
+            end;
             Boxes (Folder) := B;
             Commit (Folder);
          end;
@@ -296,9 +538,15 @@ package body Mail_Boxes is
       M   : Message renames
         B.Messages.Constant_Reference (B.Order (Positive (Row + 1)));
       Raw : constant String := Read_File (To_String (M.Path), Body_Size);
+      Whole : constant Boolean := Raw'Length < Body_Size;
+
+      function Pgp_Line (Text : String) return String is
+        (if Text = "" then "" else "PGP: " & Text & LF);
       begin
       return Put
-        ("Date: " & To_UTF_8 (Field (Raw, "date")) & LF
+        ((if Whole then Pgp_Line (Mail_Pgp.Outcome (Raw))
+          else "PGP: not checked, the message is over 1 MB" & LF)
+         & "Date: " & To_UTF_8 (Field (Raw, "date")) & LF
          & "From: " & Decode_Words (Field (Raw, "from")) & LF
          & "To: " & Decode_Words (Field (Raw, "to")) & LF
          & "Subject: " & Decode_Words (Field (Raw, "subject")) & LF & LF
@@ -311,36 +559,106 @@ package body Mail_Boxes is
          return 0;
    end Message_Body;
 
+   --  Larger than any mail worth decrypting here, and bounded.
+   Whole_Limit : constant := 64 * 1024 * 1024;
+
+   function With_Whole
+     (Folder, Id : int; Buf : System.Address; Cap : int;
+      Action : access function (Raw : String) return String) return int
+   is
+   begin
+      declare
+         Path : constant String :=
+           To_String (Boxes (Folder).Messages (Positive (Id)).Path);
+         use type Dirs.File_Size;
+      begin
+         if Dirs.Size (Path) > Whole_Limit then
+            return Put ("The message is too large for this", Buf, Cap);
+         end if;
+         declare
+            Data : Text_Access := Read_All (Path);
+         begin
+            if Data = null then
+               Report ("cannot read " & Path);
+               return 0;
+            end if;
+            return N : constant int := Put (Action (Data.all), Buf, Cap) do
+               Free_Text (Data);
+            end return;
+         end;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end With_Whole;
+
+   function Decrypt (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is (With_Whole (Folder, Id, Buf, Cap, Mail_Pgp.Decrypted'Access));
+
+   function Key_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is (With_Whole (Folder, Id, Buf, Cap, Mail_Pgp.Key_Data'Access));
+
+   function Sender (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is
+   begin
+      declare
+         use Mail_Header;
+         M    : Message renames
+           Boxes (Folder).Messages.Constant_Reference (Positive (Id));
+         Raw  : constant String := Read_File (To_String (M.Path), Head_Size);
+         From : constant String := Field (Raw, "from");
+      begin
+         return Put (Clean (Who (From)) & Tab & Clean (Address (From)), Buf, Cap);
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Sender;
+
    procedure Sort (Folder, Column, Descending : int) is
    begin
-      Sorting := Boxes (Folder);
-      Sort_Column := Column;
       Sort_Down := Descending /= 0;
-      Sort_Order (Sorting.Order.all);
+      declare
+         B : constant Box_Access := Boxes (Folder);
+      begin
+         Keys := new Key_Array (1 .. Natural (B.Messages.Length));
+         for I in Keys'Range loop
+            declare
+               M : Message renames B.Messages.Constant_Reference (I);
+            begin
+               Keys (I).Minutes := M.Minutes;
+               case Column is
+                  when 0 =>
+                     Keys (I).Number := Character'Pos (M.Status);
+                  when 1 =>
+                     Keys (I).Number := Long_Long_Integer (M.Priority);
+                  when 2 =>
+                     Keys (I).Number := (if M.Attached then 0 else 1);
+                  when 3 =>
+                     Keys (I).Number := Long_Long_Integer (M.Label);
+                  when 4 =>
+                     Keys (I).Text := M.Who_Key;
+                  when 6 =>
+                     Keys (I).Number := Long_Long_Integer (M.Size_K);
+                  when 7 =>
+                     Keys (I).Text := M.Subject_Key;
+                  when others =>
+                     Keys (I).Number := M.Minutes;
+               end case;
+            end;
+         end loop;
+         Sort_Order (B.Order.all);
+         Free_Keys (Keys);
+      end;
    exception
       when Error : others =>
          Report (Ada.Exceptions.Exception_Information (Error));
    end Sort;
-
-   function Last_Slash (Path : String) return Natural is
-   begin
-      for I in reverse Path'Range loop
-         if Path (I) = '/' then
-            return I;
-         end if;
-      end loop;
-      return 0;
-   end Last_Slash;
-
-   function File_Part (Path : String) return String is
-     (Path (Last_Slash (Path) + 1 .. Path'Last));
-
-   --  The Maildir that holds Path, which is in its cur/ or new/.
-   function Maildir_Of (Path : String) return String is
-      Dir : constant String := Path (Path'First .. Last_Slash (Path) - 1);
-   begin
-      return Dir (Dir'First .. Last_Slash (Dir) - 1);
-   end Maildir_Of;
 
    --  Never replaces a file: rename(2) would, silently.
    function Renamed (From, To : String) return Boolean is
@@ -533,6 +851,20 @@ package body Mail_Boxes is
       return Ok;
    end Rewritten;
 
+   --  Before a change: a crash during it then costs a re-read, not a lie.
+   procedure Forget (M : Message) is
+      Path : constant String := To_String (M.Path);
+   begin
+      Append_Summary (Maildir_Of (Path), "-" & Base_Of (File_Part (Path)));
+   end Forget;
+
+   procedure Remember (M : Message) is
+      Path : constant String := To_String (M.Path);
+   begin
+      Append_Summary
+        (Maildir_Of (Path), Entry_Line (Base_Of (File_Part (Path)), M));
+   end Remember;
+
    procedure Set_Priority (Folder, Row, Value : int) is
    begin
       declare
@@ -540,13 +872,17 @@ package body Mail_Boxes is
       Id : constant Positive := B.Order (Positive (Row + 1));
       M  : Message := B.Messages (Id);
       begin
-      if Value in 1 .. 5
-        and then Rewritten
-          (To_String (M.Path), "x-priority",
-           (if Value = 3 then "" else "X-Priority:" & Value'Image))
+      if Value not in 1 .. 5 then
+         return;
+      end if;
+      Forget (M);
+      if Rewritten
+        (To_String (M.Path), "x-priority",
+         (if Value = 3 then "" else "X-Priority:" & Value'Image))
       then
          M.Priority := Natural (Value);
          B.Messages.Replace_Element (Id, M);
+         Remember (M);
       end if;
       end;
    exception
@@ -561,13 +897,17 @@ package body Mail_Boxes is
       Id : constant Positive := B.Order (Positive (Row + 1));
       M  : Message := B.Messages (Id);
       begin
-      if Value in 0 .. 7
-        and then Rewritten
-          (To_String (M.Path), "x-grumpydove-label",
-           (if Value = 0 then "" else "X-GrumpyDove-Label:" & Value'Image))
+      if Value not in 0 .. 7 then
+         return;
+      end if;
+      Forget (M);
+      if Rewritten
+        (To_String (M.Path), "x-grumpydove-label",
+         (if Value = 0 then "" else "X-GrumpyDove-Label:" & Value'Image))
       then
          M.Label := Natural (Value);
          B.Messages.Replace_Element (Id, M);
+         Remember (M);
       end if;
       end;
    exception

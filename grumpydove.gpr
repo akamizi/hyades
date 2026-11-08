@@ -15,7 +15,8 @@ project Grumpydove is
          "-I" & Qt_Include,
          "-I" & Qt_Include & "/QtCore",
          "-I" & Qt_Include & "/QtGui",
-         "-I" & Qt_Include & "/QtWidgets");
+         "-I" & Qt_Include & "/QtWidgets",
+         "-I" & External ("GPGME_INCLUDE", "/usr/include"));
    end Compiler;
 
    package Binder is
@@ -24,7 +25,8 @@ project Grumpydove is
 
    package Linker is
       for Default_Switches ("Ada") use
-        ("-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++");
+        ("-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++",
+         External ("GPGME_LIB", "-lgpgme"));
    end Linker;
 
 end Grumpydove;

@@ -1,0 +1,244 @@
+with Ada.Characters.Handling; use Ada.Characters.Handling;
+with Ada.Strings.Fixed;
+with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with Interfaces.C; use Interfaces.C;
+with Interfaces.C.Strings;
+with System;
+
+with Mail_Header;
+with Mail_Mime;
+with Mail_Text;
+
+package body Mail_Pgp is
+
+   use Ada.Strings.Fixed;
+   package CS renames Interfaces.C.Strings;
+
+   LF : constant Character := Character'Val (10);
+   CR : constant Character := Character'Val (13);
+
+   Status_Size : constant := 1024;
+
+   function Verify_Detached
+     (Data : System.Address; Len : int; Sig : System.Address; Sig_Len : int;
+      Status : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_pgp_verify_detached";
+
+   function Verify_Clear
+     (Data : System.Address; Len : int; Status : System.Address; Cap : int)
+      return int
+   with Import, Convention => C, External_Name => "gd_pgp_verify_clear";
+
+   function Decrypt
+     (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
+      Plain_Len : out int; Status : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_pgp_decrypt";
+
+   procedure Free_Plain (Plain : CS.chars_ptr)
+   with Import, Convention => C, External_Name => "gd_pgp_free";
+
+   Begin_Message : constant String := "-----BEGIN PGP MESSAGE-----";
+   End_Message   : constant String := "-----END PGP MESSAGE-----";
+   Begin_Signed  : constant String := "-----BEGIN PGP SIGNED MESSAGE-----";
+   End_Signature : constant String := "-----END PGP SIGNATURE-----";
+   Begin_Key     : constant String := "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+   End_Key       : constant String := "-----END PGP PUBLIC KEY BLOCK-----";
+
+   function Kind_Of (Raw : String) return String is
+     (To_Lower (Mail_Header.Field (Raw, "content-type")));
+
+   function Starts (S, Head : String) return Boolean is
+     (S'Length >= Head'Length
+      and then S (S'First .. S'First + Head'Length - 1) = Head);
+
+   --  What to look for inline: the bytes of a single part, as sent.
+   function Text_Of (Raw : String) return String is
+     (if Starts (Kind_Of (Raw), "multipart/") then Mail_Mime.Readable (Raw)
+      else Mail_Mime.Part_Body (Raw));
+
+   --  From the first Open to the end of the last Close after it, or "".
+   function Armored (S, Open, Close : String) return String is
+      A : constant Natural := Index (S, Open);
+      B : constant Natural :=
+        (if A = 0 then 0 else Index (S (A .. S'Last), Close));
+   begin
+      return (if B = 0 then "" else S (A .. B + Close'Length - 1));
+   end Armored;
+
+   --  RFC 3156 signs the canonical form, and a Maildir keeps bare LF.
+   function Canonical (S : String) return String is
+      Result : Unbounded_String;
+      Prev   : Character := ' ';
+   begin
+      for C of S loop
+         if C = LF and then Prev /= CR then
+            Append (Result, CR);
+         end if;
+         Append (Result, C);
+         Prev := C;
+      end loop;
+      return To_String (Result);
+   end Canonical;
+
+   --  The ranges of the first two parts of a multipart body.
+   procedure Two_Parts
+     (Raw : String; F1, L1, F2, L2 : out Natural; Found : out Boolean)
+   is
+      Kind_Raw : constant String := Mail_Header.Field (Raw, "content-type");
+      First, Last : Natural;
+      Start_At : constant Positive := Mail_Header.Body_Start (Raw);
+      Content  : String renames Raw (Start_At .. Raw'Last);
+      A, B, Na, Nb : Positive;
+      Hit, Closing : Boolean;
+   begin
+      F1 := 0; L1 := 0; F2 := 0; L2 := 0;
+      Found := False;
+      Mail_Text.Param (Kind_Raw, "boundary", First, Last);
+      if Last = 0 or else Last - First + 3 > 200 or else Content'Length = 0 then
+         return;
+      end if;
+      declare
+         Mark : constant String := "--" & Kind_Raw (First .. Last);
+      begin
+         Mail_Text.Next_Mark (Content, Mark, Content'First, A, Na, Hit, Closing);
+         if not Hit or else Closing or else Na > Content'Last then
+            return;
+         end if;
+         Mail_Text.Next_Mark (Content, Mark, Na, B, Nb, Hit, Closing);
+         if not Hit or else Closing or else Nb > Content'Last or else B <= Na then
+            return;
+         end if;
+         F1 := Na;
+         L1 := B - 1;
+         --  The line break before a boundary belongs to the boundary.
+         if L1 >= F1 and then Raw (L1) = LF then
+            L1 := L1 - 1;
+            if L1 >= F1 and then Raw (L1) = CR then
+               L1 := L1 - 1;
+            end if;
+         end if;
+         F2 := Nb;
+         Mail_Text.Next_Mark (Content, Mark, Nb, A, Na, Hit, Closing);
+         L2 := (if Hit then A - 1 else Raw'Last);
+         Found := True;
+      end;
+   end Two_Parts;
+
+   function Check_Clear (Armor : String) return String is
+      Status : aliased String (1 .. Status_Size);
+      N : constant int := Verify_Clear
+        (Armor'Address, Armor'Length, Status'Address, Status_Size);
+   begin
+      return Status (1 .. Natural (N));
+   end Check_Clear;
+
+   function Outcome (Raw : String) return String is
+      Kind : constant String := Kind_Of (Raw);
+   begin
+      if Starts (Kind, "multipart/encrypted") then
+         return "Encrypted: use PGP > Decrypt Message";
+      elsif Starts (Kind, "multipart/signed") then
+         declare
+            F1, L1, F2, L2 : Natural;
+            Found : Boolean;
+         begin
+            Two_Parts (Raw, F1, L1, F2, L2, Found);
+            if not Found then
+               return "Signed, but its parts cannot be found";
+            end if;
+            declare
+               Data   : constant String := Canonical (Raw (F1 .. L1));
+               Sig    : constant String := Mail_Mime.Part_Body (Raw (F2 .. L2));
+               Status : aliased String (1 .. Status_Size);
+               N : constant int := Verify_Detached
+                 (Data'Address, Data'Length, Sig'Address, Sig'Length,
+                  Status'Address, Status_Size);
+            begin
+               return Status (1 .. Natural (N));
+            end;
+         end;
+      end if;
+      declare
+         Text : constant String := Text_Of (Raw);
+      begin
+         if Index (Text, Begin_Message) /= 0 then
+            return "Encrypted: use PGP > Decrypt Message";
+         end if;
+         declare
+            Armor : constant String :=
+              Armored (Text, Begin_Signed, End_Signature);
+         begin
+            return (if Armor = "" then "" else Check_Clear (Armor));
+         end;
+      end;
+   end Outcome;
+
+   function Run_Decrypt (Cipher : String; As_Mime : Boolean) return String is
+      Status : aliased String (1 .. Status_Size);
+      Plain  : CS.chars_ptr;
+      Size   : int;
+      N      : int;
+      use type CS.chars_ptr;
+   begin
+      if Cipher = "" then
+         return "Nothing to decrypt in this message";
+      end if;
+      N := Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
+                    Status'Address, Status_Size);
+      if Plain = CS.Null_Ptr then
+         return Status (1 .. Natural (N));
+      end if;
+      declare
+         Bytes : constant String := To_Ada
+           (CS.Value (Plain, size_t (Size)), Trim_Nul => False);
+      begin
+         Free_Plain (Plain);
+         return Status (1 .. Natural (N)) & LF & LF
+           & (if As_Mime then Mail_Mime.Readable (Bytes)
+              else Mail_Header.To_UTF_8 (Bytes));
+      end;
+   end Run_Decrypt;
+
+   function Decrypted (Raw : String) return String is
+   begin
+      if Starts (Kind_Of (Raw), "multipart/encrypted") then
+         declare
+            F1, L1, F2, L2 : Natural;
+            Found : Boolean;
+         begin
+            Two_Parts (Raw, F1, L1, F2, L2, Found);
+            return (if Found
+                    then Run_Decrypt (Mail_Mime.Part_Body (Raw (F2 .. L2)), True)
+                    else "Encrypted, but its parts cannot be found");
+         end;
+      end if;
+      return Run_Decrypt
+        (Armored (Text_Of (Raw), Begin_Message, End_Message), False);
+   end Decrypted;
+
+   function Key_Data (Raw : String) return String is
+      Attached : constant String := Mail_Mime.Attached_Key (Raw);
+   begin
+      if Attached /= "" then
+         return Attached;
+      end if;
+      declare
+         Pasted : constant String :=
+           Armored (Text_Of (Raw), Begin_Key, End_Key);
+      begin
+         if Pasted /= "" then
+            return Pasted;
+         end if;
+      end;
+      declare
+         Header : constant String := Mail_Header.Field (Raw, "autocrypt");
+         First  : Positive;
+         Last   : Natural;
+      begin
+         Mail_Text.Param (Header, "keydata", First, Last);
+         return (if Last = 0 then ""
+                 else Mail_Mime.From_Base64 (Header (First .. Last)));
+      end;
+   end Key_Data;
+
+end Mail_Pgp;

@@ -19,6 +19,7 @@ typedef void (*gd_commit_fn)(int folder);
 typedef int (*gd_empty_fn)(int folder);
 typedef void (*gd_log_fn)(const char *line);
 typedef void (*gd_set_fn)(int folder, int row, int value);
+typedef int (*gd_text_fn)(int folder, int id, char *buf, int cap);
 typedef int (*gd_id_of_fn)(int folder, int row);
 typedef int (*gd_row_of_fn)(int folder, int id);
 
@@ -27,7 +28,8 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_body_fn body, gd_sort_fn sort, gd_read_fn mark_read,
            gd_id_of_fn id_of, gd_row_of_fn row_of, gd_move_fn move,
            gd_commit_fn commit, gd_empty_fn empty, gd_log_fn log,
-           gd_set_fn priority, gd_set_fn label);
+           gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
+           gd_text_fn sender, gd_text_fn key_of);
 
 #ifdef __cplusplus
 }
