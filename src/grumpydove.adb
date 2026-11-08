@@ -38,7 +38,9 @@ begin
       Header    => Mail_Boxes.Header_Of'Access,
       Plain     => Mail_Boxes.Plain_Of'Access,
       Sheet     => Mail_Boxes.Sheet_Of'Access,
-      Compose   => Mail_Boxes.Compose'Access);
+      Compose   => Mail_Boxes.Compose'Access,
+      Filter    => Mail_Boxes.Filter'Access,
+      Last_Id   => Mail_Boxes.Last_Id'Access);
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
 exception
    when Error : others =>

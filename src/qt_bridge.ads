@@ -42,6 +42,14 @@ package Qt_Bridge is
       Status  : System.Address; Cap : int) return int
    with Convention => C;
 
+   type Filter_Fn is access function
+     (Folder, Id : int; Rules : System.Address; Len : int;
+      Destination, Read, Priority, Label : out int) return int
+   with Convention => C;
+
+   type Last_Id_Fn is access function (Folder : int) return int
+   with Convention => C;
+
    type Move_Fn is access function (Folder, Id, Target : int) return int
    with Convention => C;
 
@@ -81,7 +89,9 @@ package Qt_Bridge is
       Header    : Header_Fn;
       Plain     : Text_Fn;
       Sheet     : Text_Fn;
-      Compose   : Compose_Fn) return int
+      Compose   : Compose_Fn;
+      Filter    : Filter_Fn;
+      Last_Id   : Last_Id_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

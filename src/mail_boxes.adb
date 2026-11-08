@@ -16,6 +16,7 @@ with GNAT.Strings;
 
 with Mail_Folders;
 with Mail_Compose;
+with Mail_Filter;
 with Mail_Header;
 with Mail_Log;
 with Mail_Mime;
@@ -1226,6 +1227,117 @@ package body Mail_Boxes is
          Report (Ada.Exceptions.Exception_Information (Error));
          return 0;
    end Compose;
+
+   function Last_Id (Folder : int) return int is
+     (int (Boxes (Folder).Messages.Length));
+
+   function Filter
+     (Folder, Id : int; Rules : System.Address; Len : int;
+      Destination, Read, Priority, Label : out int) return int
+   is
+      use Mail_Filter;
+      type Rule_Access is access Rule_Array;
+      type View_Access is access Message_View;
+      procedure Free_Rules is new Ada.Unchecked_Deallocation
+        (Rule_Array, Rule_Access);
+      procedure Free_View is new Ada.Unchecked_Deallocation
+        (Message_View, View_Access);
+
+      procedure Fill (T : out Short_Text; S : String) is
+      begin
+         T.Length := Natural'Min (S'Length, Max_Short);
+         T.Chars (1 .. T.Length) := S (S'First .. S'First + T.Length - 1);
+      end Fill;
+
+      Text  : String (1 .. Natural (Len)) with Import, Address => Rules;
+      LF    : constant Character := Character'Val (10);
+      Table : Rule_Access;
+      View  : View_Access;
+      Count : Natural := 0;
+      I     : Natural := Text'First;
+   begin
+      Destination := -1;
+      Read := 0;
+      Priority := 0;
+      Label := -1;
+      Table := new Rule_Array (1 .. Max_Rules);
+      while I <= Text'Last and then Count < Max_Rules loop
+         declare
+            J     : Natural := I;
+            Stops : array (0 .. 12) of Natural := [others => I - 1];
+            N     : Natural := 0;
+         begin
+            while J <= Text'Last and then Text (J) /= LF loop
+               if Text (J) = Tab and then N < 11 then
+                  N := N + 1;
+                  Stops (N) := J;
+               end if;
+               J := J + 1;
+            end loop;
+            Stops (N + 1) := J;
+            if N = 11 then
+               declare
+                  function Cell (K : Natural) return String is
+                    (Text (Stops (K) + 1 .. Stops (K + 1) - 1));
+                  function Num (K : Natural) return Integer is
+                    (Integer'Value (Cell (K)));
+                  R : Rule;
+               begin
+                  R.First.Field := Field_Kind'Val (Num (0));
+                  R.First.Match := Match_Kind'Val (Num (1));
+                  Fill (R.First.Needle, Cell (2));
+                  R.Join := Join_Kind'Val (Num (3));
+                  R.Second.Field := Field_Kind'Val (Num (4));
+                  R.Second.Match := Match_Kind'Val (Num (5));
+                  Fill (R.Second.Needle, Cell (6));
+                  R.Destination := Num (7);
+                  R.Mark_Read := Num (8) /= 0;
+                  R.Priority := Num (9);
+                  R.Label := Num (10);
+                  R.Skip_Rest := Num (11) /= 0;
+                  Count := Count + 1;
+                  Table (Count) := R;
+               end;
+            else
+               Report ("a filter line has the wrong shape");
+            end if;
+            I := J + 1;
+         end;
+      end loop;
+      View := new Message_View;
+      declare
+         use Mail_Header;
+         M    : Message renames
+           Boxes (Folder).Messages.Constant_Reference (Positive (Id));
+         Raw  : constant String := Read_File (To_String (M.Path), Body_Size);
+         Text_Part : constant String := Mail_Mime.Plain_Text (Raw);
+         Size : constant Natural := Natural'Min (Text_Part'Length, Max_Body);
+      begin
+         Fill (View.Headers (From_Line), Decode_Words (Field (Raw, "from")));
+         Fill (View.Headers (To_Line), Decode_Words (Field (Raw, "to")));
+         Fill (View.Headers (Cc_Line), Decode_Words (Field (Raw, "cc")));
+         Fill (View.Headers (Subject_Line),
+               Decode_Words (Field (Raw, "subject")));
+         View.Body_Length := Size;
+         View.Body_Chars (1 .. Size) :=
+           Text_Part (Text_Part'First .. Text_Part'First + Size - 1);
+      end;
+      declare
+         V : constant Verdict := Judge (Table (1 .. Count), View.all);
+      begin
+         Free_Rules (Table);
+         Free_View (View);
+         Destination := int (V.Destination);
+         Read := (if V.Mark_Read then 1 else 0);
+         Priority := int (V.Priority);
+         Label := int (V.Label);
+         return (if V.Matched then 1 else 0);
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Filter;
 
    function Id_Of (Folder, Row : int) return int is
    begin

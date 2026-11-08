@@ -75,6 +75,8 @@ struct Callbacks {
   gd_text_fn plain;
   gd_text_fn sheet;
   gd_compose_fn compose;
+  gd_filter_fn filter;
+  gd_last_id_fn last_id;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -480,7 +482,9 @@ class Interface {
     }
 
     QMenu *special = bar->addMenu("&Special");
-    stub(special, "Make &Filter...");
+    add(special, "&Filter Messages", Qt::CTRL | Qt::Key_J,
+        [this] { filterSelected(); });
+    add(special, "Make &Filter...", {}, [this] { makeFilter(); });
     add(special, "&Add Sender's Key", {}, [this] { addSendersKey(false); });
     add(special, "&Look Up Sender's Key Online", {},
         [this] { addSendersKey(true); });
@@ -489,7 +493,8 @@ class Interface {
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
 
     QMenu *tools = bar->addMenu("T&ools");
-    stub(tools, "&Filters");
+    add(tools, "&Filters", {}, [this] { openFilters(); });
+    add(tools, "Filter &Report", {}, [this] { openReport(); });
     add(tools, "&Signature: Standard...", {},
         [this] { editSignature("standard"); });
     add(tools, "Signature: A&lternate...", {},
@@ -1220,6 +1225,349 @@ class Interface {
     if (currentMessage(&folder, &id)) addKeyFrom(folder, id, online);
   }
 
+  // ------- Filters -------
+
+  struct FilterRule {
+    QString name;
+    int field1 = 3, match1 = 0;
+    QString needle1;
+    int join = 0;
+    int field2 = 3, match2 = 0;
+    QString needle2;
+    QString destination;
+    bool read = false;
+    int priority = 0;
+    int label = -1;
+    bool skip = false;
+  };
+
+  struct Report {
+    QString subject, from, to;
+    int source, target, id;
+    bool undone;
+  };
+
+  static QString clean(QString s) {
+    return s.replace('\t', ' ').replace('\n', ' ');
+  }
+
+  QString filtersPath() const { return dataPath("filters"); }
+
+  void loadFilters() {
+    filters_.clear();
+    for (const QString &line : fileText(filtersPath()).split('\n')) {
+      const QStringList c = line.split('\t');
+      if (c.size() != 13) continue;
+      FilterRule r;
+      r.name = c[0];
+      r.field1 = c[1].toInt();
+      r.match1 = c[2].toInt();
+      r.needle1 = c[3];
+      r.join = c[4].toInt();
+      r.field2 = c[5].toInt();
+      r.match2 = c[6].toInt();
+      r.needle2 = c[7];
+      r.destination = c[8];
+      r.read = c[9] == "1";
+      r.priority = c[10].toInt();
+      r.label = c[11].toInt();
+      r.skip = c[12] == "1";
+      filters_ << r;
+    }
+  }
+
+  void saveFilters() {
+    QString text;
+    for (const FilterRule &r : filters_)
+      text += QStringList{clean(r.name), QString::number(r.field1),
+                          QString::number(r.match1), clean(r.needle1),
+                          QString::number(r.join), QString::number(r.field2),
+                          QString::number(r.match2), clean(r.needle2),
+                          clean(r.destination), r.read ? "1" : "0",
+                          QString::number(r.priority), QString::number(r.label),
+                          r.skip ? "1" : "0"}
+                  .join('\t') +
+              '\n';
+    writeFile(filtersPath(), text);
+  }
+
+  QByteArray rulesText() {
+    QString text;
+    for (const FilterRule &r : filters_)
+      text += QStringList{QString::number(r.field1), QString::number(r.match1),
+                          clean(r.needle1), QString::number(r.join),
+                          QString::number(r.field2), QString::number(r.match2),
+                          clean(r.needle2),
+                          QString::number(r.destination.isEmpty()
+                                              ? -1
+                                              : folderNamed(r.destination)),
+                          r.read ? "1" : "0", QString::number(r.priority),
+                          QString::number(r.label), r.skip ? "1" : "0"}
+                  .join('\t') +
+              '\n';
+    return text.toUtf8();
+  }
+
+  void filterSelected() {
+    const QList<int> rows = selectedRows();
+    const int folder = folderOf(view_);
+    if (rows.isEmpty() || folder < 0) return;
+    loadFilters();
+    if (filters_.isEmpty()) {
+      say("No filters yet: Tools > Filters or Special > Make Filter");
+      return;
+    }
+    const QByteArray rules = rulesText();
+    struct Pending {
+      int id, target;
+      QString subject;
+    };
+    QVector<Pending> moves;
+    int matched = 0;
+    for (int row : rows) {
+      const int id = view_->model->id(row);
+      int destination = -1, read = 0, priority = 0, label = -1;
+      if (!cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
+                      &read, &priority, &label))
+        continue;
+      ++matched;
+      if (read) view_->model->setRead(row, true);
+      if (priority) view_->model->setPriority(row, priority);
+      if (label >= 0) view_->model->setLabel(row, label);
+      if (destination >= 0 && destination != folder)
+        moves << Pending{id, destination, view_->model->text(row, Subject)};
+    }
+    long total = 0;
+    QSet<int> touched{folder};
+    for (const Pending &m : moves) {
+      cb_.open(m.target, &total);  // so that the move has an Id to undo with
+      if (cb_.move(folder, m.id, m.target)) {
+        report_ << Report{m.subject, folders[folder].name, folders[m.target].name,
+                          folder, m.target, cb_.last_id(m.target), false};
+        touched << m.target;
+      }
+    }
+    for (int f : touched) refresh(f);
+    logf("filters: %d of %d matched, %d moved", matched, int(rows.size()),
+         int(moves.size()));
+    say(QString("Filtered: %1 of %2 matched, %3 moved")
+            .arg(matched)
+            .arg(rows.size())
+            .arg(moves.size()));
+    refreshReport();
+  }
+
+  void refreshReport() {
+    if (!report_table_) return;
+    report_table_->setRowCount(report_.size());
+    for (int i = 0; i < report_.size(); ++i) {
+      const Report &r = report_[i];
+      fill(report_table_, i, {r.subject, r.from, r.to, r.undone ? "undone" : ""});
+    }
+  }
+
+  void undoReported() {
+    const int row = report_table_ ? report_table_->currentRow() : -1;
+    if (row < 0 || row >= report_.size() || report_[row].undone) return;
+    Report &r = report_[row];
+    if (!cb_.move(r.target, r.id, r.source)) {
+      say("Cannot undo: see the log");
+      return;
+    }
+    r.undone = true;
+    logf("filters: undid the move of \"%s\"", qPrintable(r.subject));
+    refresh(r.target);
+    refresh(r.source);
+    refreshReport();
+  }
+
+  void openReport() {
+    if (report_sub_) {
+      mdi_.setActiveSubWindow(report_sub_);
+      return;
+    }
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    QHBoxLayout *bar = commandBar(outer);
+    QObject::connect(barButton(bar, "Undo"), &QToolButton::clicked, &window_,
+                     [this] { undoReported(); });
+    bar->addStretch();
+    report_table_ = table({"Subject", "From", "To", "State"});
+    report_table_->setColumnWidth(0, 340);
+    outer->addWidget(report_table_);
+    report_sub_ = child(page, "Filter Report", report_table_);
+    QObject::connect(report_sub_, &QObject::destroyed, &window_, [this] {
+      report_sub_ = nullptr;
+      report_table_ = nullptr;
+    });
+    refreshReport();
+  }
+
+  bool editFilter(FilterRule *r) {
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Filter");
+    auto *form = new QFormLayout(&dialog);
+    const QStringList fields = {"From", "To", "Cc", "Subject", "Body"};
+    const QStringList matches = {"contains", "does not contain", "starts with",
+                                 "ends with", "is"};
+    auto combo = [&dialog](const QStringList &items, int at) {
+      auto *box = new QComboBox(&dialog);
+      box->addItems(items);
+      box->setCurrentIndex(at);
+      return box;
+    };
+    auto *name = new QLineEdit(r->name, &dialog);
+    auto *field1 = combo(fields, r->field1);
+    auto *match1 = combo(matches, r->match1);
+    auto *needle1 = new QLineEdit(r->needle1, &dialog);
+    auto *join = combo({"(no second condition)", "and", "or"}, r->join);
+    auto *field2 = combo(fields, r->field2);
+    auto *match2 = combo(matches, r->match2);
+    auto *needle2 = new QLineEdit(r->needle2, &dialog);
+    QStringList places{"(stay)"};
+    for (const Folder &f : folders) places << f.name;
+    auto *destination = combo(places, 0);
+    if (!r->destination.isEmpty())
+      destination->setCurrentText(r->destination);
+    auto *read = new QCheckBox("Mark as read", &dialog);
+    read->setChecked(r->read);
+    auto *priority =
+        combo({"(keep)", "Highest", "High", "Normal", "Low", "Lowest"}, r->priority);
+    QStringList labels{"(keep)", "None"};
+    for (int i = 1; i <= 7; ++i) labels << QString("Label %1").arg(i);
+    auto *label = combo(labels, r->label + 1);
+    auto *skip = new QCheckBox("Skip the remaining rules", &dialog);
+    skip->setChecked(r->skip);
+    form->addRow("Name", name);
+    form->addRow("Field", field1);
+    form->addRow("Match", match1);
+    form->addRow("Text", needle1);
+    form->addRow("Then", join);
+    form->addRow("Field", field2);
+    form->addRow("Match", match2);
+    form->addRow("Text", needle2);
+    form->addRow("Transfer to", destination);
+    form->addRow("", read);
+    form->addRow("Priority", priority);
+    form->addRow("Label", label);
+    form->addRow("", skip);
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog,
+                     &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return false;
+    r->name = name->text();
+    r->field1 = field1->currentIndex();
+    r->match1 = match1->currentIndex();
+    r->needle1 = needle1->text();
+    r->join = join->currentIndex();
+    r->field2 = field2->currentIndex();
+    r->match2 = match2->currentIndex();
+    r->needle2 = needle2->text();
+    r->destination =
+        destination->currentIndex() == 0 ? "" : destination->currentText();
+    r->read = read->isChecked();
+    r->priority = priority->currentIndex();
+    r->label = label->currentIndex() - 1;
+    r->skip = skip->isChecked();
+    return true;
+  }
+
+  void refreshFilters() {
+    if (!filters_table_) return;
+    filters_table_->setRowCount(filters_.size());
+    for (int i = 0; i < filters_.size(); ++i) {
+      const FilterRule &r = filters_[i];
+      fill(filters_table_, i,
+           {r.name, r.needle1, r.destination.isEmpty() ? "(stay)" : r.destination,
+            r.skip ? "skip rest" : ""});
+    }
+  }
+
+  void changedFilters(int select) {
+    saveFilters();
+    refreshFilters();
+    if (filters_table_ && select >= 0 && select < filters_.size())
+      filters_table_->selectRow(select);
+  }
+
+  void openFilters() {
+    if (filters_sub_) {
+      mdi_.setActiveSubWindow(filters_sub_);
+      return;
+    }
+    loadFilters();
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    QHBoxLayout *bar = commandBar(outer);
+    QObject::connect(barButton(bar, "New"), &QToolButton::clicked, &window_,
+                     [this] {
+      FilterRule r;
+      if (editFilter(&r)) {
+        filters_ << r;
+        logf("filters: added \"%s\"", qPrintable(r.name));
+        changedFilters(filters_.size() - 1);
+      }
+    });
+    QObject::connect(barButton(bar, "Edit"), &QToolButton::clicked, &window_,
+                     [this] {
+      const int row = filters_table_->currentRow();
+      if (row >= 0 && editFilter(&filters_[row])) changedFilters(row);
+    });
+    QObject::connect(barButton(bar, "Remove"), &QToolButton::clicked, &window_,
+                     [this] {
+      const int row = filters_table_->currentRow();
+      if (row < 0) return;
+      logf("filters: removed \"%s\"", qPrintable(filters_[row].name));
+      filters_.removeAt(row);
+      changedFilters(row);
+    });
+    auto shift = [this](int by) {
+      const int row = filters_table_->currentRow();
+      const int to = row + by;
+      if (row < 0 || to < 0 || to >= filters_.size()) return;
+      filters_.swapItemsAt(row, to);
+      changedFilters(to);
+    };
+    QObject::connect(barButton(bar, "Up"), &QToolButton::clicked, &window_,
+                     [shift] { shift(-1); });
+    QObject::connect(barButton(bar, "Down"), &QToolButton::clicked, &window_,
+                     [shift] { shift(1); });
+    bar->addStretch();
+    filters_table_ = table({"Name", "Text", "Transfer to", ""});
+    filters_table_->setColumnWidth(0, 200);
+    filters_table_->setColumnWidth(1, 240);
+    outer->addWidget(filters_table_);
+    filters_sub_ = child(page, "Filters", filters_table_);
+    QObject::connect(filters_sub_, &QObject::destroyed, &window_, [this] {
+      filters_sub_ = nullptr;
+      filters_table_ = nullptr;
+    });
+    refreshFilters();
+  }
+
+  void makeFilter() {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    char sender[2048];
+    const int n = cb_.sender(folder, id, sender, sizeof sender);
+    const QStringList who = QString::fromUtf8(sender, n).split('\t');
+    FilterRule r;
+    r.field1 = 0;
+    r.needle1 = who.size() == 2 ? who[1] : "";
+    r.name = "From " + r.needle1;
+    if (!editFilter(&r)) return;
+    loadFilters();
+    filters_ << r;
+    logf("filters: made \"%s\"", qPrintable(r.name));
+    saveFilters();
+    refreshFilters();
+    say("Filter added: Special > Filter Messages applies it");
+  }
+
   void openNamed(const QString &name) {
     for (int i = 0; i < folders.size(); ++i)
       if (folders[i].name == name) {
@@ -1346,6 +1694,9 @@ class Interface {
     sub->setAttribute(Qt::WA_DeleteOnClose);
     sub->setWindowTitle(title);
     sub->resize(640, 420);
+    // A cascade from the corner, rather than Qt's placing past the visible area.
+    const int step = int(mdi_.subWindowList().size()) % 10;
+    sub->move(24 + 24 * step, 24 + 24 * step);
     sub->show();
     focus->setFocus();
     return sub;
@@ -1426,7 +1777,8 @@ class Interface {
     return QString::fromUtf8(buffer.constData(), n);
   }
 
-  QString quoted(const QString &text) const {
+  QString quoted(QString text) const {
+    while (text.endsWith('\n')) text.chop(1);
     QString result;
     for (const QString &line : text.split('\n')) result += ">" + line + "\n";
     return result;
@@ -1718,6 +2070,12 @@ class Interface {
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;
   QHash<QMdiSubWindow *, Composer> composers_;
+  QList<FilterRule> filters_;
+  QList<Report> report_;
+  QMdiSubWindow *filters_sub_ = nullptr;
+  QTableWidget *filters_table_ = nullptr;
+  QMdiSubWindow *report_sub_ = nullptr;
+  QTableWidget *report_table_ = nullptr;
   QList<Contact> contacts_;
   QMdiSubWindow *book_sub_ = nullptr;
   QTableWidget *book_table_ = nullptr;
@@ -1742,7 +2100,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
                       gd_text_fn sender, gd_text_fn key_of,
                       gd_header_fn header, gd_text_fn plain, gd_text_fn sheet,
-                      gd_compose_fn compose) {
+                      gd_compose_fn compose, gd_filter_fn filter,
+                      gd_last_id_fn last_id) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -1764,7 +2123,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
     Interface interface(
         Callbacks{open, cell, body, sort, mark_read, id_of, row_of, move,
                   commit, empty, priority, label, decrypt, sender, key_of,
-                  header, plain, sheet, compose});
+                  header, plain, sheet, compose, filter, last_id});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

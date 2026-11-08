@@ -60,6 +60,19 @@ package Mail_Boxes is
       Status  : System.Address; Cap : int) return int
    with Convention => C;
 
+   --  The filters' verdict on a message. Rules: one per line, tab-separated:
+   --  field, match, needle, join, field, match, needle, destination folder
+   --  (-1 stays), read (0/1), priority (0 keeps), label (-1 keeps), skip (0/1).
+   --  Returns 1 when a rule matched; the disk is not touched.
+   function Filter
+     (Folder, Id : int; Rules : System.Address; Len : int;
+      Destination, Read, Priority, Label : out int) return int
+   with Convention => C;
+
+   --  The Id the last Move gave its message in Folder.
+   function Last_Id (Folder : int) return int
+   with Convention => C;
+
    procedure Sort (Folder, Column, Descending : int)
    with Convention => C;
 
