@@ -97,6 +97,10 @@ package Qt_Bridge is
      (Folder : int; Buf : System.Address; Cap : int) return int
    with Convention => C;
 
+   type Queue_Sent_Fn is access function
+     (Folder, Id : int; Persona : System.Address; Len : int) return int
+   with Convention => C;
+
    type Rescan_Fn is access function return int
    with Convention => C;
 
@@ -158,7 +162,12 @@ package Qt_Bridge is
       Forget      : Can_Hold_Fn;
       Has_Box     : Can_Hold_Fn;
       Place       : Place_Fn;
-      Imap_Create : Find_Start_Fn) return int
+      Imap_Create : Find_Start_Fn;
+      Book_Start  : Find_Start_Fn;
+      Book_Poll   : Find_Poll_Fn;
+      Book_List   : Place_Fn;
+      Queue_Sent  : Queue_Sent_Fn;
+      Html        : Text_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

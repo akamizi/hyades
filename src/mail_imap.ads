@@ -15,12 +15,17 @@ package Mail_Imap is
    procedure Start (Config : System.Address; Len : int)
    with Convention => C;
 
-   --  First line "CREATE<TAB>place<TAB>name", the place as Mail_Folders.Place
-   --  gives it, then one account line. Makes a mailbox on the server and here;
-   --  its outcome is read with Poll, as for a check.
+   --  First line "@OP<TAB>place<TAB>argument", the place as Mail_Folders.Place
+   --  gives it, then one account line. OP: CREATE (argument its name), RENAME
+   --  (the new name), MOVE (the place it goes under), DELETE, SUBSCRIBE or
+   --  UNSUBSCRIBE. On the server and here; read the outcome with Poll.
    procedure Create (Config : System.Address; Len : int)
    with Convention => C;
 
+   --  A message just sent goes to the server's Sent at the next check.
+   procedure Queue_Sent (Persona, Wire_Text, Name : String);
+
+   --  Also "~ persona file" for a message just arrived in INBOX.
    --  Whole lines: "+ persona mailbox count" after copying, "* mailbox" for a
    --  mailbox made here, "! text" for a problem. Tab-separated.
    function Poll (Buf : System.Address; Cap : int; Running : out int) return int

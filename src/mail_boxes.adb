@@ -20,6 +20,9 @@ with Mail_Filter;
 with Mail_Header;
 with Mail_Log;
 with Mail_Mime;
+with Mail_Imap;
+with Mail_Pending;
+with Mail_Send;
 with Mail_Pgp;
 
 package body Mail_Boxes is
@@ -663,6 +666,10 @@ package body Mail_Boxes is
       return int
    is (With_Whole (Folder, Id, Buf, Cap, Mail_Mime.Plain_Text'Access));
 
+   function Html_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is (With_Whole (Folder, Id, Buf, Cap, Mail_Mime.Html_Text'Access));
+
    function Sheet_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
    is (With_Whole (Folder, Id, Buf, Cap, Mail_Compose.Sheet_Of'Access));
@@ -770,6 +777,7 @@ package body Mail_Boxes is
          M.Path := To_Unbounded_String (Now);
          M.Status := Status_Of (File_Part (Now), False);
          B.Messages.Replace_Element (Id, M);
+         Mail_Pending.Note_Seen (Now, Read /= 0);
       end if;
       end;
    exception
@@ -978,6 +986,7 @@ package body Mail_Boxes is
       if not Renamed (Was, Now) then
          return 0;
       end if;
+      Mail_Pending.Note_Move (Was, Goal);
       B.Total := B.Total - long (M.Size_K);
       M.Gone := True;
       B.Messages.Replace_Element (Positive (Id), M);
@@ -1395,6 +1404,50 @@ package body Mail_Boxes is
       return 0;
    end Forget;
 
+   function First_With_Base (Dir, Stem : String) return String is
+      use GNAT.Directory_Operations;
+      Handle : Dir_Type;
+      Name   : String (1 .. 1024);
+      Last   : Natural;
+   begin
+      Open (Handle, Dir);
+      loop
+         Read (Handle, Name, Last);
+         exit when Last = 0;
+         if Base_Of (Name (1 .. Last)) = Stem then
+            Close (Handle);
+            return Name (1 .. Last);
+         end if;
+      end loop;
+      Close (Handle);
+      return "";
+   end First_With_Base;
+
+   function Queue_Sent (Folder, Id : int; Persona : System.Address; Len : int)
+      return int
+   is
+      Who : String (1 .. Natural (Len)) with Import, Address => Persona;
+   begin
+      declare
+         Path : constant String :=
+           To_String (Boxes (Folder).Messages (Positive (Id)).Path);
+         Name : constant String := Base_Of (File_Part (Path));
+         Raw  : Text_Access := Read_All (Path);
+         From, Rcpt, Wire, Error : Unbounded_String;
+      begin
+         Mail_Send.Prepare (Raw.all, From, Rcpt, Wire, Error);
+         Free_Text (Raw);
+         if Length (Error) = 0 then
+            Mail_Imap.Queue_Sent (Who, To_String (Wire), Name);
+         end if;
+      end;
+      return 0;
+   exception
+      when Error : others =>
+         Report ("Queue_Sent: " & Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Queue_Sent;
+
    function Absorb (Folder : int) return int is
       B     : constant Box_Access :=
         (if Folder in Boxes'Range then Boxes (Folder) else null);
@@ -1440,11 +1493,23 @@ package body Mail_Boxes is
          end Look;
       begin
          for M of B.Messages loop
-            --  Mail_Imap removes the copies past a personality's limit.
+            --  Mail_Imap renames a file for the server's flags and removes the
+            --  ones the server dropped or past the personality's limit.
             if not M.Gone and then not Dirs.Exists (To_String (M.Path)) then
-               M.Gone := True;
-               B.Total := B.Total - long (M.Size_K);
-               Added := Added + 1;
+               declare
+                  Stem  : constant String :=
+                    Base_Of (File_Part (To_String (M.Path)));
+                  Found : constant String := First_With_Base (Path & "/cur", Stem);
+               begin
+                  if Found /= "" then
+                     M.Path := To_Unbounded_String (Path & "/cur/" & Found);
+                     M.Status := Status_Of (Found, False);
+                  else
+                     M.Gone := True;
+                     B.Total := B.Total - long (M.Size_K);
+                  end if;
+                  Added := Added + 1;
+               end;
             end if;
             Known.Include (Base_Of (File_Part (To_String (M.Path))), M);
          end loop;

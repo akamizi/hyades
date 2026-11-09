@@ -1,4 +1,6 @@
+with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Indefinite_Hashed_Sets;
+with Ada.Characters.Handling;
 with Ada.Directories;
 with Ada.Exceptions;
 with Ada.Strings.Fixed;
@@ -21,6 +23,11 @@ package body Mail_Imap is
 
    package Name_Sets is new Ada.Containers.Indefinite_Hashed_Sets
      (String, Ada.Strings.Hash, "=");
+   package Name_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (String, String, Ada.Strings.Hash, "=");
+
+   Pending : constant String := "/.grumpydove-pending";
+   Unsubscribed : constant String := "/.grumpydove-unsubscribed";
 
    function C_Open
      (Host : chars_ptr; Port, Security : int; User, Password : chars_ptr;
@@ -39,6 +46,40 @@ package body Mail_Imap is
       Validity, Next : access unsigned; Why : System.Address; Cap : size_t)
       return int
    with Import, Convention => C, External_Name => "gd_imap_select";
+
+   function C_Store
+     (S : System.Address; Uid : unsigned; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_store";
+
+   function C_Move
+     (S : System.Address; Uid : unsigned; Mailbox : chars_ptr;
+      Why : System.Address; Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_move";
+
+   function C_Append
+     (S : System.Address; Mailbox : chars_ptr; Seen : int; Data : System.Address;
+      Length : size_t; Why : System.Address; Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_append";
+
+   function C_Rename
+     (S : System.Address; From, To : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_rename";
+
+   function C_Delete
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_delete";
+
+   function C_Subscribe
+     (S : System.Address; Mailbox : chars_ptr; On : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_subscribe";
+
+   function C_Lsub (S : System.Address; Why : System.Address; Cap : size_t)
+      return chars_ptr
+   with Import, Convention => C, External_Name => "gd_imap_lsub";
 
    function C_Create
      (S : System.Address; Mailbox : chars_ptr; Why : System.Address; Cap : size_t)
@@ -228,6 +269,162 @@ package body Mail_Imap is
       return To_String (Result);
    end Local_Path;
 
+   function Read_File (Path : String) return String is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Path, Binary);
+   begin
+      if Fd = Invalid_FD then
+         return "";
+      end if;
+      declare
+         Size : constant Natural := Natural (File_Length (Fd));
+         Data : String (1 .. Size);
+         Got  : constant Integer := Read (Fd, Data'Address, Size);
+      begin
+         Close (Fd);
+         return Data (1 .. Natural'Max (Got, 0));
+      end;
+   end Read_File;
+
+   --  Bare LF as CRLF, which is all the server accepts in a message.
+   function Wire (Text : String) return String is
+      Result : Unbounded_String;
+   begin
+      for I in Text'Range loop
+         if Text (I) = LF
+           and then (I = Text'First or else Text (I - 1) /= Character'Val (13))
+         then
+            Append (Result, Character'Val (13));
+         end if;
+         Append (Result, Text (I));
+      end loop;
+      return To_String (Result);
+   end Wire;
+
+   function Starts (S, Head : String) return Boolean is
+     (S'Length >= Head'Length
+      and then S (S'First .. S'First + Head'Length - 1) = Head);
+
+   function Pending_Files (Dir : String) return Name_Sets.Set is
+      use Ada.Directories;
+      Result : Name_Sets.Set;
+      Search : Search_Type;
+      Item   : Directory_Entry_Type;
+   begin
+      if Exists (Dir & Pending) then
+         Start_Search (Search, Dir & Pending, "",
+                       [Ordinary_File => True, others => False]);
+         while More_Entries (Search) loop
+            Get_Next_Entry (Search, Item);
+            Result.Include (Simple_Name (Item));
+         end loop;
+         End_Search (Search);
+      end if;
+      return Result;
+   end Pending_Files;
+
+   function Server_Name (Place : String; Delimiter : Character) return String;
+
+   --  Carries the user's changes in this selected mailbox to the server. What
+   --  the server refuses stays for the next check and is reported.
+   procedure Flush
+     (S : System.Address; Dir, Base, Name : String; Delimiter : Character;
+      Validity : unsigned; Trash : String)
+   is
+      use GNAT.OS_Lib;
+      Why : aliased char_array (1 .. Why_Size) := [others => nul];
+
+      procedure Run (File : String) is
+         Path  : constant String := Dir & Pending & "/" & File;
+         Dot   : constant Natural :=
+           Ada.Strings.Fixed.Index (File, ".", Ada.Strings.Backward);
+         Stem  : constant String := File (File'First .. Dot - 1);
+         Kind  : constant String := File (Dot + 1 .. File'Last);
+         Ok    : Boolean := False;
+         Done  : Boolean;
+      begin
+         if Kind = "seen" or else Kind = "unseen" then
+            Ok := C_Store (S, unsigned'Value (Stem),
+                           (if Kind = "seen" then 1 else 0),
+                           Why'Address, Why_Size) /= 0;
+         elsif Kind = "append" then
+            declare
+               Box  : chars_ptr := New_String (Name);
+               Real : constant String := Read_File (Path);
+               From : constant String := Dir & "/cur/" & Real;
+               Data : aliased constant String := Wire (Read_File (From));
+            begin
+               if Data'Length = 0 then
+                  Ok := True;  -- it has left this mailbox again
+               else
+                  Ok := C_Append (S, Box, 1, Data'Address, size_t (Data'Length),
+                                  Why'Address, Why_Size) /= 0;
+                  if Ok then
+                     Delete_File (From, Done);  -- it comes back with its UID
+                  end if;
+               end if;
+               Free (Box);
+            end;
+         elsif Kind = "move" then
+            declare
+               Goal   : constant String := Read_File (Path);
+               Inside : constant Boolean := Starts (Goal, Base & "/");
+               Local_Trash : constant String := Mail_Folders.Root & "/Local/Trash";
+               Target : constant String :=
+                 (if Inside
+                  then Server_Name (Goal (Goal'First + Base'Length + 1 .. Goal'Last),
+                                    Delimiter)
+                  elsif Goal = Local_Trash then Trash else "");
+               Box    : chars_ptr := New_String (Target);
+            begin
+               if Target = "" then
+                  --  To Local the server's copy stays; to Trash with none known
+                  --  the same, and the user is told.
+                  if Goal = Local_Trash then
+                     Channel.Put ("!" & Tab & "no Trash on the server: "
+                                  & "a message stays in " & Clean (Name));
+                  end if;
+                  Ok := True;
+               else
+                  Ok := C_Move (S, unsigned'Value (Stem), Box, Why'Address,
+                                Why_Size) /= 0;
+                  if Ok and then Inside then
+                     declare
+                        use Ada.Directories;
+                        Head   : constant String :=
+                          "imap." & Image (Validity) & "." & Stem & ":2,";
+                        Search : Search_Type;
+                        Item   : Directory_Entry_Type;
+                     begin
+                        Start_Search (Search, Goal & "/cur", Head & "*");
+                        while More_Entries (Search) loop
+                           Get_Next_Entry (Search, Item);
+                           Delete_File (Full_Name (Item));
+                        end loop;
+                        End_Search (Search);
+                     end;
+                  end if;
+               end if;
+               Free (Box);
+            end;
+         else
+            Ok := True;  -- not one of ours
+         end if;
+         if Ok then
+            Delete_File (Path, Done);
+         else
+            Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
+         end if;
+      exception
+         when Constraint_Error =>
+            Delete_File (Path, Done);  -- a name that is no UID
+      end Run;
+   begin
+      for File of Pending_Files (Dir) loop
+         Run (File);
+      end loop;
+   end Flush;
+
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
       Limit : unsigned)
@@ -261,7 +458,7 @@ package body Mail_Imap is
 
       declare
          Prefix : constant String := "imap." & Image (V) & ".";
-         Have   : Name_Sets.Set;
+         Have   : Name_Maps.Map;  -- UID to "/cur/<file>"
          Top    : unsigned := 0;
          Bottom : unsigned := unsigned'Last;
 
@@ -295,7 +492,7 @@ package body Mail_Imap is
                                         & " message in " & Clean (Name));
                         end if;
                      else
-                        Have.Include (Image (Uid));
+                        Have.Include (Image (Uid), Sub & "/" & Item (1 .. Last));
                         Top := unsigned'Max (Top, Uid);
                         Bottom := unsigned'Min (Bottom, Uid);
                      end if;
@@ -308,6 +505,11 @@ package body Mail_Imap is
             Close (Handle);
          end Look;
 
+         function Waiting (Uid : String) return Boolean is
+           (Is_Regular_File (Dir & Pending & "/" & Uid & ".seen")
+            or else Is_Regular_File (Dir & Pending & "/" & Uid & ".unseen")
+            or else Is_Regular_File (Dir & Pending & "/" & Uid & ".move"));
+
          Uids : chars_ptr;
       begin
          Look ("/cur");
@@ -318,10 +520,12 @@ package body Mail_Imap is
             return;
          end if;
          declare
-            List : constant String := Value (Uids);
-            I    : Positive := List'First;
-            Seen : Natural := 0;
-            Low  : unsigned := unsigned'Last;
+            List   : constant String := Value (Uids);
+            I      : Positive := List'First;
+            Seen   : Natural := 0;
+            Low    : unsigned := unsigned'Last;
+            Listed : Name_Sets.Set;
+            Done   : Boolean;
          begin
             C_Free_Text (Uids);
             while I <= List'Last and then not Channel.Stopped loop
@@ -332,8 +536,9 @@ package body Mail_Imap is
                     Ada.Strings.Fixed.Index (List (I .. Stop), [1 => Tab]);
                   Uid  : constant unsigned :=
                     unsigned'Value (List (I .. Mid - 1));
+                  Key  : constant String := Image (Uid);
                   File : constant String :=
-                    Prefix & Image (Uid) & ":2," & List (Mid + 1 .. Stop - 1);
+                    Prefix & Key & ":2," & List (Mid + 1 .. Stop - 1);
                   Size : aliased size_t := 0;
                   Data : System.Address;
                   Ok   : Boolean := False;
@@ -341,11 +546,16 @@ package body Mail_Imap is
                begin
                   Seen := Seen + 1;
                   Low := unsigned'Min (Low, Uid);
-                  --  A hole between Bottom and Top was emptied here on
-                  --  purpose; outside them the message is simply not here yet.
-                  if not Have.Contains (Image (Uid))
-                    and then (Uid > Top or else Uid < Bottom)
-                  then
+                  Listed.Include (Key);
+                  if Have.Contains (Key) then
+                     --  The server's flags win, unless a change of ours waits.
+                     if Have (Key) /= "/cur/" & File and then not Waiting (Key)
+                     then
+                        Rename_File (Dir & Have (Key), Dir & "/cur/" & File, Done);
+                     end if;
+                  elsif Uid > Top or else Uid < Bottom then
+                     --  A hole between Bottom and Top was emptied here on
+                     --  purpose; outside them the message is not here yet.
                      Data := C_Body (S, Uid, Size'Access, Why'Address, Why_Size);
                      if Data = System.Null_Address then
                         Channel.Put ("!" & Tab & Clean (Name) & ": "
@@ -371,6 +581,10 @@ package body Mail_Imap is
                                            & " in " & Clean (Name));
                            else
                               Copied := Copied + 1;
+                              if Name = "INBOX" then
+                                 Channel.Put ("~" & Tab & Persona & Tab
+                                              & Prefix & Key);
+                              end if;
                            end if;
                         end;
                         C_Free (Data);
@@ -379,11 +593,26 @@ package body Mail_Imap is
                   I := Stop + 1;
                end;
             end loop;
-            if Limit > 0 and then Seen >= Natural (Limit)
-              and then not Channel.Stopped
-            then
-               Look ("/cur", Low);
-               Look ("/new", Low);
+            if not Channel.Stopped then
+               --  Gone from the server's window: gone from here too.
+               for C in Have.Iterate loop
+                  declare
+                     Key : constant String := Name_Maps.Key (C);
+                     Uid : constant unsigned := unsigned'Value (Key);
+                  begin
+                     if (Seen = 0 or else Uid >= Low)
+                       and then not Listed.Contains (Key)
+                       and then not Waiting (Key)
+                     then
+                        Delete_File (Dir & Name_Maps.Element (C), Done);
+                     end if;
+                  end;
+               end loop;
+               if Limit > 0 and then Seen >= Natural (Limit) then
+                  Have.Clear;
+                  Look ("/cur", Low);
+                  Look ("/new", Low);
+               end if;
             end if;
          end;
       end;
@@ -391,7 +620,7 @@ package body Mail_Imap is
                    & Ada.Strings.Fixed.Trim (Copied'Image, Ada.Strings.Both));
    end Copy_Mailbox;
 
-   Make_Place, Make_Name : Unbounded_String;  -- only the worker reads them
+   Make_Op, Make_Place, Make_Name : Unbounded_String;  -- only the worker
 
    --  A place on this disk, "INBOX.sbd/Lists", as the server's name of it.
    function Server_Name (Place : String; Delimiter : Character) return String is
@@ -417,35 +646,283 @@ package body Mail_Imap is
       return To_String (Result);
    end Server_Name;
 
-   procedure Create_Mailbox (S : System.Address; Base : String; List : String) is
+   function Subscribed_Names (S : System.Address) return Name_Sets.Set is
+      Why    : aliased char_array (1 .. Why_Size) := [others => nul];
+      Names  : constant chars_ptr := C_Lsub (S, Why'Address, Why_Size);
+      Result : Name_Sets.Set;
+   begin
+      if Names /= Null_Ptr then
+         declare
+            Text : constant String := Value (Names);
+            P    : Natural := Text'First;
+         begin
+            C_Free_Text (Names);
+            while P <= Text'Last loop
+               declare
+                  Stop : constant Natural := Ada.Strings.Fixed.Index
+                    (Text (P .. Text'Last), [1 => LF]);
+               begin
+                  Result.Include (Text (P .. Stop - 1));
+                  P := Stop + 1;
+               end;
+            end loop;
+         end;
+      end if;
+      return Result;
+   end Subscribed_Names;
+
+   --  What the Mailboxes menu asks of the server, then the same here. A server
+   --  with no subscriptions at all keeps none: only one that uses them gets
+   --  the new names.
+   procedure Server_Op (S : System.Address; Base : String; List : String) is
+      Current : constant Name_Sets.Set := Subscribed_Names (S);
+
+      procedure Subscribe (Mailbox : String; On : Boolean) is
+         Box : chars_ptr := New_String (Mailbox);
+         Why : aliased char_array (1 .. Why_Size) := [others => nul];
+         Ignored : constant int :=
+           C_Subscribe (S, Box, (if On then 1 else 0), Why'Address, Why_Size);
+         pragma Unreferenced (Ignored);
+      begin
+         Free (Box);
+      end Subscribe;
+
       Delimiter : constant Character :=
         (if List'Length > 0 then List (List'First) else '/');
+      Op    : constant String := To_String (Make_Op);
       Place : constant String := To_String (Make_Place);
-      Plain : constant String := To_String (Make_Name);
-      Name  : constant String :=
-        (if Place = "" then "" else Server_Name (Place, Delimiter) & Delimiter)
-        & Encoded (Plain);
-      Dir   : constant String := Local_Path (Base, Name, Delimiter);
+      Arg   : constant String := To_String (Make_Name);
       Why   : aliased char_array (1 .. Why_Size) := [others => nul];
-      Box   : chars_ptr;
+
+      function Parent return String is
+         Slash : constant Natural :=
+           Ada.Strings.Fixed.Index (Place, "/", Ada.Strings.Backward);
+      begin
+         return (if Slash = 0 then "" else Place (Place'First .. Slash - 1));
+      end Parent;
+
+      function Leaf return String is
+        (Place (Ada.Strings.Fixed.Index (Place, "/", Ada.Strings.Backward) + 1
+                .. Place'Last));
+
+      function Under (P, Part : String) return String is
+        (if P = "" then Part else Server_Name (P, Delimiter) & Delimiter & Part);
+
+      Name : constant String := (if Place = "" then "" else Server_Name (Place, Delimiter));
+      Dir  : constant String := Local_Path (Base, Name, Delimiter);
+
+      procedure Refuse (Text : String) is
+      begin
+         Channel.Put ("!" & Tab & Clean (Text));
+      end Refuse;
+
+      procedure Check (Done : int; What : String) is
+      begin
+         if Done = 0 then
+            Refuse (What & ": " & To_Ada (Why));
+         end if;
+      end Check;
+
+      procedure Make_Dir (Path : String) is
+      begin
+         Ada.Directories.Create_Path (Path & "/tmp");
+         Ada.Directories.Create_Path (Path & "/new");
+         Ada.Directories.Create_Path (Path & "/cur");
+      end Make_Dir;
+
+      procedure Rename_To (New_Name : String) is
+         Goal : constant String := Local_Path (Base, New_Name, Delimiter);
+         From : chars_ptr := New_String (Name);
+         To   : chars_ptr := New_String (New_Name);
+         Done : int;
+      begin
+         if Goal = "" then
+            Refuse ("that name cannot be used: " & New_Name);
+         else
+            Done := C_Rename (S, From, To, Why'Address, Why_Size);
+            Check (Done, Name);
+            if Done /= 0 then
+               Ada.Directories.Create_Path
+                 (Ada.Directories.Containing_Directory (Goal));
+               if Ada.Directories.Exists (Dir) then
+                  Ada.Directories.Rename (Dir, Goal);
+               end if;
+               if Ada.Directories.Exists (Dir & ".sbd") then
+                  Ada.Directories.Rename (Dir & ".sbd", Goal & ".sbd");
+               end if;
+               if Current.Contains (Name) then
+                  Subscribe (New_Name, True);
+                  Subscribe (Name, False);
+               end if;
+               Channel.Put ("*" & Tab & Clean (New_Name));
+            end if;
+         end if;
+         Free (From);
+         Free (To);
+      end Rename_To;
    begin
-      if Dir = ""
-        or else (for some C of Plain => C = Delimiter or else C = '/')
-      then
-         Channel.Put ("!" & Tab & "that name cannot be used: " & Clean (Plain));
-         return;
+      if Op = "CREATE" then
+         declare
+            New_Name : constant String :=
+              (if Place = "" then Encoded (Arg)
+               else Name & Delimiter & Encoded (Arg));
+            Goal : constant String := Local_Path (Base, New_Name, Delimiter);
+            Box  : chars_ptr := New_String (New_Name);
+            Done : int := 0;
+         begin
+            if Goal = ""
+              or else (for some C of Arg => C = Delimiter or else C = '/')
+            then
+               Refuse ("that name cannot be used: " & Arg);
+            else
+               Done := C_Create (S, Box, Why'Address, Why_Size);
+               Check (Done, Arg);
+               if Done /= 0 then
+                  Make_Dir (Goal);
+                  if not Current.Is_Empty then
+                     Subscribe (New_Name, True);
+                  end if;
+                  Channel.Put ("*" & Tab & Clean (New_Name));
+               end if;
+            end if;
+            Free (Box);
+         end;
+      elsif Dir = "" or else Place = "" then
+         Refuse ("that cannot be done to this folder");
+      elsif Op = "RENAME" then
+         if (for some C of Arg => C = Delimiter or else C = '/') then
+            Refuse ("that name cannot be used: " & Arg);
+         else
+            Rename_To (Under (Parent, Encoded (Arg)));
+         end if;
+      elsif Op = "MOVE" then
+         Rename_To (Under (Arg, Leaf));
+      elsif Op = "DELETE" then
+         declare
+            Box  : chars_ptr := New_String (Name);
+            Done : constant int := C_Delete (S, Box, Why'Address, Why_Size);
+         begin
+            Check (Done, Name);
+            if Done /= 0 and then Ada.Directories.Exists (Dir) then
+               Ada.Directories.Delete_Tree (Dir);
+            end if;
+            Free (Box);
+         end;
+      elsif Op = "SUBSCRIBE" or else Op = "UNSUBSCRIBE" then
+         --  No subscriptions means all: to leave one out, the others go in.
+         if Op = "UNSUBSCRIBE" and then Current.Is_Empty then
+            declare
+               J : Natural := List'First;
+            begin
+               while J <= List'Last loop
+                  declare
+                     Stop : constant Natural := Ada.Strings.Fixed.Index
+                       (List (J .. List'Last), [1 => LF]);
+                     Each : constant String := List (J + 4 .. Stop - 1);
+                  begin
+                     if Each /= Name and then List (J + 2) = '0' then
+                        Subscribe (Each, True);
+                     end if;
+                     J := Stop + 1;
+                  end;
+               end loop;
+            end;
+         end if;
+         declare
+            Box  : chars_ptr := New_String (Name);
+            Done : constant int :=
+              C_Subscribe (S, Box, (if Op = "SUBSCRIBE" then 1 else 0),
+                           Why'Address, Why_Size);
+         begin
+            Check (Done, Name);
+            Free (Box);
+         end;
       end if;
-      Box := New_String (Name);
-      if C_Create (S, Box, Why'Address, Why_Size) = 0 then
-         Channel.Put ("!" & Tab & Clean (Plain) & ": " & To_Ada (Why));
-      else
-         Ada.Directories.Create_Path (Dir & "/tmp");
-         Ada.Directories.Create_Path (Dir & "/new");
-         Ada.Directories.Create_Path (Dir & "/cur");
-         Channel.Put ("*" & Tab & Clean (Name));
-      end if;
+   end Server_Op;
+
+   --  The first of a list of usual names among the server's mailboxes.
+   function Named_Like (List : String; A, B, C, D, E : String) return String is
+      I : Natural := List'First;
+   begin
+      while I <= List'Last loop
+         declare
+            Stop : constant Natural :=
+              Ada.Strings.Fixed.Index (List (I .. List'Last), [1 => LF]);
+            Name : constant String := List (I + 4 .. Stop - 1);
+            Cut  : constant Natural :=
+              Ada.Strings.Fixed.Index (Name, [1 => List (I)], Ada.Strings.Backward);
+            Tail : constant String :=
+              Ada.Characters.Handling.To_Lower
+                (Name ((if Cut = 0 then Name'First else Cut + 1) .. Name'Last));
+         begin
+            if Tail = A or else Tail = B or else Tail = C or else Tail = D
+              or else Tail = E
+            then
+               return Name;
+            end if;
+            I := Stop + 1;
+         end;
+      end loop;
+      return "";
+   end Named_Like;
+
+   --  Sent messages waiting in the account's own pending directory.
+   procedure Flush_Sent (S : System.Address; Base, Sent : String) is
+      use GNAT.OS_Lib;
+      Why : aliased char_array (1 .. Why_Size) := [others => nul];
+      Box : chars_ptr := New_String (Sent);
+      Done : Boolean;
+   begin
+      for File of Pending_Files (Base) loop
+         declare
+            Path : constant String := Base & Pending & "/" & File;
+            Data : aliased constant String := Read_File (Path);
+         begin
+            if Sent = "" then
+               Channel.Put ("!" & Tab & "no Sent mailbox on the server");
+            elsif C_Append (S, Box, 1, Data'Address, size_t (Data'Length),
+                            Why'Address, Why_Size) /= 0
+            then
+               Delete_File (Path, Done);
+            else
+               Channel.Put ("!" & Tab & "Sent: " & To_Ada (Why));
+            end if;
+         end;
+      end loop;
       Free (Box);
-   end Create_Mailbox;
+   end Flush_Sent;
+
+   Skip_Mailbox : exception;
+
+   --  Out of the check: its messages leave this disk, never the server's.
+   procedure Mark_Unsubscribed (Dir : String) is
+      use Ada.Directories;
+      use GNAT.OS_Lib;
+      Fd     : File_Descriptor;
+      Search : Search_Type;
+      Item   : Directory_Entry_Type;
+   begin
+      Create_Path (Dir & "/cur");
+      Create_Path (Dir & "/new");
+      Create_Path (Dir & "/tmp");
+      if not Exists (Dir & Unsubscribed) then
+         Fd := Create_File (Dir & Unsubscribed, Binary);
+         Close (Fd);
+      end if;
+      Start_Search (Search, Dir & "/cur", "imap.*");
+      while More_Entries (Search) loop
+         Get_Next_Entry (Search, Item);
+         Delete_File (Full_Name (Item));
+      end loop;
+      End_Search (Search);
+   end Mark_Unsubscribed;
+
+   procedure Clear_Mark (Dir : String) is
+   begin
+      if Ada.Directories.Exists (Dir & Unsubscribed) then
+         Ada.Directories.Delete_File (Dir & Unsubscribed);
+      end if;
+   end Clear_Mark;
 
    procedure Check_Account (Line : String) is
       Stops : array (0 .. 7) of Natural := [others => 0];
@@ -507,11 +984,48 @@ package body Mail_Imap is
                Base : constant String :=
                  Mail_Folders.Root & "/" & Persona;
                I    : Positive := List'First;
+               Trash : constant String := Named_Like
+                 (List, "trash", "gel&apy-scht", "deleted items",
+                  "deleted messages", "papierkorb");
+               Sent : constant String := Named_Like
+                 (List, "sent", "gesendet", "sent items", "sent messages",
+                  "posta inviata");
+               Subscribed : Name_Sets.Set;
             begin
                C_Free_Text (Listed);
-               if Length (Make_Name) > 0 then
-                  Create_Mailbox (S, Base, List);
+               if Length (Make_Op) > 0 then
+                  Server_Op (S, Base, List);
                   I := List'Last + 1;
+               else
+                  Flush_Sent (S, Base, Sent);
+                  Subscribed := Subscribed_Names (S);
+                  --  Every change of ours first, in all mailboxes, so that a
+                  --  message moved between two is found in its new place.
+                  declare
+                     J : Natural := List'First;
+                  begin
+                     while J <= List'Last and then not Channel.Stopped loop
+                        declare
+                           Stop : constant Natural := Ada.Strings.Fixed.Index
+                             (List (J .. List'Last), [1 => LF]);
+                           Name : constant String := List (J + 4 .. Stop - 1);
+                           Dir  : constant String :=
+                             Local_Path (Base, Name, List (J));
+                           V, Next : aliased unsigned := 0;
+                           Box  : chars_ptr := New_String (Name);
+                        begin
+                           if List (J + 2) = '0' and then Dir /= ""
+                             and then not Pending_Files (Dir).Is_Empty
+                             and then C_Select (S, Box, V'Access, Next'Access,
+                                                Why'Address, Why_Size) /= 0
+                           then
+                              Flush (S, Dir, Base, Name, List (J), V, Trash);
+                           end if;
+                           Free (Box);
+                           J := Stop + 1;
+                        end;
+                     end loop;
+                  end;
                end if;
                while I <= List'Last and then not Channel.Stopped loop
                   declare
@@ -522,9 +1036,25 @@ package body Mail_Imap is
                   begin
                      if List (I + 2) = '0' then
                         begin
+                           declare
+                              Dir : constant String := Local_Path (Base, Name, List (I));
+                              Out_Of : constant Boolean :=
+                                not Subscribed.Is_Empty
+                                and then Name /= "INBOX"
+                                and then not Subscribed.Contains (Name);
+                           begin
+                              if Out_Of and then Dir /= "" then
+                                 Mark_Unsubscribed (Dir);
+                                 raise Skip_Mailbox;
+                              elsif Dir /= "" then
+                                 Clear_Mark (Dir);
+                              end if;
+                           end;
                            Copy_Mailbox (S, Clean (Shown), Base, Name,
                                          List (I), Limit);
                         exception
+                           when Skip_Mailbox =>
+                              null;
                            when Error : others =>
                               Channel.Put
                                 ("!" & Tab & Clean (Name) & ": "
@@ -563,16 +1093,19 @@ package body Mail_Imap is
                I    : Positive := Work'First;
             begin
                Current := Null_Unbounded_String;
-               Make_Name := Null_Unbounded_String;
-               if Work'Length > 7 and then Work (I .. I + 6) = "CREATE" & Tab then
+               Make_Op := Null_Unbounded_String;
+               if Work'Length > 1 and then Work (I) = '@' then
                   declare
                      Stop : constant Natural := Ada.Strings.Fixed.Index
                        (Work (I .. Work'Last), [1 => LF]);
-                     Mid  : constant Natural := Ada.Strings.Fixed.Index
-                       (Work (I + 7 .. Stop), [1 => Tab]);
+                     One  : constant Natural := Ada.Strings.Fixed.Index
+                       (Work (I .. Stop), [1 => Tab]);
+                     Two  : constant Natural := Ada.Strings.Fixed.Index
+                       (Work (One + 1 .. Stop), [1 => Tab]);
                   begin
-                     Make_Place := To_Unbounded_String (Work (I + 7 .. Mid - 1));
-                     Make_Name := To_Unbounded_String (Work (Mid + 1 .. Stop - 1));
+                     Make_Op := To_Unbounded_String (Work (I + 1 .. One - 1));
+                     Make_Place := To_Unbounded_String (Work (One + 1 .. Two - 1));
+                     Make_Name := To_Unbounded_String (Work (Two + 1 .. Stop - 1));
                      I := Stop + 1;
                   end;
                end if;
@@ -609,6 +1142,21 @@ package body Mail_Imap is
    end Start;
 
    procedure Create (Config : System.Address; Len : int) renames Start;
+
+   procedure Queue_Sent (Persona, Wire_Text, Name : String) is
+      use GNAT.OS_Lib;
+      Dir : constant String := Mail_Folders.Root & "/" & Persona & Pending;
+      Fd  : File_Descriptor;
+      Ok  : Integer;
+   begin
+      Ada.Directories.Create_Path (Dir);
+      Fd := Create_File (Dir & "/" & Name & ".append", Binary);
+      if Fd /= Invalid_FD then
+         Ok := Write (Fd, Wire_Text'Address, Wire_Text'Length);
+         Close (Fd);
+         pragma Unreferenced (Ok);
+      end if;
+   end Queue_Sent;
 
    function Poll (Buf : System.Address; Cap : int; Running : out int) return int
    is

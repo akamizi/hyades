@@ -1,7 +1,8 @@
 project Grumpydove is
 
    for Languages use ("Ada", "C", "C++");
-   for Source_Dirs use ("src");
+   for Source_Dirs use
+     ("src", "third_party/litehtml/src", "third_party/litehtml/src/gumbo");
    for Object_Dir use "obj";
    for Exec_Dir use "bin";
    for Main use ("grumpydove.adb");
@@ -17,8 +18,15 @@ project Grumpydove is
          "-I" & Qt_Include & "/QtGui",
          "-I" & Qt_Include & "/QtWidgets",
          "-I" & Qt_Include & "/QtPrintSupport",
+         "-I" & Project'Project_Dir & "third_party/litehtml/include",
+         "-I" & Project'Project_Dir & "third_party/litehtml/include/litehtml",
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include",
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include/gumbo",
          "-I" & External ("GPGME_INCLUDE", "/usr/include"));
-      for Default_Switches ("C") use ("-O2", "-g", "-Wall", "-fPIC");
+      for Default_Switches ("C") use
+        ("-O2", "-g", "-fPIC", "-I/usr/include/libxml2",
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include",
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include/gumbo");
    end Compiler;
 
    package Binder is
@@ -28,7 +36,7 @@ project Grumpydove is
    package Linker is
       for Default_Switches ("Ada") use
         ("-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++",
-         External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls");
+         External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls", "-lxml2");
    end Linker;
 
 end Grumpydove;

@@ -358,7 +358,143 @@ static void flag_letters(struct mailimap_msg_att_dynamic *dynamic, char *out) {
   out[n] = '\0';
 }
 
-/* Makes a mailbox on the server and subscribes to it. Returns 1, or 0. */
+static int has_capability(gd_imap *s, const char *name) {
+  struct mailimap_capability_data *data = NULL;
+
+  if (mailimap_capability(s->imap, &data) == MAILIMAP_NO_ERROR && data != NULL)
+    mailimap_capability_data_free(data);
+  return mailimap_has_extension(s->imap, (char *)name);
+}
+
+static int store_flag(gd_imap *s, unsigned uid, struct mailimap_flag *flag,
+                      int add, char *why, size_t cap) {
+  struct mailimap_flag_list *flags = mailimap_flag_list_new_empty();
+  struct mailimap_store_att_flags *att;
+  struct mailimap_set *set = mailimap_set_new_single(uid);
+  int result;
+
+  mailimap_flag_list_add(flags, flag);
+  att = add ? mailimap_store_att_flags_new_add_flags_silent(flags)
+            : mailimap_store_att_flags_new_remove_flags_silent(flags);
+  result = mailimap_uid_store(s->imap, set, att);
+  mailimap_store_att_flags_free(att);
+  mailimap_set_free(set);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "STORE", result, why, cap);
+    return 0;
+  }
+  return 1;
+}
+
+int gd_imap_store(gd_imap *s, unsigned uid, int add_seen, char *why, size_t cap) {
+  return store_flag(s, uid, mailimap_flag_new_seen(), add_seen, why, cap);
+}
+
+/* MOVE if the server has it. Otherwise COPY, then \\Deleted, then an expunge
+   of that one message only: never of what someone else marked. */
+int gd_imap_move(gd_imap *s, unsigned uid, const char *mailbox, char *why,
+                 size_t cap) {
+  struct mailimap_set *set = mailimap_set_new_single(uid);
+  int result;
+
+  if (has_capability(s, "MOVE")) {
+    result = mailimap_uid_move(s->imap, set, mailbox);
+    mailimap_set_free(set);
+    if (result != MAILIMAP_NO_ERROR) {
+      say_imap(s, "MOVE", result, why, cap);
+      return 0;
+    }
+    return 1;
+  }
+  result = mailimap_uid_copy(s->imap, set, mailbox);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "COPY", result, why, cap);
+    mailimap_set_free(set);
+    return 0;
+  }
+  if (!store_flag(s, uid, mailimap_flag_new_deleted(), 1, why, cap)) {
+    mailimap_set_free(set);
+    return 0;
+  }
+  if (has_capability(s, "UIDPLUS")) (void)mailimap_uid_expunge(s->imap, set);
+  mailimap_set_free(set);
+  return 1;
+}
+
+int gd_imap_append(gd_imap *s, const char *mailbox, int seen, const char *data,
+                   size_t length, char *why, size_t cap) {
+  struct mailimap_flag_list *flags = mailimap_flag_list_new_empty();
+  int result;
+
+  if (seen) mailimap_flag_list_add(flags, mailimap_flag_new_seen());
+  result = mailimap_append(s->imap, mailbox, flags, NULL, data, length);
+  mailimap_flag_list_free(flags);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "APPEND", result, why, cap);
+    return 0;
+  }
+  return 1;
+}
+
+int gd_imap_rename(gd_imap *s, const char *from, const char *to, char *why,
+                   size_t cap) {
+  int result = mailimap_rename(s->imap, from, to);
+
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "RENAME", result, why, cap);
+    return 0;
+  }
+  return 1;
+}
+
+int gd_imap_delete(gd_imap *s, const char *mailbox, char *why, size_t cap) {
+  int result = mailimap_delete(s->imap, mailbox);
+
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "DELETE", result, why, cap);
+    return 0;
+  }
+  (void)mailimap_unsubscribe(s->imap, mailbox);
+  return 1;
+}
+
+int gd_imap_subscribe(gd_imap *s, const char *mailbox, int on, char *why,
+                      size_t cap) {
+  int result = on ? mailimap_subscribe(s->imap, mailbox)
+                  : mailimap_unsubscribe(s->imap, mailbox);
+
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, on ? "SUBSCRIBE" : "UNSUBSCRIBE", result, why, cap);
+    return 0;
+  }
+  return 1;
+}
+
+/* The subscribed names, one per line. */
+char *gd_imap_lsub(gd_imap *s, char *why, size_t cap) {
+  clist *boxes = NULL;
+  clistiter *at;
+  size_t used = 0, room = 65536;
+  char *text = malloc(room);
+  int result;
+
+  if (text == NULL) return NULL;
+  text[0] = '\0';
+  result = mailimap_lsub(s->imap, "", "*", &boxes);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "LSUB", result, why, cap);
+    free(text);
+    return NULL;
+  }
+  for (at = clist_begin(boxes); at != NULL; at = clist_next(at)) {
+    struct mailimap_mailbox_list *box = clist_content(at);
+    append(&text, &used, &room, "%s\n", box->mb_name);
+  }
+  mailimap_list_result_free(boxes);
+  return text;
+}
+
+/* Makes a mailbox on the server. Returns 1, or 0. */
 int gd_imap_create(gd_imap *s, const char *mailbox, char *why, size_t cap) {
   int result = mailimap_create(s->imap, mailbox);
 
@@ -366,7 +502,6 @@ int gd_imap_create(gd_imap *s, const char *mailbox, char *why, size_t cap) {
     say_imap(s, "CREATE", result, why, cap);
     return 0;
   }
-  (void)mailimap_subscribe(s->imap, mailbox);
   return 1;
 }
 

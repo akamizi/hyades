@@ -222,6 +222,12 @@ package body Mail_Folders is
 
    --  Special: the top of Local, with the standard mailboxes. Skip_Inbox: the
    --  top of an account, whose INBOX is the account's own line in the tree.
+   Off_Suffix : constant String := " (unsubscribed)";
+
+   function Marked (Box : String; Name : String) return String is
+     (if Dirs.Exists (Box & "/.grumpydove-unsubscribed") then Name & Off_Suffix
+      else Name);
+
    procedure Walk (Path : String; Depth : Natural;
                    Special, Skip_Inbox : Boolean := False)
    is
@@ -260,7 +266,8 @@ package body Mail_Folders is
                   --  of its children: the two are listed once, as X.
                   if Tree then
                      Walked.Append
-                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Special)),
+                       (Folder'(To_Unbounded_String
+                                  (Marked (Box, Shown (Stem (Name), Special))),
                                 To_Unbounded_String
                                   (if Exists (Box & "/cur") then Box else ""),
                                 Depth,
@@ -270,7 +277,8 @@ package body Mail_Folders is
                     and then not Names.Contains (Name & ".sbd")
                   then
                      Walked.Append
-                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Special)),
+                       (Folder'(To_Unbounded_String
+                                  (Marked (Full, Shown (Stem (Name), Special))),
                                 To_Unbounded_String (Full),
                                 Depth, To_Unbounded_String (Full)));
                   end if;
@@ -456,10 +464,16 @@ package body Mail_Folders is
            To_String (Store.Item (Natural (Folder)).Key);
          Top : constant String := Root & "/Local";
       begin
-         return (if Under_Local (Key) and then Key /= Top
-                   and then Key /= Top & "/INBOX" and then Key /= Top & "/Sent"
-                   and then Key /= Top & "/Junk" and then Key /= Top & "/Trash"
-                 then 1 else 0);
+         if Under_Local (Key) then
+            return (if Key /= Top
+                      and then Key /= Top & "/INBOX" and then Key /= Top & "/Sent"
+                      and then Key /= Top & "/Junk" and then Key /= Top & "/Trash"
+                    then 1 else 0);
+         end if;
+         --  An account's own line is its INBOX, which a server keeps.
+         return (if Ada.Strings.Fixed.Index
+                       (Key (Key'First + Root'Length + 1 .. Key'Last), "/") = 0
+                 then 0 else 2);
       end;
    end Can_Change;
 
@@ -468,7 +482,7 @@ package body Mail_Folders is
    is
       Text : String (1 .. Natural (Length)) with Import, Address => Name;
    begin
-      if Can_Change (Folder) = 0 then
+      if Can_Change (Folder) /= 1 then
          return -1;
       end if;
       declare

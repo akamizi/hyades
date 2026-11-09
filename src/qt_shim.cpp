@@ -2,6 +2,7 @@
 // No Q_OBJECT anywhere, so the build needs no moc: signals go to lambdas.
 
 #include "gpg_shim.h"
+#include "html_view.h"
 #include "qt_shim.h"
 
 #include <QtPrintSupport>
@@ -101,6 +102,11 @@ struct Callbacks {
   gd_can_hold_fn has_box;
   gd_place_fn place;
   gd_find_start_fn imap_create;
+  gd_find_start_fn book_start;
+  gd_find_poll_fn book_poll;
+  gd_place_fn book_list;
+  gd_queue_sent_fn queue_sent;
+  gd_text_fn html;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -333,10 +339,12 @@ class CheckedPage : public QWizardPage {
 struct Account {
   QString name, from, host, user, password;
   QString smtp_user, smtp_password;  // empty: the same as user and password
+  QString book_url;  // set for an address book, kept in the same file
   int port = 587, security = 1;
   bool authenticate = true, check = true;
   QString incoming;
   int incoming_security = 1;
+  int every = 10;  // minutes between automatic checks, 0 for none
   int last = 200;  // messages kept per mailbox, 0 for all
 };
 
@@ -475,6 +483,9 @@ class Interface {
     buildMenus();
     buildToolBar();
     openIn();
+    auto_check_ = new QTimer(&window_);
+    QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] { autoCheck(); });
+    auto_check_->start(60 * 1000);
     window_.statusBar()->showMessage("For Help, press F1");
     window_.show();
     if (view_) view_->table->setFocus();
@@ -570,6 +581,9 @@ class Interface {
       parents.resize(qMin(folders[i].depth, int(parents.size())));
       auto *item = new QTreeWidgetItem(QStringList{name});
       item->setData(0, Qt::UserRole, i);
+      if (name.endsWith(" (unsubscribed)"))
+        item->setForeground(0, QApplication::palette().color(QPalette::Disabled,
+                                                             QPalette::Text));
       if (parents.isEmpty()) mail_tree_->addTopLevelItem(item);
       else parents.last()->addChild(item);
       item->setIcon(0, icons->tree(hasChildren(i) || !cb_.has_box(i) ? TreeFolder
@@ -779,6 +793,9 @@ class Interface {
         [this] { editSignature("standard"); });
     add(tools, "Signature: A&lternate...", {},
         [this] { editSignature("alternate"); });
+    add(tools, "Add Address&book...", {}, [this] { addAddressBook(); });
+    add(tools, "S&ynchronize Addressbooks", {}, [this] { syncBooks(); });
+    add(tools, "Remove Addressboo&k...", {}, [this] { removeAddressBook(); });
     add(tools, "&Address Book", Qt::CTRL | Qt::Key_L, [this] { openBook(); });
 
     QMenu *pgp = bar->addMenu("&PGP");
@@ -817,7 +834,7 @@ class Interface {
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove\n\nA mail client in the manner of Eudora "
+                         "GrumpyDove 0.9 beta\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.");
     });
   }
@@ -888,17 +905,17 @@ class Interface {
     filterSelected();
   }
 
-  // The mailbox is made on the server, and appears here when that is done;
+  // A change to a mailbox on the server. It appears here when that is done;
   // the worker reports through the same lines as a check.
-  void createOnServer(int parent, const QString &name) {
+  void serverOp(int folder, const QString &op, const QString &argument) {
     if (check_timer_ && check_timer_->isActive()) {
       say("Wait for the mail check to end");
       return;
     }
     char where[2048];
     const QString place =
-        QString::fromUtf8(where, cb_.place(parent, where, sizeof where));
-    unlock([this, place, name](bool ok) {
+        QString::fromUtf8(where, cb_.place(folder, where, sizeof where));
+    unlock([this, place, op, argument](bool ok) {
       if (!ok) return;
       const QString persona = place.section('\t', 0, 0);
       int row = -1;
@@ -910,8 +927,9 @@ class Interface {
       }
       const Account &a = accounts_[row];
       const QByteArray config =
-          "CREATE\t" + place.section('\t', 1).toUtf8() + '\t' + name.toUtf8() +
-          '\n' + (row == 0 ? QByteArray("<Dominant>") : a.name.toUtf8()) + '\t' +
+          "@" + op.toUtf8() + '\t' + place.section('\t', 1).toUtf8() + '\t' +
+          argument.toUtf8() + '\n' +
+          (row == 0 ? QByteArray("<Dominant>") : a.name.toUtf8()) + '\t' +
           a.incoming.toUtf8() + '\t' +
           QByteArray::number(a.incoming_security == 2 ? 993 : 143) + '\t' +
           QByteArray::number(a.incoming_security) + "\t0\t" + a.user.toUtf8() +
@@ -923,11 +941,21 @@ class Interface {
       }
       check_new_ = 0;
       check_errors_ = 0;
-      logf("imap: making a mailbox");
-      say("Creating " + name + " on the server...");
+      server_op_ = true;
+      logf("imap: %s on the server", qPrintable(op));
+      say(op + " on the server...");
       cb_.imap_create(config.constData(), config.size());
       check_timer_->start(200);
     });
+  }
+
+  int accountRow(int folder) {
+    char where[2048];
+    const QString persona = QString::fromUtf8(
+        where, cb_.place(folder, where, sizeof where)).section('\t', 0, 0);
+    for (int i = 0; i < accounts_.size(); ++i)
+      if (i == 0 ? persona == "Dominant" : accounts_[i].name == persona) return i;
+    return -1;
   }
 
   void newFolder(int parent, bool mailbox) {
@@ -937,7 +965,7 @@ class Interface {
         &window_, title, "Name:", QLineEdit::Normal, "", &ok).trimmed();
     if (!ok || name.isEmpty()) return;
     if (cb_.can_hold(parent) == 2) {
-      createOnServer(parent, name);
+      serverOp(parent, "CREATE", name);
       return;
     }
     const QByteArray bytes = name.toUtf8();
@@ -987,6 +1015,10 @@ class Interface {
         &window_, "Rename", "New name:", QLineEdit::Normal, old, &ok).trimmed();
     if (!ok || name.isEmpty() || name == old) return;
     releaseFolder(folder);
+    if (cb_.can_change(folder) == 2) {
+      serverOp(folder, "RENAME", name);
+      return;
+    }
     const QByteArray bytes = name.toUtf8();
     folderChanged(cb_.change_folder(folder, bytes.constData(), bytes.size(), -1),
                   "Renamed to " + name, name);
@@ -996,19 +1028,39 @@ class Interface {
     if (!cb_.can_change(folder)) return;
     const QString name = folders[folder].name;
     if (QMessageBox::warning(&window_, "Delete",
-                             "Remove " + name + " and everything in it? "
-                             "This cannot be undone.",
+                             (cb_.can_change(folder) == 2
+                                  ? "Remove " + name + " from the SERVER and "
+                                    "everything in it? This cannot be undone."
+                                  : "Remove " + name + " and everything in it? "
+                                    "This cannot be undone."),
                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
         QMessageBox::Yes)
       return;
     releaseFolder(folder);
+    if (cb_.can_change(folder) == 2) {
+      serverOp(folder, "DELETE", "");
+      return;
+    }
     folderChanged(cb_.change_folder(folder, "", 0, -1), "Removed " + name, name);
   }
 
   void moveFolder(int folder, int target) {
     if (!cb_.can_change(folder)) return;
+    if (cb_.can_change(folder) == 2) {
+      char from[2048], to[2048];
+      const int a = cb_.place(folder, from, sizeof from);
+      const int b = cb_.can_hold(target) == 2 ? cb_.place(target, to, sizeof to) : 0;
+      const QString mine = QString::fromUtf8(from, a), goal = QString::fromUtf8(to, b);
+      if (b == 0 || mine.section('\t', 0, 0) != goal.section('\t', 0, 0)) {
+        say("A server's mailbox can move only within its account");
+        return;
+      }
+      releaseFolder(folder);
+      serverOp(folder, "MOVE", goal.section('\t', 1));
+      return;
+    }
     if (cb_.can_hold(target) != 1) {
-      say("For now a mailbox can be moved only within Local");
+      say("A local mailbox can be moved only within Local");
       return;
     }
     releaseFolder(folder);
@@ -1032,11 +1084,20 @@ class Interface {
       open = menu.addAction("Open");
       filter = menu.addAction("Filter Messages");
     }
-    QAction *rename = nullptr, *remove = nullptr;
+    QAction *rename = nullptr, *remove = nullptr, *sub = nullptr, *resync = nullptr,
+            *refresh_list = nullptr;
     if (item && cb_.can_change(folder)) {
       if (!menu.isEmpty()) menu.addSeparator();
       rename = menu.addAction("Rename...");
       remove = menu.addAction("Delete");
+    }
+    const bool off = folders[folder].name.endsWith(" (unsubscribed)");
+    if (item && cb_.can_hold(folder) == 2) {
+      if (!menu.isEmpty()) menu.addSeparator();
+      if (cb_.can_change(folder) == 2)
+        sub = menu.addAction(off ? "Subscribe" : "Unsubscribe");
+      resync = menu.addAction("Resynchronize Mailbox");
+      refresh_list = menu.addAction("Refresh Mailbox List");
     }
     if (menu.isEmpty()) return;
     if (folder == folderNamed("Trash")) {
@@ -1045,7 +1106,13 @@ class Interface {
     }
     QAction *chosen = menu.exec(mail_tree_->viewport()->mapToGlobal(at));
     if (!chosen) return;
-    if (chosen == rename) {
+    if (chosen == sub) {
+      serverOp(folder, off ? "SUBSCRIBE" : "UNSUBSCRIBE", "");
+    } else if (chosen == resync || chosen == refresh_list) {
+      unlock([this, folder](bool ok) {
+        if (ok) checkMail({accountRow(folder)});
+      });
+    } else if (chosen == rename) {
       renameFolder(folder);
     } else if (chosen == remove) {
       deleteFolder(folder);
@@ -1334,17 +1401,253 @@ class Interface {
   void refreshBook() {
     if (!book_table_) return;
     const auto keys = keyring();
-    book_table_->setRowCount(contacts_.size());
+    book_table_->setRowCount(contacts_.size() + remote_.size());
     for (int i = 0; i < contacts_.size(); ++i) {
       const Contact &c = contacts_[i];
       const auto key = keys.constFind(c.fingerprint);
       const bool have = key != keys.constEnd();
       fill(book_table_, i,
-           {c.name, c.address, c.fingerprint,
+           {"Local", c.name, c.address, c.fingerprint,
             c.verified ? "verified" : "unverified",
             have ? QString::fromStdString(key->validity) : "not in keyring",
             have ? QString::fromStdString(key->expires) : ""});
     }
+    for (int i = 0; i < remote_.size(); ++i)
+      fill(book_table_, contacts_.size() + i,
+           {remote_[i].book, remote_[i].name, remote_[i].address, "", "", "", ""});
+  }
+
+  void loadRemote() {
+    QByteArray buffer(1 << 24, Qt::Uninitialized);
+    const int n = cb_.book_list(0, buffer.data(), buffer.size());
+    remote_.clear();
+    for (const QByteArray &line : buffer.left(n).split('\n')) {
+      const QList<QByteArray> cells = line.split('\t');
+      if (cells.size() == 4)
+        remote_ << RemoteContact{QString::fromUtf8(cells[0]),
+                                 QString::fromUtf8(cells[1]),
+                                 QString::fromUtf8(cells[2]),
+                                 QString::fromUtf8(cells[3])};
+    }
+    std::sort(remote_.begin(), remote_.end(),
+              [](const RemoteContact &a, const RemoteContact &b) {
+                return a.name.localeAwareCompare(b.name) < 0;
+              });
+  }
+
+  const Account *bookNamed(const QString &name) const {
+    for (const Account &b : books_)
+      if (b.name == name) return &b;
+    return nullptr;
+  }
+
+  // op S, P or D; the password stays last, as it may hold anything.
+  QByteArray bookLine(const QString &op, const Account &b, const QString &resource,
+                      const QString &name, const QString &address) const {
+    return (op + '\t' + b.name + '\t' + b.book_url + '\t' + b.user + '\t' +
+            resource + '\t' + name + '\t' + address + '\t' + b.password + '\n')
+        .toUtf8();
+  }
+
+  void runBooks(const QByteArray &config) {
+    if (book_timer_ && book_timer_->isActive()) {
+      say("Already working on the address books");
+      return;
+    }
+    if (!book_timer_) {
+      book_timer_ = new QTimer(&window_);
+      QObject::connect(book_timer_, &QTimer::timeout, &window_,
+                       [this] { pollBooks(); });
+    }
+    cb_.book_start(config.constData(), config.size());
+    book_timer_->start(200);
+  }
+
+  void pollBooks() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = cb_.book_poll(buffer.data(), buffer.size(), &running);
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      if (line.isEmpty()) continue;
+      if (line[0] == '!') {
+        logf("ERR address book: %s", line.constData() + 2);
+        tasks_ << Task{0, "Address Book", "",
+                       "Failed: " + QString::fromUtf8(line.mid(2))};
+        refreshTasks();
+        say("Address book: " + QString::fromUtf8(line.mid(2)));
+      } else if (line[0] == '+') {
+        const QList<QByteArray> cells = line.split('\t');
+        if (cells.size() > 2)
+          logf("address book: %s, %s fetched", cells[1].constData(),
+               cells[2].constData());
+        if (cells.size() > 1 && QString::fromUtf8(cells[1]) == trying_book_.name)
+          trying_book_ok_ = true;
+      }
+    }
+    if (running) return;
+    book_timer_->stop();
+    finishNewBook();
+    loadRemote();
+    refreshBook();
+  }
+
+  // A new address book is kept only once its first synchronization worked.
+  void finishNewBook() {
+    if (trying_book_.name.isEmpty()) return;
+    const Account book = trying_book_;
+    const bool worked = trying_book_ok_;
+    trying_book_ = Account();
+    trying_book_ok_ = false;
+    if (worked) {
+      books_ << book;
+      if (saveAccount()) {
+        say("Added " + book.name);
+        return;
+      }
+      books_.removeLast();
+    }
+    QDir(dataPath("books/" + book.name)).removeRecursively();
+    logf("ERR address book: %s not added", qPrintable(book.name));
+  }
+
+  void syncBooks() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      if (books_.isEmpty()) {
+        say("No address books yet: Tools > Add Addressbook");
+        return;
+      }
+      QByteArray config;
+      for (const Account &b : books_) config += bookLine("S", b, "", "", "");
+      say("Synchronizing the address books...");
+      runBooks(config);
+    });
+  }
+
+  void addAddressBook() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      if (QFile::exists(accountPath()) && !account_ready_) return;
+      account_ready_ = true;
+      QDialog dialog(&window_);
+      dialog.setWindowTitle("Add Addressbook");
+      auto *form = new QFormLayout(&dialog);
+      auto *name = new QLineEdit;
+      auto *url = new QLineEdit;
+      url->setPlaceholderText("https://example.org/dav/addressbooks/me/default/");
+      auto *user = new QLineEdit;
+      auto *password = new QLineEdit;
+      password->setEchoMode(QLineEdit::Password);
+      form->addRow("Name:", name);
+      form->addRow("CardDAV URL:", url);
+      form->addRow("User Name:", user);
+      form->addRow("Password:", password);
+      auto *buttons = new QDialogButtonBox(
+          QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+      form->addRow(buttons);
+      QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+      QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+      if (dialog.exec() != QDialog::Accepted) return;
+      Account b;
+      b.name = name->text().trimmed();
+      b.book_url = url->text().trimmed();
+      b.user = user->text().trimmed();
+      b.password = password->text();
+      if (b.name.isEmpty() || b.name == "Local" || b.name.startsWith('.') ||
+          b.name.contains('/')) {
+        say("That name cannot be used for an address book");
+        return;
+      }
+      if (bookNamed(b.name)) {
+        say("There is already an address book called " + b.name +
+            ": remove it first with Tools > Remove Addressbook");
+        return;
+      }
+      if (!b.book_url.startsWith("https://")) {
+        say("The address must begin with https://");
+        return;
+      }
+      if (book_timer_ && book_timer_->isActive()) {
+        say("Already working on the address books");
+        return;
+      }
+      trying_book_ = b;
+      trying_book_ok_ = false;
+      say("Synchronizing " + b.name + "...");
+      runBooks(bookLine("S", b, "", "", ""));
+    });
+  }
+
+  void removeAddressBook() {
+    unlock([this](bool) {
+      if (unlocking_ || books_.isEmpty()) {
+        if (!unlocking_) say("There are no address books");
+        return;
+      }
+      QStringList names;
+      for (const Account &b : books_) names << b.name;
+      bool ok = false;
+      const QString chosen = QInputDialog::getItem(
+          &window_, "Remove Addressbook",
+          "Remove from this computer (the server keeps it):", names, 0, false, &ok);
+      if (!ok) return;
+      books_.removeAt(names.indexOf(chosen));
+      saveAccount();
+      QDir(dataPath("books/" + chosen)).removeRecursively();
+      loadRemote();
+      refreshBook();
+      say("Removed " + chosen);
+    });
+  }
+
+  // New and Edit: row < 0 is new. A remote row is written to its server.
+  void editContact(int row) {
+    const bool is_new = row < 0;
+    const bool is_remote = row >= contacts_.size();
+    QDialog dialog(&window_);
+    dialog.setWindowTitle(is_new ? "New Contact" : "Edit Contact");
+    auto *form = new QFormLayout(&dialog);
+    auto *name = new QLineEdit(is_new ? QString()
+                               : is_remote ? remote_[row - contacts_.size()].name
+                                           : contacts_[row].name);
+    auto *address = new QLineEdit(is_new ? QString()
+                                  : is_remote ? remote_[row - contacts_.size()].address
+                                              : contacts_[row].address);
+    auto *where = new QComboBox;
+    where->addItem("Local");
+    for (const Account &b : books_) where->addItem(b.name);
+    if (!is_new) {
+      where->setCurrentText(is_remote ? remote_[row - contacts_.size()].book : "Local");
+      where->setEnabled(false);
+    }
+    form->addRow("Name:", name);
+    form->addRow("Address:", address);
+    form->addRow("Address Book:", where);
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const QString n = name->text().trimmed(), a = address->text().trimmed();
+    if (a.indexOf('@') < 1) {
+      say("That is not an email address");
+      return;
+    }
+    if (where->currentText() != "Local") {
+      const Account *b = bookNamed(where->currentText());
+      if (b) runBooks(bookLine(
+          "P", *b, is_new ? "" : remote_[row - contacts_.size()].resource, n,
+          is_new ? a : a + QChar(31) + remote_[row - contacts_.size()].address));
+      return;
+    }
+    if (is_new) contacts_ << Contact{n, a, "", false};
+    else {
+      contacts_[row].name = n;
+      contacts_[row].address = a;
+    }
+    saveBook();
+    refreshBook();
   }
 
   void openBook() {
@@ -1353,18 +1656,22 @@ class Interface {
       return;
     }
     loadBook();
+    loadRemote();
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
+    QToolButton *fresh = barButton(bar, "New...");
+    QToolButton *change = barButton(bar, "Edit...");
     QToolButton *mark = barButton(bar, "Mark Verified");
     QToolButton *unmark = barButton(bar, "Mark Unverified");
     QToolButton *remove = barButton(bar, "Remove");
     bar->addStretch();
     book_table_ = table(
-        {"Name", "Address", "Fingerprint", "Status", "Validity", "Expires"});
-    book_table_->setColumnWidth(0, 150);
-    book_table_->setColumnWidth(1, 190);
-    book_table_->setColumnWidth(2, 310);
+        {"Book", "Name", "Address", "Fingerprint", "Status", "Validity", "Expires"});
+    book_table_->setColumnWidth(0, 90);
+    book_table_->setColumnWidth(1, 150);
+    book_table_->setColumnWidth(2, 190);
+    book_table_->setColumnWidth(3, 310);
     outer->addWidget(book_table_);
     auto setVerified = [this](bool verified) {
       const int row = book_table_->currentRow();
@@ -1376,12 +1683,28 @@ class Interface {
       saveBook();
       refreshBook();
     };
+    QObject::connect(fresh, &QToolButton::clicked, &window_,
+                     [this] { editContact(-1); });
+    QObject::connect(change, &QToolButton::clicked, &window_, [this] {
+      const int row = book_table_->currentRow();
+      if (row >= 0) editContact(row);
+    });
     QObject::connect(mark, &QToolButton::clicked, &window_,
                      [setVerified] { setVerified(true); });
     QObject::connect(unmark, &QToolButton::clicked, &window_,
                      [setVerified] { setVerified(false); });
     QObject::connect(remove, &QToolButton::clicked, &window_, [this] {
       const int row = book_table_->currentRow();
+      if (row >= contacts_.size() && row < contacts_.size() + remote_.size()) {
+        const RemoteContact c = remote_[row - contacts_.size()];
+        const Account *b = bookNamed(c.book);
+        if (b && QMessageBox::question(&window_, "Remove",
+                                       "Remove " + c.name + " from the server's "
+                                       "address book " + c.book + "?") ==
+                     QMessageBox::Yes)
+          runBooks(bookLine("D", *b, c.resource, "", ""));
+        return;
+      }
       if (row < 0 || row >= contacts_.size()) return;
       logf("address book: removed %s", qPrintable(contacts_[row].address));
       contacts_.removeAt(row);
@@ -1865,10 +2188,17 @@ class Interface {
   // Blocks of key=value lines, one block per personality, a blank line between.
   void parseAccount(const QByteArray &text) {
     accounts_.clear();
+    books_.clear();
     Account current;
     bool any = false;
     const auto finish = [&] {
       if (!any) return;
+      if (!current.book_url.isEmpty()) {
+        books_ << current;
+        current = Account{};
+        any = false;
+        return;
+      }
       if (accounts_.isEmpty() && current.name.isEmpty())
         current.name = "<Dominant>";
       if (current.from.isEmpty()) current.from = fromLine();
@@ -1893,10 +2223,12 @@ class Interface {
       else if (key == "imapsec") current.incoming_security = value.toInt();
       else if (key == "check") current.check = value != "0";
       else if (key == "last") current.last = value.toInt();
+      else if (key == "every") current.every = value.toInt();
       else if (key == "port") current.port = value.toInt();
       else if (key == "security") current.security = value.toInt();
       else if (key == "user") current.user = QString::fromUtf8(value);
       else if (key == "password") current.password = QString::fromUtf8(value);
+      else if (key == "bookurl") current.book_url = QString::fromUtf8(value);
       else if (key == "smtpuser") current.smtp_user = QString::fromUtf8(value);
       else if (key == "smtppassword") current.smtp_password = QString::fromUtf8(value);
     }
@@ -1962,12 +2294,17 @@ class Interface {
               "\nimapsec=" + QByteArray::number(a.incoming_security) +
               "\ncheck=" + (a.check ? "1" : "0") +
               "\nlast=" + QByteArray::number(a.last) +
+              "\nevery=" + QByteArray::number(a.every) +
               "\nport=" + QByteArray::number(a.port) +
               "\nsecurity=" + QByteArray::number(a.security) +
               "\nuser=" + a.user.toUtf8() +
               "\nsmtpuser=" + a.smtp_user.toUtf8() +
               "\nsmtppassword=" + a.smtp_password.toUtf8() +
               "\npassword=" + a.password.toUtf8() + "\n\n";
+    for (const Account &b : books_)
+      text += "name=" + b.name.toUtf8() + "\nbookurl=" + b.book_url.toUtf8() +
+              "\nuser=" + b.user.toUtf8() +
+              "\npassword=" + b.password.toUtf8() + "\n\n";
     char *output = nullptr;
     int size = 0;
     char micalg[64], status[512];
@@ -2189,6 +2526,12 @@ class Interface {
     last->setSuffix(" per mailbox");
     last->setValue(a.last);
     incoming_form->addRow("Download only the last:", last);
+    auto *every = new QSpinBox(&dialog);
+    every->setRange(0, 1440);
+    every->setSpecialValueText("Never");
+    every->setSuffix(" minutes");
+    every->setValue(a.every);
+    incoming_form->addRow("Check mail every:", every);
     auto *buttons = new QDialogButtonBox(
         QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     outer->addWidget(buttons);
@@ -2206,6 +2549,7 @@ class Interface {
     readSmtp(smtp, a);
     a.check = check_mail->isChecked();
     a.last = last->value();
+    a.every = every->value();
     a.incoming = incoming->text().trimmed();
     a.incoming_security = incoming_security->currentIndex() == 1 ? 2 : 1;
     storeAccount(row, a);
@@ -2423,6 +2767,23 @@ class Interface {
     });
   }
 
+  // Never asks for the passphrase by itself: only once the user has unlocked.
+  void autoCheck() {
+    if (!account_ready_ || (check_timer_ && check_timer_->isActive())) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QList<int> due;
+    for (int i = 0; i < accounts_.size(); ++i) {
+      const Account &a = accounts_[i];
+      if (a.every <= 0 || !a.check || a.incoming.isEmpty()) continue;
+      if (!last_check_.contains(i)) last_check_[i] = now;
+      if (now - last_check_[i] >= a.every * 60000LL) {
+        last_check_[i] = now;
+        due << i;
+      }
+    }
+    if (!due.isEmpty()) checkMail(due);
+  }
+
   void checkMail(const QList<int> &only = {}) {
     if (check_timer_ && check_timer_->isActive()) {
       say("Already checking mail");
@@ -2466,6 +2827,55 @@ class Interface {
     });
   }
 
+  // Filters on arrival, once for each message: only the ones just fetched.
+  void deliverArrived() {
+    const auto batch = arrived_;
+    arrived_.clear();
+    if (batch.isEmpty()) return;
+    loadFilters();
+    if (filters_.isEmpty()) return;
+    const QByteArray rules = rulesText();
+    QSet<int> touched;
+    int moved = 0;
+    for (const auto &entry : batch) {
+      const QString persona =
+          entry.first == "<Dominant>" ? QString("Dominant") : entry.first;
+      int folder = -1;
+      for (int i : shown)
+        if (folders[i].depth == 0 && folders[i].name == persona) folder = i;
+      if (folder < 0) continue;
+      long total = 0;
+      cb_.open(folder, &total);
+      cb_.absorb(folder);
+      const int id = cb_.id_named(folder, entry.second.constData(), entry.second.size());
+      if (id < 0) continue;
+      int destination = -1, read = 0, priority = 0, label = -1;
+      if (!cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
+                      &read, &priority, &label))
+        continue;
+      const int row = cb_.row_of(folder, id);
+      if (row >= 0) {
+        if (read) cb_.mark_read(folder, row, 1);
+        if (priority) cb_.priority(folder, row, priority);
+        if (label >= 0) cb_.label(folder, row, label);
+      }
+      touched << folder;
+      if (destination >= 0 && destination != folder) {
+        cb_.open(destination, &total);
+        if (cb_.move(folder, id, destination)) {
+          ++moved;
+          report_ << Report{QString::fromUtf8(entry.second), folders[folder].name,
+                            folders[destination].name, folder, destination,
+                            cb_.last_id(destination), false};
+          touched << destination;
+        }
+      }
+    }
+    for (int f : touched) refresh(f);
+    refreshReport();
+    logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
+  }
+
   void pollCheck() {
     QByteArray buffer(64 * 1024, 0);
     int running = 0;
@@ -2478,6 +2888,8 @@ class Interface {
         logf("ERR imap: %s", line.constData() + 2);
         tasks_ << Task{0, "Check Mail", "", "Failed: " + QString::fromUtf8(line.mid(2))};
         refreshTasks();
+      } else if (line[0] == '~' && cells.size() > 2) {
+        arrived_ << qMakePair(QString::fromUtf8(cells[1]), cells[2]);
       } else if (line[0] == '+' && cells.size() > 3) {
         const int count = cells[3].toInt();
         check_new_ += count;
@@ -2487,7 +2899,9 @@ class Interface {
     }
     if (running) return;
     check_timer_->stop();
-    rereadFolders();
+    rereadFolders(server_op_);
+    server_op_ = false;
+    deliverArrived();
     for (const auto &entry : views_)
       if (cb_.absorb(entry.first) > 0) refresh(entry.first);
     QString state = QString("%1 new messages").arg(check_new_);
@@ -2604,6 +3018,7 @@ class Interface {
   void startBatch() {
     const Batch batch = batches_.takeFirst();
     const Account &a = accounts_[batch.who];
+    send_who_ = batch.who;
     const QByteArray config = a.host.toUtf8() + '\t' +
                               QByteArray::number(a.port) + '\t' +
                               QByteArray::number(a.security) + '\t' +
@@ -2636,6 +3051,12 @@ class Interface {
       const QString state =
           sent ? QString("Sent")
                : QString::fromUtf8(cells.size() > 2 ? cells[2] : QByteArray());
+      if (sent && send_who_ >= 0 && !accounts_[send_who_].incoming.isEmpty()) {
+        const QByteArray who = send_who_ == 0 ? QByteArray("Dominant")
+                                              : accounts_[send_who_].name.toUtf8();
+        cb_.queue_sent(send_folder_, id, who.constData(), who.size());
+        send_any_ = true;
+      }
       cb_.send_done(send_folder_, id, sent ? 1 : 0);
       if (!sent) logf("ERR send: message %d: %s", id, qPrintable(state));
       for (Task &task : tasks_)
@@ -2660,6 +3081,10 @@ class Interface {
     refreshTasks();
     refresh(send_folder_);
     say(QString("Sent %1 of %2").arg(sent).arg(tasks_.size()));
+    if (send_any_) {
+      send_any_ = false;
+      checkMail();  // carries the copies to the server's Sent
+    }
   }
 
   QPlainTextEdit *activeText() {
@@ -3074,6 +3499,20 @@ class Interface {
     notBuilt("Mailbox " + name);
   }
 
+  // A link leaves this program only when the user says so, and shows where to.
+  void followLink(const QString &url) {
+    const QUrl target(url);
+    const QString scheme = target.scheme().toLower();
+    if (scheme != "https" && scheme != "http" && scheme != "mailto") {
+      say("That link is not followed: " + url.left(120));
+      return;
+    }
+    if (QMessageBox::question(&window_, "Open Link", "Open this address?\n\n" +
+                                                         url.left(500)) ==
+        QMessageBox::Yes)
+      QDesktopServices::openUrl(target);
+  }
+
   void openMailbox(int folder) {
     logf("activate mailbox %d", folder);
     const auto found = views_.find(folder);
@@ -3250,7 +3689,28 @@ class Interface {
     auto *text = new QPlainTextEdit(content);
     text->setReadOnly(true);
     text->setFont(sheetFont());
-    outer->addWidget(text);
+    QByteArray html(1 << 24, Qt::Uninitialized);
+    html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
+    if (HtmlView::usable(html) && !content.startsWith("PGP:")) {
+      auto *view = new HtmlView(html);
+      view->link_clicked = [this](const QString &url) { followLink(url); };
+      auto *area = new QScrollArea;
+      area->setWidgetResizable(true);
+      area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+      area->setWidget(view);
+      auto *stack = new QStackedWidget;
+      stack->addWidget(area);
+      stack->addWidget(text);
+      outer->addWidget(stack);
+      QToolButton *as_text = barButton(bar, "Text");
+      QObject::connect(as_text, &QToolButton::clicked, &window_, [stack, as_text] {
+        const bool now_text = stack->currentIndex() == 0;
+        stack->setCurrentIndex(now_text ? 1 : 0);
+        as_text->setText(now_text ? "HTML" : "Text");
+      });
+    } else {
+      outer->addWidget(text);
+    }
 
     QMdiSubWindow *sub = child(page, who + ", " + subject, text);
     messages_[sub] = OpenMessage{folder, id, text};
@@ -3589,6 +4049,20 @@ class Interface {
     bool open = true;
   };
   QList<Account> accounts_;
+  QList<Account> books_;
+  Account trying_book_;
+  bool trying_book_ok_ = false;
+  QList<QPair<QString, QByteArray>> arrived_;
+  QHash<int, qint64> last_check_;
+  QTimer *auto_check_ = nullptr;
+  bool server_op_ = false;
+  int send_who_ = -1;
+  bool send_any_ = false;
+  struct RemoteContact {
+    QString book, resource, name, address;
+  };
+  QList<RemoteContact> remote_;
+  QTimer *book_timer_ = nullptr;
   QList<int> send_only_;
   QString as_from_;
   QList<Batch> batches_;
@@ -3653,7 +4127,9 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_can_hold_fn can_hold, gd_make_folder_fn make_folder,
            gd_can_hold_fn can_change, gd_make_folder_fn change_folder,
            gd_can_hold_fn forget, gd_can_hold_fn has_box, gd_place_fn place,
-           gd_find_start_fn imap_create) {
+           gd_find_start_fn imap_create, gd_find_start_fn book_start,
+           gd_find_poll_fn book_poll, gd_place_fn book_list,
+           gd_queue_sent_fn queue_sent, gd_text_fn html) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -3685,7 +4161,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create});
+                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

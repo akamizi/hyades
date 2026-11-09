@@ -46,6 +46,10 @@ package Mail_Boxes is
       return int
    with Convention => C;
 
+   function Html_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
    function Sheet_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
    with Convention => C;
@@ -111,6 +115,11 @@ package Mail_Boxes is
    --  Ids of the others; returns how many, 0 if the mailbox is not open.
    --  Drops what is held of a folder renamed, moved or removed. Returns 0.
    function Forget (Folder : int) return int
+   with Convention => C;
+
+   --  Copies a message just sent to the account's queue for the server's Sent.
+   function Queue_Sent (Folder, Id : int; Persona : System.Address; Len : int)
+      return int
    with Convention => C;
 
    function Absorb (Folder : int) return int

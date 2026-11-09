@@ -37,6 +37,7 @@ typedef void (*gd_find_cancel_fn)(void);
 typedef int (*gd_id_named_fn)(int folder, const char *name, int len);
 typedef int (*gd_absorb_fn)(int folder);
 typedef int (*gd_rescan_fn)(void);
+typedef int (*gd_queue_sent_fn)(int folder, int id, const char *persona, int len);
 typedef int (*gd_place_fn)(int folder, char *buf, int cap);
 typedef int (*gd_can_hold_fn)(int folder);
 typedef int (*gd_make_folder_fn)(int parent, const char *name, int length,
@@ -65,7 +66,9 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_can_hold_fn can_hold, gd_make_folder_fn make_folder,
            gd_can_hold_fn can_change, gd_make_folder_fn change_folder,
            gd_can_hold_fn forget, gd_can_hold_fn has_box,
-           gd_place_fn place, gd_find_start_fn imap_create);
+           gd_place_fn place, gd_find_start_fn imap_create,
+           gd_find_start_fn book_start, gd_find_poll_fn book_poll,
+           gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html);
 
 #ifdef __cplusplus
 }

@@ -49,7 +49,7 @@ package body Mail_Mime is
 
    procedure Walk
      (Part  : String; Depth : Natural;
-      Plain, Html, Names, Key : in out Unbounded_String)
+      Plain, Html, Source, Names, Key : in out Unbounded_String)
    is
       use Ada.Strings.Fixed;
       use Mail_Header;
@@ -84,7 +84,7 @@ package body Mail_Mime is
                exit when not Found;
                if Opened /= 0 then
                   Walk (Content (Opened .. Start - 1), Depth + 1,
-                        Plain, Html, Names, Key);
+                        Plain, Html, Source, Names, Key);
                end if;
                exit when Closing or else Next > Content'Last;
                Opened := Next;
@@ -110,25 +110,34 @@ package body Mail_Mime is
          if Length (Html) = 0 then
             Html := To_Unbounded_String
               (To_UTF_8 (Without_Tags (Decoded_Content (Content, Encoding))));
+            Source := To_Unbounded_String
+              (To_UTF_8 (Decoded_Content (Content, Encoding)));
          end if;
       end if;
    end Walk;
 
    function Readable (Raw : String) return String is
-      Plain, Html, Names, Key : Unbounded_String;
+      Plain, Html, Source, Names, Key : Unbounded_String;
    begin
-      Walk (Raw, 0, Plain, Html, Names, Key);
+      Walk (Raw, 0, Plain, Html, Source, Names, Key);
       return To_String
         ((if Length (Plain) > 0 then Plain else Html))
         & (if Length (Names) > 0 then LF & To_String (Names) else "");
    end Readable;
 
    function Plain_Text (Raw : String) return String is
-      Plain, Html, Names, Key : Unbounded_String;
+      Plain, Html, Source, Names, Key : Unbounded_String;
    begin
-      Walk (Raw, 0, Plain, Html, Names, Key);
+      Walk (Raw, 0, Plain, Html, Source, Names, Key);
       return To_String ((if Length (Plain) > 0 then Plain else Html));
    end Plain_Text;
+
+   function Html_Text (Raw : String) return String is
+      Plain, Html, Source, Names, Key : Unbounded_String;
+   begin
+      Walk (Raw, 0, Plain, Html, Source, Names, Key);
+      return To_String (Source);
+   end Html_Text;
 
    function Part_Body (Part : String) return String is
      (Decoded_Content
@@ -136,9 +145,9 @@ package body Mail_Mime is
          To_Lower (Mail_Header.Field (Part, "content-transfer-encoding"))));
 
    function Attached_Key (Raw : String) return String is
-      Plain, Html, Names, Key : Unbounded_String;
+      Plain, Html, Source, Names, Key : Unbounded_String;
    begin
-      Walk (Raw, 0, Plain, Html, Names, Key);
+      Walk (Raw, 0, Plain, Html, Source, Names, Key);
       return To_String (Key);
    end Attached_Key;
 

@@ -7,6 +7,7 @@ with Interfaces.C; use Interfaces.C;
 with Mail_Boxes;
 with Mail_Find;
 with Mail_Folders;
+with Mail_Carddav;
 with Mail_Imap;
 with Mail_Log;
 with Mail_Send;
@@ -64,8 +65,15 @@ begin
       Forget      => Mail_Boxes.Forget'Access,
       Has_Box     => Mail_Folders.Has_Box'Access,
       Place       => Mail_Folders.Place'Access,
-      Imap_Create => Mail_Imap.Create'Access);
+      Imap_Create => Mail_Imap.Create'Access,
+      Book_Start  => Mail_Carddav.Start'Access,
+      Book_Poll   => Mail_Carddav.Poll'Access,
+      Book_List   => Mail_Carddav.List'Access,
+      Queue_Sent  => Mail_Boxes.Queue_Sent'Access,
+      Html        => Mail_Boxes.Html_Of'Access);
+   Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
+   Mail_Carddav.Cancel;
    Mail_Find.Cancel;
    Mail_Send.Cancel;
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
@@ -74,6 +82,7 @@ exception
       Mail_Find.Cancel;
       Mail_Send.Cancel;
       Mail_Imap.Cancel;
+      Mail_Carddav.Cancel;
       Mail_Log.Write ("ERR " & Ada.Exceptions.Exception_Information (Error));
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
 end Grumpydove;

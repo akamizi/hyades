@@ -29,7 +29,8 @@ package Mail_Folders is
      (Parent : int; Name : System.Address; Length, Mailbox : int) return int
    with Convention => C;
 
-   --  1 if the folder is under Local and is not Local or a standard mailbox.
+   --  1 under Local, but for Local and its standard mailboxes; 2 on a server,
+   --  but for the account's own line; else 0.
    function Can_Change (Folder : int) return int
    with Convention => C;
 
