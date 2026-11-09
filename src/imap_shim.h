@@ -19,6 +19,7 @@ char *gd_imap_list(gd_imap *session, char *why, size_t cap);
 int gd_imap_select(gd_imap *session, const char *mailbox, unsigned *validity,
                    unsigned *next, char *why, size_t cap);
 /* "uid<TAB>flags" lines for uids from first on; flags as Maildir letters. */
+int gd_imap_create(gd_imap *session, const char *mailbox, char *why, size_t cap);
 char *gd_imap_uids(gd_imap *session, unsigned limit, char *why, size_t cap);
 /* The whole message; does not set \Seen. */
 char *gd_imap_body(gd_imap *session, unsigned uid, size_t *length, char *why,

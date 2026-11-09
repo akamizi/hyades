@@ -86,6 +86,17 @@ package Qt_Bridge is
      (Folder : int; Buf : System.Address; Cap : int) return int
    with Convention => C;
 
+   type Can_Hold_Fn is access function (Folder : int) return int
+   with Convention => C;
+
+   type Make_Folder_Fn is access function
+     (Parent : int; Name : System.Address; Length, Mailbox : int) return int
+   with Convention => C;
+
+   type Place_Fn is access function
+     (Folder : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
    type Rescan_Fn is access function return int
    with Convention => C;
 
@@ -139,7 +150,15 @@ package Qt_Bridge is
       Imap_Poll   : Find_Poll_Fn;
       Absorb      : Absorb_Fn;
       Rescan      : Rescan_Fn;
-      Shown_At    : Shown_At_Fn) return int
+      Shown_At    : Shown_At_Fn;
+      Can_Hold    : Can_Hold_Fn;
+      Make_Folder : Make_Folder_Fn;
+      Can_Change  : Can_Hold_Fn;
+      Change      : Make_Folder_Fn;
+      Forget      : Can_Hold_Fn;
+      Has_Box     : Can_Hold_Fn;
+      Place       : Place_Fn;
+      Imap_Create : Find_Start_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

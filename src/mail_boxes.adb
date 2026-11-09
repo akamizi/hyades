@@ -1387,6 +1387,14 @@ package body Mail_Boxes is
       end;
    end Reflagged;
 
+   function Forget (Folder : int) return int is
+   begin
+      if Folder in Boxes'Range then
+         Boxes (Folder) := null;
+      end if;
+      return 0;
+   end Forget;
+
    function Absorb (Folder : int) return int is
       B     : constant Box_Access :=
         (if Folder in Boxes'Range then Boxes (Folder) else null);

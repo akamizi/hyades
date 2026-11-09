@@ -14,6 +14,41 @@ package Mail_Folders is
    function Rescan return int
    with Convention => C;
 
+   --  A name that may become a directory here: it cannot lead out of its place
+   --  nor be taken for a part of a Maildir.
+   function Safe (Part : String) return Boolean;
+
+   --  1 if something can be made in it on this disk, under Local; 2 if on an
+   --  account's server; 0 never.
+   function Can_Hold (Folder : int) return int
+   with Convention => C;
+
+   --  Makes a mailbox (Mailbox /= 0) or a folder in Parent. 1 done, 0 the name
+   --  is taken, -1 the name cannot be used or the disk refused.
+   function Make_Folder
+     (Parent : int; Name : System.Address; Length, Mailbox : int) return int
+   with Convention => C;
+
+   --  1 if the folder is under Local and is not Local or a standard mailbox.
+   function Can_Change (Folder : int) return int
+   with Convention => C;
+
+   --  Length > 0 renames it to Name, Target >= 0 moves it into that folder, and
+   --  neither removes it with what it holds. 1 done, 0 the name is taken, -1
+   --  not allowed or the disk refused.
+   function Change_Folder
+     (Folder : int; Name : System.Address; Length, Target : int) return int
+   with Convention => C;
+
+   --  1 if the folder holds messages of its own, 0 if only other folders.
+   function Has_Box (Folder : int) return int
+   with Convention => C;
+
+   --  An account's folder as "persona<TAB>place", the place relative to the
+   --  account and "" for the account's own line. Returns its length.
+   function Place (Folder : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
    --  The number of the folder at this position of the tree, -1 past the end.
    function Shown_At (Position : int) return int
    with Convention => C;

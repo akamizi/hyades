@@ -16,6 +16,7 @@ project Grumpydove is
          "-I" & Qt_Include & "/QtCore",
          "-I" & Qt_Include & "/QtGui",
          "-I" & Qt_Include & "/QtWidgets",
+         "-I" & Qt_Include & "/QtPrintSupport",
          "-I" & External ("GPGME_INCLUDE", "/usr/include"));
       for Default_Switches ("C") use ("-O2", "-g", "-Wall", "-fPIC");
    end Compiler;
@@ -26,7 +27,7 @@ project Grumpydove is
 
    package Linker is
       for Default_Switches ("Ada") use
-        ("-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++",
+        ("-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6Core", "-lstdc++",
          External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls");
    end Linker;
 

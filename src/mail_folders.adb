@@ -4,6 +4,7 @@ with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Exceptions;
+with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 
 with Mail_Log;
@@ -64,6 +65,17 @@ package body Mail_Folders is
                end if;
                Order.Append (Index);
             end;
+         end loop;
+         --  A folder no longer there keeps its number and leads nowhere.
+         for I in 1 .. Natural (Found.Length) loop
+            if not Order.Contains (I) then
+               declare
+                  Old : Folder := Found (I);
+               begin
+                  Old.Path := Null_Unbounded_String;
+                  Found.Replace_Element (I, Old);
+               end;
+            end if;
          end loop;
       end Install;
 
@@ -251,7 +263,9 @@ package body Mail_Folders is
                        (Folder'(To_Unbounded_String (Shown (Stem (Name), Special)),
                                 To_Unbounded_String
                                   (if Exists (Box & "/cur") then Box else ""),
-                                Depth, To_Unbounded_String (Full)));
+                                Depth,
+                                To_Unbounded_String
+                                  (if Exists (Box & "/cur") then Box else Full)));
                   elsif Exists (Full & "/cur")
                     and then not Names.Contains (Name & ".sbd")
                   then
@@ -357,6 +371,157 @@ package body Mail_Folders is
    begin
       null;
    end Scan;
+
+   function Safe (Part : String) return Boolean is
+     (Part'Length in 1 .. 200
+      and then Part (Part'First) /= '.'
+      and then Part /= "cur" and then Part /= "new" and then Part /= "tmp"
+      and then not Ends_With (Part, ".sbd")
+      and then (for all C of Part =>
+                  C /= '/' and then Character'Pos (C) >= 32
+                  and then Character'Pos (C) /= 127));
+
+   function Under_Local (Key : String) return Boolean is
+     (Key = Root & "/Local"
+      or else (Key'Length > Root'Length + 7
+               and then Key (Key'First .. Key'First + Root'Length + 6)
+                 = Root & "/Local/"));
+
+   function Can_Hold (Folder : int) return int is
+     (if Folder < 0 or else not Store.Has (Natural (Folder)) then 0
+      elsif Under_Local (To_String (Store.Item (Natural (Folder)).Key)) then 1
+      else 2);
+
+   function Has_Box (Folder : int) return int is
+     (if Path_Of (Folder) = "" then 0 else 1);
+
+   function Children_Of (Key : String) return String is
+     (if Key = Root & "/Local" or else Ends_With (Key, ".sbd") then Key
+      else Key & ".sbd");
+
+   function Place (Folder : int; Buf : System.Address; Cap : int) return int is
+      Key    : constant String :=
+        To_String (Store.Item (Natural (Folder)).Key);
+      Inside : constant String := Key (Key'First + Root'Length + 1 .. Key'Last);
+      Slash  : constant Natural := Ada.Strings.Fixed.Index (Inside, "/");
+      Text   : constant String :=
+        (if Slash = 0 then Inside & Character'Val (9)
+         else Inside (Inside'First .. Slash - 1) & Character'Val (9)
+              & Stem (Inside (Slash + 1 .. Inside'Last)));
+      Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
+   begin
+      Target (1 .. Text'Length) := Text;
+      return int (Text'Length);
+   end Place;
+
+   function Make_Folder
+     (Parent : int; Name : System.Address; Length, Mailbox : int) return int
+   is
+      Text : String (1 .. Natural (Length)) with Import, Address => Name;
+   begin
+      if Can_Hold (Parent) /= 1 or else not Safe (Text) then
+         return -1;
+      end if;
+      declare
+         Dir : constant String :=
+           Children_Of (To_String (Store.Item (Natural (Parent)).Key))
+           & "/" & Text;
+      begin
+         if Dirs.Exists (Dir) or else Dirs.Exists (Dir & ".sbd") then
+            return 0;
+         end if;
+         if Mailbox = 0 then
+            Dirs.Create_Path (Dir & ".sbd");
+         else
+            --  cur last: a directory counts as a mailbox once it has that.
+            Dirs.Create_Path (Dir & "/tmp");
+            Dirs.Create_Path (Dir & "/new");
+            Dirs.Create_Path (Dir & "/cur");
+         end if;
+         return 1;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Message (Error));
+         return -1;
+   end Make_Folder;
+
+   function Can_Change (Folder : int) return int is
+   begin
+      if Folder < 0 or else not Store.Has (Natural (Folder)) then
+         return 0;
+      end if;
+      declare
+         Key : constant String :=
+           To_String (Store.Item (Natural (Folder)).Key);
+         Top : constant String := Root & "/Local";
+      begin
+         return (if Under_Local (Key) and then Key /= Top
+                   and then Key /= Top & "/INBOX" and then Key /= Top & "/Sent"
+                   and then Key /= Top & "/Junk" and then Key /= Top & "/Trash"
+                 then 1 else 0);
+      end;
+   end Can_Change;
+
+   function Change_Folder
+     (Folder : int; Name : System.Address; Length, Target : int) return int
+   is
+      Text : String (1 .. Natural (Length)) with Import, Address => Name;
+   begin
+      if Can_Change (Folder) = 0 then
+         return -1;
+      end if;
+      declare
+         Base : constant String :=
+           Stem (To_String (Store.Item (Natural (Folder)).Key));
+         Tree : constant String := Base & ".sbd";
+      begin
+         if Length = 0 and then Target < 0 then
+            if Dirs.Exists (Base) then
+               Dirs.Delete_Tree (Base);
+            end if;
+            if Dirs.Exists (Tree) then
+               Dirs.Delete_Tree (Tree);
+            end if;
+            return 1;
+         end if;
+         if (Length > 0 and then not Safe (Text))
+           or else (Length = 0 and then Can_Hold (Target) /= 1)
+         then
+            return -1;
+         end if;
+         declare
+            Goal : constant String :=
+              (if Length > 0 then Dirs.Containing_Directory (Base) & "/" & Text
+               else Children_Of (To_String (Store.Item (Natural (Target)).Key))
+                    & "/" & Dirs.Simple_Name (Base));
+
+            function Inside (Prefix : String) return Boolean is
+              (Goal'Length > Prefix'Length
+               and then Goal (Goal'First .. Goal'First + Prefix'Length - 1)
+                 = Prefix);
+         begin
+            if Inside (Base & "/") or else Inside (Tree & "/") then
+               return -1;
+            end if;
+            if Dirs.Exists (Goal) or else Dirs.Exists (Goal & ".sbd") then
+               return 0;
+            end if;
+            if Dirs.Exists (Base) then
+               Dirs.Rename (Base, Goal);
+            end if;
+            if Dirs.Exists (Tree) then
+               Dirs.Create_Path (Dirs.Containing_Directory (Goal));
+               Dirs.Rename (Tree, Goal & ".sbd");
+            end if;
+            return 1;
+         end;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Message (Error));
+         return -1;
+   end Change_Folder;
 
    function Shown_At (Position : int) return int is
      (if Position < 0 then -1

@@ -40,6 +40,11 @@ package body Mail_Imap is
       return int
    with Import, Convention => C, External_Name => "gd_imap_select";
 
+   function C_Create
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address; Cap : size_t)
+      return int
+   with Import, Convention => C, External_Name => "gd_imap_create";
+
    function C_Uids
      (S : System.Address; Limit : unsigned; Why : System.Address; Cap : size_t)
       return chars_ptr
@@ -112,6 +117,77 @@ package body Mail_Imap is
       end Take;
    end Channel;
 
+   --  RFC 3501's modified UTF-7, from UTF-8.
+   function Encoded (Name : String) return String is
+      Alphabet : constant String :=
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+      Result : Unbounded_String;
+      Bits, Count : Natural := 0;
+      Open : Boolean := False;
+      I : Natural := Name'First;
+
+      procedure Unit (Value : Natural) is
+      begin
+         if not Open then
+            Append (Result, '&');
+            Open := True;
+         end if;
+         Bits := Bits * 65536 + Value;
+         Count := Count + 16;
+         while Count >= 6 loop
+            Count := Count - 6;
+            Append (Result, Alphabet (Alphabet'First + Bits / 2 ** Count));
+            Bits := Bits mod 2 ** Count;
+         end loop;
+      end Unit;
+
+      procedure Close is
+      begin
+         if Open then
+            if Count > 0 then
+               Append (Result,
+                       Alphabet (Alphabet'First + Bits * 2 ** (6 - Count)));
+            end if;
+            Append (Result, '-');
+            Open := False;
+            Bits := 0;
+            Count := 0;
+         end if;
+      end Close;
+   begin
+      while I <= Name'Last loop
+         declare
+            B : constant Natural := Character'Pos (Name (I));
+            Len : constant Natural :=
+              (if B < 16#80# then 1 elsif B < 16#E0# then 2
+               elsif B < 16#F0# then 3 else 4);
+            Code : Natural :=
+              (case Len is when 1 => B, when 2 => B mod 32,
+                  when 3 => B mod 16, when others => B mod 8);
+         begin
+            if I + Len - 1 > Name'Last then
+               exit;
+            end if;
+            for K in 1 .. Len - 1 loop
+               Code := Code * 64 + Character'Pos (Name (I + K)) mod 64;
+            end loop;
+            if Code in 32 .. 126 then
+               Close;
+               Append (Result,
+                       (if Name (I) = '&' then "&-" else [1 => Name (I)]));
+            elsif Code >= 16#1_0000# then
+               Unit (16#D800# + (Code - 16#1_0000#) / 1024);
+               Unit (16#DC00# + (Code - 16#1_0000#) mod 1024);
+            else
+               Unit (Code);
+            end if;
+            I := I + Len;
+         end;
+      end loop;
+      Close;
+      return To_String (Result);
+   end Encoded;
+
    function Clean (S : String) return String is
    begin
       return R : String := S do
@@ -126,16 +202,7 @@ package body Mail_Imap is
    function Image (N : unsigned) return String is
      (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Both));
 
-   --  A name from the server becomes a directory here: it must not lead out.
-   function Safe (Part : String) return Boolean is
-     (Part'Length in 1 .. 200
-      and then Part (Part'First) /= '.'
-      and then Part /= "cur" and then Part /= "new" and then Part /= "tmp"
-      and then (Part'Length < 4
-                or else Part (Part'Last - 3 .. Part'Last) /= ".sbd")
-      and then (for all C of Part =>
-                  C /= '/' and then Character'Pos (C) >= 32
-                  and then Character'Pos (C) /= 127));
+   function Safe (Part : String) return Boolean renames Mail_Folders.Safe;
 
    --  The directory of a mailbox, or "" if its name cannot be one.
    function Local_Path (Base, Name : String; Delimiter : Character)
@@ -324,6 +391,62 @@ package body Mail_Imap is
                    & Ada.Strings.Fixed.Trim (Copied'Image, Ada.Strings.Both));
    end Copy_Mailbox;
 
+   Make_Place, Make_Name : Unbounded_String;  -- only the worker reads them
+
+   --  A place on this disk, "INBOX.sbd/Lists", as the server's name of it.
+   function Server_Name (Place : String; Delimiter : Character) return String is
+      Result : Unbounded_String;
+      Start  : Positive := Place'First;
+   begin
+      for I in Place'First .. Place'Last + 1 loop
+         if I > Place'Last or else Place (I) = '/' then
+            declare
+               Part : constant String := Place (Start .. I - 1);
+            begin
+               Append (Result,
+                       (if Part'Length > 4
+                          and then Part (Part'Last - 3 .. Part'Last) = ".sbd"
+                        then Part (Part'First .. Part'Last - 4) else Part));
+               if I <= Place'Last then
+                  Append (Result, Delimiter);
+               end if;
+               Start := I + 1;
+            end;
+         end if;
+      end loop;
+      return To_String (Result);
+   end Server_Name;
+
+   procedure Create_Mailbox (S : System.Address; Base : String; List : String) is
+      Delimiter : constant Character :=
+        (if List'Length > 0 then List (List'First) else '/');
+      Place : constant String := To_String (Make_Place);
+      Plain : constant String := To_String (Make_Name);
+      Name  : constant String :=
+        (if Place = "" then "" else Server_Name (Place, Delimiter) & Delimiter)
+        & Encoded (Plain);
+      Dir   : constant String := Local_Path (Base, Name, Delimiter);
+      Why   : aliased char_array (1 .. Why_Size) := [others => nul];
+      Box   : chars_ptr;
+   begin
+      if Dir = ""
+        or else (for some C of Plain => C = Delimiter or else C = '/')
+      then
+         Channel.Put ("!" & Tab & "that name cannot be used: " & Clean (Plain));
+         return;
+      end if;
+      Box := New_String (Name);
+      if C_Create (S, Box, Why'Address, Why_Size) = 0 then
+         Channel.Put ("!" & Tab & Clean (Plain) & ": " & To_Ada (Why));
+      else
+         Ada.Directories.Create_Path (Dir & "/tmp");
+         Ada.Directories.Create_Path (Dir & "/new");
+         Ada.Directories.Create_Path (Dir & "/cur");
+         Channel.Put ("*" & Tab & Clean (Name));
+      end if;
+      Free (Box);
+   end Create_Mailbox;
+
    procedure Check_Account (Line : String) is
       Stops : array (0 .. 7) of Natural := [others => 0];
       Count : Natural := 0;
@@ -386,6 +509,10 @@ package body Mail_Imap is
                I    : Positive := List'First;
             begin
                C_Free_Text (Listed);
+               if Length (Make_Name) > 0 then
+                  Create_Mailbox (S, Base, List);
+                  I := List'Last + 1;
+               end if;
                while I <= List'Last and then not Channel.Stopped loop
                   declare
                      Stop : constant Natural :=
@@ -436,6 +563,19 @@ package body Mail_Imap is
                I    : Positive := Work'First;
             begin
                Current := Null_Unbounded_String;
+               Make_Name := Null_Unbounded_String;
+               if Work'Length > 7 and then Work (I .. I + 6) = "CREATE" & Tab then
+                  declare
+                     Stop : constant Natural := Ada.Strings.Fixed.Index
+                       (Work (I .. Work'Last), [1 => LF]);
+                     Mid  : constant Natural := Ada.Strings.Fixed.Index
+                       (Work (I + 7 .. Stop), [1 => Tab]);
+                  begin
+                     Make_Place := To_Unbounded_String (Work (I + 7 .. Mid - 1));
+                     Make_Name := To_Unbounded_String (Work (Mid + 1 .. Stop - 1));
+                     I := Stop + 1;
+                  end;
+               end if;
                while I <= Work'Last and then not Channel.Stopped loop
                   declare
                      Stop : constant Natural :=
@@ -467,6 +607,8 @@ package body Mail_Imap is
       when others =>
          Channel.Put ("!" & Tab & "the check could not start");
    end Start;
+
+   procedure Create (Config : System.Address; Len : int) renames Start;
 
    function Poll (Buf : System.Address; Cap : int; Running : out int) return int
    is

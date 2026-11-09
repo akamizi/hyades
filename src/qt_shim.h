@@ -37,6 +37,10 @@ typedef void (*gd_find_cancel_fn)(void);
 typedef int (*gd_id_named_fn)(int folder, const char *name, int len);
 typedef int (*gd_absorb_fn)(int folder);
 typedef int (*gd_rescan_fn)(void);
+typedef int (*gd_place_fn)(int folder, char *buf, int cap);
+typedef int (*gd_can_hold_fn)(int folder);
+typedef int (*gd_make_folder_fn)(int parent, const char *name, int length,
+                                 int mailbox);
 typedef int (*gd_shown_at_fn)(int position);
 typedef int (*gd_claim_fn)(int folder, char *buf, int cap);
 typedef void (*gd_send_done_fn)(int folder, int id, int sent);
@@ -57,7 +61,11 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_claim_fn claim, gd_send_done_fn send_done,
            gd_send_start_fn send_start, gd_find_poll_fn send_poll,
            gd_find_start_fn imap_start, gd_find_poll_fn imap_poll,
-           gd_absorb_fn absorb, gd_rescan_fn rescan, gd_shown_at_fn shown_at);
+           gd_absorb_fn absorb, gd_rescan_fn rescan, gd_shown_at_fn shown_at,
+           gd_can_hold_fn can_hold, gd_make_folder_fn make_folder,
+           gd_can_hold_fn can_change, gd_make_folder_fn change_folder,
+           gd_can_hold_fn forget, gd_can_hold_fn has_box,
+           gd_place_fn place, gd_find_start_fn imap_create);
 
 #ifdef __cplusplus
 }

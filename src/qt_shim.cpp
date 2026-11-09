@@ -4,6 +4,7 @@
 #include "gpg_shim.h"
 #include "qt_shim.h"
 
+#include <QtPrintSupport>
 #include <QtWidgets>
 
 #include <chrono>
@@ -92,6 +93,14 @@ struct Callbacks {
   gd_find_poll_fn imap_poll;
   gd_absorb_fn absorb;
   gd_rescan_fn rescan;
+  gd_can_hold_fn can_hold;
+  gd_make_folder_fn make_folder;
+  gd_can_hold_fn can_change;
+  gd_make_folder_fn change_folder;
+  gd_can_hold_fn forget;
+  gd_can_hold_fn has_box;
+  gd_place_fn place;
+  gd_find_start_fn imap_create;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -189,10 +198,32 @@ QIcon rowIcon(int column, const QString &value) {
   return icons->status(StatusUnread);
 }
 
+// What a dragged summary carries: which program it comes from, the selection
+// of that program's active mailbox being what moves.
+const char *const drag_format = "application/x-grumpydove-messages";
+
+QByteArray dragToken() { return QByteArray::number(QCoreApplication::applicationPid()); }
+
 class MailModel : public QAbstractTableModel {
  public:
   MailModel(int folder, int rows, long total_k, Callbacks callbacks)
       : folder_(folder), rows_(rows), total_k_(total_k), cb_(callbacks) {}
+
+  Qt::ItemFlags flags(const QModelIndex &index) const override {
+    return QAbstractTableModel::flags(index) | Qt::ItemIsDragEnabled;
+  }
+
+  QStringList mimeTypes() const override { return {drag_format}; }
+
+  QMimeData *mimeData(const QModelIndexList &) const override {
+    auto *data = new QMimeData;
+    data->setData(drag_format, dragToken());
+    return data;
+  }
+
+  Qt::DropActions supportedDragActions() const override {
+    return Qt::MoveAction;
+  }
 
   int rowCount(const QModelIndex &parent) const override {
     return parent.isValid() ? 0 : rows_;
@@ -291,6 +322,24 @@ class MailModel : public QAbstractTableModel {
   Callbacks cb_;
 };
 
+// A wizard page whose Next can refuse what was typed.
+class CheckedPage : public QWizardPage {
+ public:
+  using QWizardPage::registerField;
+  std::function<bool()> check;
+  bool validatePage() override { return !check || check(); }
+};
+
+struct Account {
+  QString name, from, host, user, password;
+  QString smtp_user, smtp_password;  // empty: the same as user and password
+  int port = 587, security = 1;
+  bool authenticate = true, check = true;
+  QString incoming;
+  int incoming_security = 1;
+  int last = 200;  // messages kept per mailbox, 0 for all
+};
+
 struct Folder {
   QString name;
   int depth;
@@ -350,6 +399,55 @@ void restoreTheme() {
                qPrintable(saved));
   applyTheme("Windows");
 }
+
+// Eudora's manual, p. 157: a summary dragged onto any mailbox of the tree.
+class MailboxTree : public QTreeWidget {
+ public:
+  using QTreeWidget::QTreeWidget;
+  std::function<void(int)> dropped;
+  std::function<bool(int)> movable;
+  std::function<void(int, int)> moved;  // a mailbox or folder, and where to
+
+ protected:
+  static constexpr const char *box_format = "application/x-grumpydove-mailbox";
+  static bool ours(const QMimeData *data) {
+    return data->data(drag_format) == dragToken() ||
+           data->data(box_format).startsWith(dragToken() + ":");
+  }
+  void startDrag(Qt::DropActions) override {
+    QTreeWidgetItem *item = currentItem();
+    if (!item) return;
+    const int number = item->data(0, Qt::UserRole).toInt();
+    if (!movable(number)) return;
+    auto *data = new QMimeData;
+    data->setData(box_format, dragToken() + ":" + QByteArray::number(number));
+    auto *drag = new QDrag(this);
+    drag->setMimeData(data);
+    drag->exec(Qt::MoveAction);
+  }
+  void dragEnterEvent(QDragEnterEvent *event) override {
+    if (ours(event->mimeData())) event->acceptProposedAction();
+  }
+  void dragMoveEvent(QDragMoveEvent *event) override {
+    QTreeWidgetItem *item = itemAt(event->position().toPoint());
+    if (item && ours(event->mimeData())) {
+      setCurrentItem(item);
+      event->acceptProposedAction();
+    } else {
+      event->ignore();
+    }
+  }
+  void dropEvent(QDropEvent *event) override {
+    QTreeWidgetItem *item = itemAt(event->position().toPoint());
+    if (!item || !ours(event->mimeData())) return;
+    event->acceptProposedAction();
+    const int target = item->data(0, Qt::UserRole).toInt();
+    if (event->mimeData()->hasFormat(box_format))
+      moved(event->mimeData()->data(box_format).split(':').last().toInt(), target);
+    else
+      dropped(target);
+  }
+};
 
 struct View {
   QMdiSubWindow *sub;
@@ -422,6 +520,13 @@ class Interface {
     add(menu, name, {}, [this, target] { moveSelected(target); });
   }
 
+  void rereadFolders(bool changed = false) {
+    if (cb_.rescan() == 0 && !changed) return;
+    loadFolders();
+    fillTree();
+    fillFolderMenus();
+  }
+
   // Menus may be on the screen when mail arrives: deleteLater, not delete.
   void fillFolderMenus() {
     const QList<QAction *> old = mailbox_menu_->actions();
@@ -444,12 +549,12 @@ class Interface {
     QList<QMenu *> levels{transfer_menu_};
     for (int i : shown) {
       const Folder &folder = folders[i];
+      if (!cb_.has_box(i) && !hasChildren(i)) continue;  // nothing to choose yet
       levels.resize(qMin(folder.depth + 1, int(levels.size())));
       QMenu *menu = levels.last();
       if (hasChildren(i)) {
         levels << menu->addMenu(menuLabel(folder.name));
-        // An account's line is its INBOX, a mailbox besides a parent.
-        if (folder.depth == 0 && folder.name != "Local")
+        if (cb_.has_box(i))  // a mailbox besides a parent
           transferTo(levels.last(), menuLabel(folder.name), i);
       } else {
         transferTo(menu, menuLabel(folder.name), i);
@@ -467,7 +572,7 @@ class Interface {
       item->setData(0, Qt::UserRole, i);
       if (parents.isEmpty()) mail_tree_->addTopLevelItem(item);
       else parents.last()->addChild(item);
-      item->setIcon(0, icons->tree(hasChildren(i)   ? TreeFolder
+      item->setIcon(0, icons->tree(hasChildren(i) || !cb_.has_box(i) ? TreeFolder
                                    : name == "In"    ? TreeIn
                                    : name == "Out"   ? TreeOut
                                    : name == "Junk"  ? TreeJunk
@@ -476,6 +581,95 @@ class Interface {
       if (hasChildren(i)) parents << item;
     }
     mail_tree_->expandAll();
+  }
+
+  // Whatever has the focus: Qt's text fields and lists all have these slots.
+  static void editCommand(const char *slot) {
+    if (QWidget *widget = QApplication::focusWidget())
+      QMetaObject::invokeMethod(widget, slot);
+  }
+
+  void toggleCompose(bool encrypt) {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Encrypt and Sign work on a composition window");
+      return;
+    }
+    QToolButton *button = encrypt ? c->encrypt : c->sign;
+    button->toggle();
+    say(button->text() + (button->isChecked() ? ": on" : ": off"));
+  }
+
+  void printActive() {
+    QPlainTextEdit *text = activeText();
+    if (!text) {
+      say("Open a message to print it");
+      return;
+    }
+    QPrinter printer;
+    QPrintDialog dialog(&printer, &window_);
+    if (dialog.exec() == QDialog::Accepted) text->print(&printer);
+  }
+
+  static void listCommands(QMenu *menu, const QString &path, QStringList &lines) {
+    for (QAction *action : menu->actions()) {
+      QString label = action->text();
+      label.remove('&');
+      if (action->menu()) {
+        listCommands(action->menu(), path + label + " > ", lines);
+      } else if (!action->isSeparator() && !action->shortcut().isEmpty()) {
+        lines << action->shortcut().toString(QKeySequence::NativeText)
+                     .leftJustified(16) + path + label;
+      }
+    }
+  }
+
+  void showCommands() {
+    QStringList lines;
+    for (QAction *top : window_.menuBar()->actions())
+      if (top->menu()) {
+        QString label = top->text();
+        label.remove('&');
+        listCommands(top->menu(), label + " > ", lines);
+      }
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Commands");
+    dialog.resize(520, 520);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *text = new QPlainTextEdit(lines.join('\n'));
+    text->setReadOnly(true);
+    text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    layout->addWidget(text);
+    dialog.exec();
+  }
+
+  // The sender of the current message, with no key: Special > Add Sender's Key
+  // is the way to record one.
+  void makeBookEntry() {
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    char sender[2048];
+    const int n = cb_.sender(folder, id, sender, sizeof sender);
+    const QStringList who = QString::fromUtf8(sender, n).split('\t');
+    if (who.size() != 2 || who[1].isEmpty()) {
+      say("This message has no sender's address");
+      return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        &window_, "Make Address Book Entry", "Name for " + who[1] + ":",
+        QLineEdit::Normal, who[0], &ok).trimmed();
+    if (!ok) return;
+    loadBook();
+    for (const Contact &c : contacts_)
+      if (c.address.compare(who[1], Qt::CaseInsensitive) == 0) {
+        say("Already in the Address Book: " + who[1]);
+        return;
+      }
+    contacts_ << Contact{name, who[1], "", false};
+    saveBook();
+    refreshBook();
+    say("Added to the Address Book: " + who[1]);
   }
 
   void buildMenus() {
@@ -488,10 +682,18 @@ class Interface {
     file->addSeparator();
     add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
+    add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
     file->addSeparator();
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
 
     QMenu *edit = bar->addMenu("&Edit");
+    add(edit, "&Undo", Qt::CTRL | Qt::Key_Z, [] { editCommand("undo"); });
+    edit->addSeparator();
+    add(edit, "Cu&t", Qt::CTRL | Qt::Key_X, [] { editCommand("cut"); });
+    add(edit, "&Copy", Qt::CTRL | Qt::Key_C, [] { editCommand("copy"); });
+    add(edit, "&Paste", Qt::CTRL | Qt::Key_V, [] { editCommand("paste"); });
+    add(edit, "Select &All", Qt::CTRL | Qt::Key_A, [] { editCommand("selectAll"); });
+    edit->addSeparator();
     QMenu *find = edit->addMenu("&Find");
     add(find, "Find &Text...", Qt::CTRL | Qt::Key_F, [this] { findText(); });
     add(find, "Find &Again", Qt::CTRL | Qt::Key_G, [this] { findAgain(); });
@@ -562,7 +764,8 @@ class Interface {
     add(special, "&Add Sender's Key", {}, [this] { addSendersKey(false); });
     add(special, "&Look Up Sender's Key Online", {},
         [this] { addSendersKey(true); });
-    stub(special, "Make &Nickname...", Qt::CTRL | Qt::Key_K);
+    add(special, "Make Address Book &Entry...", Qt::CTRL | Qt::Key_K,
+        [this] { makeBookEntry(); });
     special->addSeparator();
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
 
@@ -584,8 +787,8 @@ class Interface {
     add(pgp, "&Import Key...", {}, [this] { importKeyFile(); });
     add(pgp, "E&xport Key...", {}, [this] { exportKey(); });
     pgp->addSeparator();
-    stub(pgp, "&Encrypt Message");
-    stub(pgp, "&Sign Message");
+    add(pgp, "&Encrypt Message", {}, [this] { toggleCompose(true); });
+    add(pgp, "&Sign Message", {}, [this] { toggleCompose(false); });
     pgp->addSeparator();
     add(pgp, "&Decrypt Message", {}, [this] { decryptCurrent(); });
     add(pgp, "&Verify Signature", {}, [this] { verifyCurrent(); });
@@ -610,7 +813,13 @@ class Interface {
     add(windows, "Cl&ose", Qt::CTRL | Qt::Key_W,
         [this] { mdi_.closeActiveSubWindow(); });
 
-    stub(bar->addMenu("&Help"), "&About GrumpyDove");
+    QMenu *help = bar->addMenu("&Help");
+    add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
+    add(help, "&About GrumpyDove", {}, [this] {
+      QMessageBox::about(&window_, "About GrumpyDove",
+                         "GrumpyDove\n\nA mail client in the manner of Eudora "
+                         "Pro for Windows, written in Ada and Qt.");
+    });
   }
 
   void buildToolBar() {
@@ -651,9 +860,9 @@ class Interface {
         {-1, "", {}},
         {ToolBook, "Address Book (Ctrl+L)", [this] { openBook(); }},
         {-1, "", {}},
-        {ToolPrint, "Print", later("Print")},
+        {ToolPrint, "Print (Ctrl+P)", [this] { printActive(); }},
         {-1, "", {}},
-        {ToolHelp, "Help", later("Help")},
+        {ToolHelp, "Help (F1)", [this] { showCommands(); }},
     };
     for (const Tool &tool : tools) {
       if (tool.index < 0) {
@@ -670,15 +879,222 @@ class Interface {
     }
   }
 
+  // Every message of a mailbox through the filters, as Filter Messages does
+  // for the ones selected. Its moves can be undone from Filter Report.
+  void filterFolder(int folder) {
+    openMailbox(folder);
+    if (folderOf(view_) != folder) return;  // a folder with no messages of its own
+    view_->table->selectAll();
+    filterSelected();
+  }
+
+  // The mailbox is made on the server, and appears here when that is done;
+  // the worker reports through the same lines as a check.
+  void createOnServer(int parent, const QString &name) {
+    if (check_timer_ && check_timer_->isActive()) {
+      say("Wait for the mail check to end");
+      return;
+    }
+    char where[2048];
+    const QString place =
+        QString::fromUtf8(where, cb_.place(parent, where, sizeof where));
+    unlock([this, place, name](bool ok) {
+      if (!ok) return;
+      const QString persona = place.section('\t', 0, 0);
+      int row = -1;
+      for (int i = 0; i < accounts_.size(); ++i)
+        if (i == 0 ? persona == "Dominant" : accounts_[i].name == persona) row = i;
+      if (row < 0 || accounts_[row].incoming.isEmpty()) {
+        say("No personality has this folder's server");
+        return;
+      }
+      const Account &a = accounts_[row];
+      const QByteArray config =
+          "CREATE\t" + place.section('\t', 1).toUtf8() + '\t' + name.toUtf8() +
+          '\n' + (row == 0 ? QByteArray("<Dominant>") : a.name.toUtf8()) + '\t' +
+          a.incoming.toUtf8() + '\t' +
+          QByteArray::number(a.incoming_security == 2 ? 993 : 143) + '\t' +
+          QByteArray::number(a.incoming_security) + "\t0\t" + a.user.toUtf8() +
+          '\t' + a.password.toUtf8() + '\n';
+      if (!check_timer_) {
+        check_timer_ = new QTimer(&window_);
+        QObject::connect(check_timer_, &QTimer::timeout, &window_,
+                         [this] { pollCheck(); });
+      }
+      check_new_ = 0;
+      check_errors_ = 0;
+      logf("imap: making a mailbox");
+      say("Creating " + name + " on the server...");
+      cb_.imap_create(config.constData(), config.size());
+      check_timer_->start(200);
+    });
+  }
+
+  void newFolder(int parent, bool mailbox) {
+    bool ok = false;
+    const QString title = mailbox ? "New Mailbox" : "New Subfolder";
+    const QString name = QInputDialog::getText(
+        &window_, title, "Name:", QLineEdit::Normal, "", &ok).trimmed();
+    if (!ok || name.isEmpty()) return;
+    if (cb_.can_hold(parent) == 2) {
+      createOnServer(parent, name);
+      return;
+    }
+    const QByteArray bytes = name.toUtf8();
+    const int made =
+        cb_.make_folder(parent, bytes.constData(), bytes.size(), mailbox ? 1 : 0);
+    if (made > 0) {
+      logf("made a %s in %s", mailbox ? "mailbox" : "folder",
+           qPrintable(folders[parent].name));
+      rereadFolders();
+      say(title + ": " + name);
+    } else {
+      say(made == 0 ? "There is already a mailbox or folder called " + name
+                    : "That name cannot be used for a mailbox: " + name);
+    }
+  }
+
+  // A folder and all it holds: their windows close and what is held of them
+  // goes, since the names on the disk are about to change.
+  void releaseFolder(int folder) {
+    QList<int> group{folder};
+    int at = shown.indexOf(folder);
+    while (++at < shown.size() && folders[shown[at]].depth > folders[folder].depth)
+      group << shown[at];
+    for (int f : group) {
+      const auto view = views_.find(f);
+      if (view != views_.end()) {
+        if (view_ == &view->second) view_ = nullptr;
+        view->second.sub->close();
+      }
+      for (QMdiSubWindow *sub : messages_.keys())
+        if (messages_.value(sub).folder == f) sub->close();
+      cb_.forget(f);
+    }
+  }
+
+  void folderChanged(int result, const QString &done, const QString &name) {
+    rereadFolders(true);
+    say(result > 0 ? done
+        : result == 0 ? "There is already a mailbox or folder called " + name
+                      : "That cannot be done to " + name);
+  }
+
+  void renameFolder(int folder) {
+    bool ok = false;
+    const QString old = folders[folder].name;
+    const QString name = QInputDialog::getText(
+        &window_, "Rename", "New name:", QLineEdit::Normal, old, &ok).trimmed();
+    if (!ok || name.isEmpty() || name == old) return;
+    releaseFolder(folder);
+    const QByteArray bytes = name.toUtf8();
+    folderChanged(cb_.change_folder(folder, bytes.constData(), bytes.size(), -1),
+                  "Renamed to " + name, name);
+  }
+
+  void deleteFolder(int folder) {
+    if (!cb_.can_change(folder)) return;
+    const QString name = folders[folder].name;
+    if (QMessageBox::warning(&window_, "Delete",
+                             "Remove " + name + " and everything in it? "
+                             "This cannot be undone.",
+                             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+        QMessageBox::Yes)
+      return;
+    releaseFolder(folder);
+    folderChanged(cb_.change_folder(folder, "", 0, -1), "Removed " + name, name);
+  }
+
+  void moveFolder(int folder, int target) {
+    if (!cb_.can_change(folder)) return;
+    if (cb_.can_hold(target) != 1) {
+      say("For now a mailbox can be moved only within Local");
+      return;
+    }
+    releaseFolder(folder);
+    const QString name = folders[folder].name;
+    folderChanged(cb_.change_folder(folder, "", 0, target),
+                  "Moved " + name + " to " + folders[target].name, name);
+  }
+
+  void mailboxMenu(const QPoint &at) {
+    QTreeWidgetItem *item = mail_tree_->itemAt(at);
+    const int folder = item ? item->data(0, Qt::UserRole).toInt() : 0;  // Local
+    QMenu menu;
+    QAction *open = nullptr, *filter = nullptr, *empty = nullptr;
+    QAction *new_box = nullptr, *new_folder = nullptr;
+    if (cb_.can_hold(folder)) {
+      new_box = menu.addAction("New Mailbox...");
+      new_folder = menu.addAction("New Subfolder...");
+    }
+    if (item && cb_.has_box(folder)) {
+      if (!menu.isEmpty()) menu.addSeparator();
+      open = menu.addAction("Open");
+      filter = menu.addAction("Filter Messages");
+    }
+    QAction *rename = nullptr, *remove = nullptr;
+    if (item && cb_.can_change(folder)) {
+      if (!menu.isEmpty()) menu.addSeparator();
+      rename = menu.addAction("Rename...");
+      remove = menu.addAction("Delete");
+    }
+    if (menu.isEmpty()) return;
+    if (folder == folderNamed("Trash")) {
+      menu.addSeparator();
+      empty = menu.addAction("Empty Trash");
+    }
+    QAction *chosen = menu.exec(mail_tree_->viewport()->mapToGlobal(at));
+    if (!chosen) return;
+    if (chosen == rename) {
+      renameFolder(folder);
+    } else if (chosen == remove) {
+      deleteFolder(folder);
+    } else if (chosen == new_box) {
+      newFolder(folder, true);
+    } else if (chosen == new_folder) {
+      newFolder(folder, false);
+    } else if (chosen == open) {
+      openMailbox(folder);
+    } else if (chosen == filter) {
+      filterFolder(folder);
+    } else if (chosen == empty &&
+               QMessageBox::question(&window_, "Empty Trash",
+                                     "Remove every message in Trash for good?") ==
+                   QMessageBox::Yes) {
+      emptyTrash();
+    }
+  }
+
   void buildMailboxes() {
     auto *dock = new QDockWidget("Mailboxes", &window_);
     mail_dock_ = dock;
     dock->setFeatures(QDockWidget::DockWidgetMovable |
                       QDockWidget::DockWidgetFloatable);
-    auto *tree = new QTreeWidget(dock);
+    auto *tree = new MailboxTree(dock);
+    tree->dropped = [this](int target) {
+      // Not inside the drag, whose own loop still refers to the table's rows.
+      QTimer::singleShot(0, &window_, [this, target] { moveSelected(target); });
+    };
     tree->setHeaderHidden(true);
     tree->setIndentation(14);
     tree->setUniformRowHeights(true);
+    tree->movable = [this](int folder) { return cb_.can_change(folder) != 0; };
+    tree->moved = [this](int folder, int target) {
+      QTimer::singleShot(0, &window_,
+                         [this, folder, target] { moveFolder(folder, target); });
+    };
+    tree->setDragEnabled(true);
+    auto *del = new QShortcut(Qt::Key_Delete, tree);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_, [this] {
+      QTreeWidgetItem *item = mail_tree_->currentItem();
+      if (item) deleteFolder(item->data(0, Qt::UserRole).toInt());
+    });
+    tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(tree, &QTreeWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) { mailboxMenu(at); });
+    tree->setAcceptDrops(true);
+    tree->viewport()->setAcceptDrops(true);
     mail_tree_ = tree;
     fillTree();
     QObject::connect(tree, &QTreeWidget::itemActivated, &window_,
@@ -736,7 +1152,7 @@ class Interface {
   }
 
   int folderNamed(const QString &name) const {
-    for (int i = 0; i < folders.size(); ++i)
+    for (int i : shown)
       if (folders[i].name == name) return i;
     return -1;
   }
@@ -1481,6 +1897,8 @@ class Interface {
       else if (key == "security") current.security = value.toInt();
       else if (key == "user") current.user = QString::fromUtf8(value);
       else if (key == "password") current.password = QString::fromUtf8(value);
+      else if (key == "smtpuser") current.smtp_user = QString::fromUtf8(value);
+      else if (key == "smtppassword") current.smtp_password = QString::fromUtf8(value);
     }
     finish();
     account_ready_ = true;
@@ -1547,6 +1965,8 @@ class Interface {
               "\nport=" + QByteArray::number(a.port) +
               "\nsecurity=" + QByteArray::number(a.security) +
               "\nuser=" + a.user.toUtf8() +
+              "\nsmtpuser=" + a.smtp_user.toUtf8() +
+              "\nsmtppassword=" + a.smtp_password.toUtf8() +
               "\npassword=" + a.password.toUtf8() + "\n\n";
     char *output = nullptr;
     int size = 0;
@@ -1684,13 +2104,11 @@ class Interface {
     else if (chosen == as_again) asPersonality(row, [this] { sendAgain(); });
     else if (chosen == properties) {
       account_ready_ = true;
-      editAccount(accounts_.isEmpty() ? -1 : row);
+      if (accounts_.isEmpty()) newAccountWizard();
+      else editAccount(row);
     }
     else if (chosen == remove) deletePersonalities();
-    else if (chosen == fresh) {
-      account_ready_ = true;
-      editAccount(-1);
-    }
+    else if (chosen == fresh) newAccountWizard();
   }
 
   void buildPersonalities(QDockWidget *mailboxes) {
@@ -1713,8 +2131,7 @@ class Interface {
                      [this](QTreeWidgetItem *item, int) {
       if (QFile::exists(accountPath()) && !account_ready_) openAccount();
       else if (accounts_.isEmpty()) {
-        account_ready_ = true;
-        editAccount(-1);
+        newAccountWizard();
       } else newMessageAs(people_list_->indexOfTopLevelItem(item));
     });
     QObject::connect(people_list_, &QTreeWidget::customContextMenuRequested,
@@ -1728,10 +2145,8 @@ class Interface {
 
   void editAccount(int row) {
     if (row >= accounts_.size()) return;
-    Account a = row >= 0 ? accounts_[row] : Account{};
-    const bool dominant = row == 0 || (row < 0 && accounts_.isEmpty());
-    if (dominant && a.name.isEmpty()) a.name = "<Dominant>";
-    if (row < 0 && accounts_.isEmpty()) a.from = fromLine();
+    if (row < 0) return;
+    Account a = accounts_[row];
     const int bracket = a.from.indexOf('<');
     const QString known_real =
         bracket < 0 ? QString() : a.from.left(bracket).trimmed();
@@ -1749,20 +2164,12 @@ class Interface {
     auto *user = new QLineEdit(a.user, &dialog);
     auto *password = new QLineEdit(a.password, &dialog);
     password->setEchoMode(QLineEdit::Password);
-    auto *host = new QLineEdit(a.host, &dialog);
-    auto *authenticate = new QCheckBox("Allow Authentication", &dialog);
-    authenticate->setChecked(a.authenticate);
-    auto *security = new QComboBox(&dialog);
-    security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
-    security->setCurrentIndex(a.security == 2 ? 1 : 0);
     form->addRow("Personality Name:", name);
     form->addRow("Real Name:", real);
     form->addRow("Email Address:", from);
     form->addRow("User Name:", user);
     form->addRow("Password:", password);
-    form->addRow("SMTP Server:", host);
-    form->addRow("", authenticate);
-    form->addRow("Secure Sockets when Sending:", security);
+    const SmtpRows smtp = smtpRows(form, a);
     auto *check_mail = new QCheckBox("Check Mail", &dialog);
     check_mail->setChecked(a.check);
     form->addRow("", check_mail);
@@ -1794,33 +2201,188 @@ class Interface {
     a.from = real->text().trimmed().isEmpty()
                  ? from->text().trimmed()
                  : real->text().trimmed() + " <" + from->text().trimmed() + ">";
-    a.host = host->text().trimmed();
-    a.security = security->currentIndex() == 1 ? 2 : 1;
-    a.port = a.security == 2 ? 465 : 587;
     a.user = user->text().trimmed();
     a.password = password->text();
-    a.authenticate = authenticate->isChecked();
+    readSmtp(smtp, a);
     a.check = check_mail->isChecked();
     a.last = last->value();
     a.incoming = incoming->text().trimmed();
     a.incoming_security = incoming_security->currentIndex() == 1 ? 2 : 1;
+    storeAccount(row, a);
+  }
+
+  struct SmtpRows {
+    QLineEdit *host, *user, *password;
+    QSpinBox *port;
+    QCheckBox *authenticate;
+    QComboBox *security;
+  };
+
+  SmtpRows smtpRows(QFormLayout *form, const Account &a) {
+    SmtpRows r{new QLineEdit(a.host),
+               new QLineEdit(a.smtp_user),
+               new QLineEdit(a.smtp_password),
+               new QSpinBox,
+               new QCheckBox("Allow Authentication"),
+               new QComboBox};
+    r.port->setRange(1, 65535);
+    r.port->setValue(a.port);
+    r.user->setPlaceholderText("the same as the login name");
+    r.password->setEchoMode(QLineEdit::Password);
+    r.password->setPlaceholderText("the same as the login password");
+    r.authenticate->setChecked(a.authenticate);
+    r.security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    r.security->setCurrentIndex(a.security == 2 ? 1 : 0);
+    // A port the user chose stays; only the two usual ones follow the choice.
+    QSpinBox *port = r.port;
+    QObject::connect(r.security, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                     port, [port](int index) {
+      if (port->value() == 587 || port->value() == 465)
+        port->setValue(index == 1 ? 465 : 587);
+    });
+    form->addRow("SMTP Server:", r.host);
+    form->addRow("Port:", r.port);
+    form->addRow("Secure Sockets when Sending:", r.security);
+    form->addRow("", r.authenticate);
+    form->addRow("SMTP User Name:", r.user);
+    form->addRow("SMTP Password:", r.password);
+    return r;
+  }
+
+  static void readSmtp(const SmtpRows &r, Account &a) {
+    a.host = r.host->text().trimmed();
+    a.port = r.port->value();
+    a.security = r.security->currentIndex() == 1 ? 2 : 1;
+    a.authenticate = r.authenticate->isChecked();
+    a.smtp_user = r.user->text().trimmed();
+    a.smtp_password = r.password->text();
+  }
+
+  // Why this name and address cannot be used by personality row, or "".
+  QString accountClash(int row, const QString &name,
+                       const QString &address) const {
+    if (name == "Local") return "Local is the name of the mail on this computer";
+    for (int i = 0; i < accounts_.size(); ++i)
+      if (i != row &&
+          (accounts_[i].name == name ||
+           addressOf(accounts_[i].from).compare(address, Qt::CaseInsensitive) == 0))
+        return "Another personality has that name or address";
+    return "";
+  }
+
+  void storeAccount(int row, const Account &a) {
     if (a.name.isEmpty() || addressOf(a.from).indexOf('@') < 0 ||
         a.host.isEmpty()) {
       say("A personality needs a name, a From address and a server");
       return;
     }
-    for (int i = 0; i < accounts_.size(); ++i)
-      if (i != row &&
-          (accounts_[i].name == a.name ||
-           addressOf(accounts_[i].from).compare(addressOf(a.from),
-                                                Qt::CaseInsensitive) == 0)) {
-        say("Another personality has that name or address");
-        return;
-      }
+    const QString clash = accountClash(row, a.name, addressOf(a.from));
+    if (!clash.isEmpty()) {
+      say(clash);
+      return;
+    }
     if (row >= 0) accounts_[row] = a;
     else accounts_ << a;
     if (saveAccount()) say("Personality saved");
     refreshPersonalities();
+  }
+
+  // As the New Account Wizard of Eudora 7's manual, pp. 116-120, but for its
+  // first page, which offers the import of another program's settings.
+  void newAccountWizard() {
+    account_ready_ = true;
+    const bool dominant = accounts_.isEmpty();
+    QWizard wizard(&window_);
+    wizard.setWindowTitle("New Account Wizard");
+    wizard.setWizardStyle(QWizard::ClassicStyle);
+    const auto page = [&wizard](const QString &title, const QString &text) {
+      auto *p = new CheckedPage;
+      p->setTitle(title);
+      p->setSubTitle(text);
+      auto *form = new QFormLayout(p);
+      form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+      wizard.addPage(p);
+      return std::make_pair(p, form);
+    };
+    const auto warn = [&wizard](const QString &text) {
+      QMessageBox::warning(&wizard, "New Account Wizard", text);
+    };
+
+    auto *name = new QLineEdit(dominant ? "<Dominant>" : "");
+    if (!dominant) {
+      auto [p, form] = page("Personality Name",
+                            "The name that identifies this personality only, "
+                            "for example \"Business\".");
+      form->addRow("Personality Name:", name);
+      p->registerField("name*", name);
+      p->check = [&, this] {
+        const QString clash = accountClash(-1, name->text().trimmed(), "");
+        if (!clash.isEmpty()) warn(clash);
+        return clash.isEmpty();
+      };
+    }
+
+    const QString known = dominant ? fromLine() : QString();
+    const int bracket = known.indexOf('<');
+    auto *real = new QLineEdit(bracket < 0 ? QString() : known.left(bracket).trimmed());
+    auto [p_real, f_real] = page("Personal Information",
+                                 "Your name, as it appears on the mail you send.");
+    f_real->addRow("Your Name:", real);
+
+    auto *from = new QLineEdit(addressOf(known));
+    auto [p_mail, f_mail] = page("E-mail Address", "Your full email address.");
+    f_mail->addRow("E-mail Address:", from);
+    p_mail->registerField("from*", from);
+    p_mail->check = [&, this] {
+      const QString address = from->text().trimmed();
+      QString why = address.indexOf('@') < 1 ? "That is not an email address"
+                                             : accountClash(-1, "", address);
+      if (!why.isEmpty()) warn(why);
+      return why.isEmpty();
+    };
+
+    auto *user = new QLineEdit;
+    auto *password = new QLineEdit;
+    password->setEchoMode(QLineEdit::Password);
+    auto [p_login, f_login] = page(
+        "Login Name", "The account name you use to reach your email, and its "
+                      "password, kept in the encrypted accounts file.");
+    f_login->addRow("Login Name:", user);
+    f_login->addRow("Password:", password);
+    p_login->registerField("user*", user);
+
+    const QStringList sockets{"Required, STARTTLS", "Required, Alternate Port"};
+    auto *incoming = new QLineEdit;
+    auto *in_security = new QComboBox;
+    in_security->addItems(sockets);
+    auto [p_in, f_in] = page("Incoming Email Server",
+                             "The server your provider gives you for this account.");
+    f_in->addRow("Incoming Server:", incoming);
+    f_in->addRow("Configuration:", new QLabel("IMAP"));
+    f_in->addRow("Secure Sockets when Receiving:", in_security);
+    p_in->registerField("incoming*", incoming);
+
+    auto [p_out, f_out] = page("Outgoing Email Server",
+                               "This is sometimes the same as your incoming server.");
+    const SmtpRows smtp = smtpRows(f_out, Account{});
+    p_out->registerField("host*", smtp.host);
+
+    auto [p_done, f_done] = page("Success", "Click Finish to create the personality.");
+    f_done->addRow(new QLabel("It will be checking mail whenever you retrieve mail."));
+
+    if (wizard.exec() != QDialog::Accepted) return;
+    Account a;
+    a.name = name->text().trimmed();
+    const QString address = from->text().trimmed();
+    a.from = real->text().trimmed().isEmpty()
+                 ? address
+                 : real->text().trimmed() + " <" + address + ">";
+    a.user = user->text().trimmed();
+    a.password = password->text();
+    a.incoming = incoming->text().trimmed();
+    a.incoming_security = in_security->currentIndex() == 1 ? 2 : 1;
+    readSmtp(smtp, a);
+    storeAccount(-1, a);
   }
 
   static QString addressOf(const QString &line) {
@@ -1925,11 +2487,7 @@ class Interface {
     }
     if (running) return;
     check_timer_->stop();
-    if (cb_.rescan() > 0) {
-      loadFolders();
-      fillTree();
-      fillFolderMenus();
-    }
+    rereadFolders();
     for (const auto &entry : views_)
       if (cb_.absorb(entry.first) > 0) refresh(entry.first);
     QString state = QString("%1 new messages").arg(check_new_);
@@ -2049,8 +2607,12 @@ class Interface {
     const QByteArray config = a.host.toUtf8() + '\t' +
                               QByteArray::number(a.port) + '\t' +
                               QByteArray::number(a.security) + '\t' +
-                              (a.authenticate ? a.user.toUtf8() : QByteArray()) +
-                              '\t' + a.password.toUtf8();
+                              (!a.authenticate ? QByteArray()
+                               : a.smtp_user.isEmpty() ? a.user.toUtf8()
+                                                       : a.smtp_user.toUtf8()) +
+                              '\t' +
+                              (a.smtp_password.isEmpty() ? a.password.toUtf8()
+                                                         : a.smtp_password.toUtf8());
     logf("send: through %s", qPrintable(a.host));
     cb_.send_start(config.constData(), config.size(), batch.items.constData(),
                    batch.items.size());
@@ -2153,7 +2715,7 @@ class Interface {
     if (only >= 0 && !rebuild) {
       places << QString::number(only);
     } else {
-      for (int i = 0; i < folders.size(); ++i) places << QString::number(i);
+      for (int i : shown) places << QString::number(i);
     }
     const QByteArray query =
         QStringList{places.join(','),
@@ -2504,7 +3066,7 @@ class Interface {
   }
 
   void openNamed(const QString &name) {
-    for (int i = 0; i < folders.size(); ++i)
+    for (int i : shown)
       if (folders[i].name == name) {
         openMailbox(i);
         return;
@@ -2577,6 +3139,8 @@ class Interface {
       header->resizeSection(column, widths[column]);
     header->setSortIndicator(Date, Qt::AscendingOrder);
     table->setSortingEnabled(true);
+    table->setDragEnabled(true);
+    table->setDragDropMode(QAbstractItemView::DragOnly);
     outer->addWidget(table);
 
     QObject::connect(table, &QTableView::activated, &window_,
@@ -3012,14 +3576,6 @@ class Interface {
   QMdiSubWindow *filters_sub_ = nullptr;
   QTableWidget *filters_table_ = nullptr;
   QMdiSubWindow *report_sub_ = nullptr;
-  struct Account {
-    QString name, from, host, user, password;
-    int port = 587, security = 1;
-    bool authenticate = true, check = true;
-    QString incoming;
-    int incoming_security = 1;
-    int last = 200;  // messages kept per mailbox, 0 for all
-  };
   struct Batch {
     int who;
     QByteArray items;
@@ -3093,7 +3649,11 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_send_done_fn send_done, gd_send_start_fn send_start,
                       gd_find_poll_fn send_poll, gd_find_start_fn imap_start,
                       gd_find_poll_fn imap_poll, gd_absorb_fn absorb,
-           gd_rescan_fn rescan, gd_shown_at_fn shown_at) {
+           gd_rescan_fn rescan, gd_shown_at_fn shown_at,
+           gd_can_hold_fn can_hold, gd_make_folder_fn make_folder,
+           gd_can_hold_fn can_change, gd_make_folder_fn change_folder,
+           gd_can_hold_fn forget, gd_can_hold_fn has_box, gd_place_fn place,
+           gd_find_start_fn imap_create) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -3124,7 +3684,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   header, plain, sheet, compose, filter, last_id, find_start,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
-                  rescan});
+                  rescan, can_hold, make_folder, can_change, change_folder, forget,
+                  has_box, place, imap_create});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

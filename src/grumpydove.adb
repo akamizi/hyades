@@ -56,7 +56,15 @@ begin
       Imap_Poll   => Mail_Imap.Poll'Access,
       Absorb      => Mail_Boxes.Absorb'Access,
       Rescan      => Mail_Folders.Rescan'Access,
-      Shown_At    => Mail_Folders.Shown_At'Access);
+      Shown_At    => Mail_Folders.Shown_At'Access,
+      Can_Hold    => Mail_Folders.Can_Hold'Access,
+      Make_Folder => Mail_Folders.Make_Folder'Access,
+      Can_Change  => Mail_Folders.Can_Change'Access,
+      Change      => Mail_Folders.Change_Folder'Access,
+      Forget      => Mail_Boxes.Forget'Access,
+      Has_Box     => Mail_Folders.Has_Box'Access,
+      Place       => Mail_Folders.Place'Access,
+      Imap_Create => Mail_Imap.Create'Access);
    Mail_Imap.Cancel;
    Mail_Find.Cancel;
    Mail_Send.Cancel;

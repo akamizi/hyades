@@ -358,6 +358,18 @@ static void flag_letters(struct mailimap_msg_att_dynamic *dynamic, char *out) {
   out[n] = '\0';
 }
 
+/* Makes a mailbox on the server and subscribes to it. Returns 1, or 0. */
+int gd_imap_create(gd_imap *s, const char *mailbox, char *why, size_t cap) {
+  int result = mailimap_create(s->imap, mailbox);
+
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "CREATE", result, why, cap);
+    return 0;
+  }
+  (void)mailimap_subscribe(s->imap, mailbox);
+  return 1;
+}
+
 /* UID and flags of the last limit messages of the selected mailbox, all of
    them if limit is 0. Sequence numbers run in the order of the UIDs. */
 char *gd_imap_uids(gd_imap *s, unsigned limit, char *why, size_t cap) {

@@ -109,6 +109,10 @@ package Mail_Boxes is
 
    --  Adds the files that arrived since the mailbox was read, keeping the
    --  Ids of the others; returns how many, 0 if the mailbox is not open.
+   --  Drops what is held of a folder renamed, moved or removed. Returns 0.
+   function Forget (Folder : int) return int
+   with Convention => C;
+
    function Absorb (Folder : int) return int
    with Convention => C;
 
