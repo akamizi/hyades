@@ -5,6 +5,7 @@
 #include "html_view.h"
 #include "qt_shim.h"
 
+#include <QtDBus>
 #include <QtPrintSupport>
 #include <QtWidgets>
 
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <exception>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -107,6 +109,7 @@ struct Callbacks {
   gd_place_fn book_list;
   gd_queue_sent_fn queue_sent;
   gd_text_fn html;
+  gd_text_fn images;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -464,6 +467,10 @@ struct View {
   QToolButton *counter;
 };
 
+extern "C" int gd_fetch_https(const char *url, size_t limit, char **out,
+                              size_t *out_length, char *why, size_t why_cap);
+extern "C" void gd_fetch_free(char *p);
+
 class Interface {
  public:
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
@@ -479,6 +486,12 @@ class Interface {
                        for (auto &entry : views_)
                          if (entry.second.sub == active) view_ = &entry.second;
                      });
+    const QSettings settings("GrumpyDove", "GrumpyDove");
+    offline_ = settings.value("offline", false).toBool();
+    immediate_ = settings.value("immediate", false).toBool();
+    offline_label_ = new QLabel("Offline");
+    window_.statusBar()->addPermanentWidget(offline_label_);
+    offline_label_->setVisible(offline_);
     buildMailboxes();
     buildMenus();
     buildToolBar();
@@ -693,6 +706,10 @@ class Interface {
     add(file, "&Check Mail", Qt::CTRL | Qt::Key_M, [this] { checkMail(); });
     add(file, "&Send Queued Messages", Qt::CTRL | Qt::Key_T,
         [this] { sendQueued(); });
+    offline_action_ = add(file, "Work &Offline", {},
+                          [this] { setOffline(offline_action_->isChecked()); });
+    offline_action_->setCheckable(true);
+    offline_action_->setChecked(offline_);
     file->addSeparator();
     add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
@@ -750,6 +767,12 @@ class Interface {
                      [this, reply_with] { fillStationery(reply_with, true); });
     add(message, "Change &Personality...", {}, [this] { changePersonality(); });
     add(message, "Attac&h File", Qt::CTRL | Qt::Key_H, [this] { attachFile(); });
+    add(message, "Send &Immediately", immediate_ ? QKeySequence(Qt::CTRL | Qt::Key_E)
+                                                 : QKeySequence(),
+        [this] { submit(true, true); });
+    add(message, "&Queue For Delivery", immediate_ ? QKeySequence()
+                                                   : QKeySequence(Qt::CTRL | Qt::Key_E),
+        [this] { submit(true, false); });
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
     QMenu *change = message->addMenu("&Change");
@@ -909,7 +932,34 @@ class Interface {
 
   // A change to a mailbox on the server. It appears here when that is done;
   // the worker reports through the same lines as a check.
+  // Offline nothing reaches the network unless the user says so, for once:
+  // the operation and whatever follows it in the next two minutes (p. 93).
+  bool online(const QString &what, bool ask = true) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!offline_ || now < grace_) return true;
+    if (!ask) return false;
+    if (QMessageBox::question(&window_, "Working Offline",
+                              "GrumpyDove is working offline.\nConnect for " +
+                                  what + "?") != QMessageBox::Yes) {
+      say("Offline: " + what + " not done");
+      return false;
+    }
+    grace_ = now + 2 * 60 * 1000;
+    logf("offline: connected once for %s", qPrintable(what));
+    return true;
+  }
+
+  void setOffline(bool on) {
+    offline_ = on;
+    grace_ = 0;
+    QSettings("GrumpyDove", "GrumpyDove").setValue("offline", on);
+    offline_label_->setVisible(on);
+    logf("work offline: %d", int(on));
+    say(on ? "Working offline" : "Working online");
+  }
+
   void serverOp(int folder, const QString &op, const QString &argument) {
+    if (!online("this change on the server")) return;
     if (check_timer_ && check_timer_->isActive()) {
       say("Wait for the mail check to end");
       return;
@@ -1451,10 +1501,11 @@ class Interface {
         .toUtf8();
   }
 
-  void runBooks(const QByteArray &config) {
+  bool runBooks(const QByteArray &config) {
+    if (!online("the address books")) return false;
     if (book_timer_ && book_timer_->isActive()) {
       say("Already working on the address books");
-      return;
+      return false;
     }
     if (!book_timer_) {
       book_timer_ = new QTimer(&window_);
@@ -1463,6 +1514,7 @@ class Interface {
     }
     cb_.book_start(config.constData(), config.size());
     book_timer_->start(200);
+    return true;
   }
 
   void pollBooks() {
@@ -1575,8 +1627,11 @@ class Interface {
       }
       trying_book_ = b;
       trying_book_ok_ = false;
+      if (!runBooks(bookLine("S", b, "", "", ""))) {
+        trying_book_ = Account();
+        return;
+      }
       say("Synchronizing " + b.name + "...");
-      runBooks(bookLine("S", b, "", "", ""));
     });
   }
 
@@ -2783,10 +2838,12 @@ class Interface {
         due << i;
       }
     }
-    if (!due.isEmpty()) checkMail(due);
+    if (!due.isEmpty()) checkMail(due, true);
   }
 
-  void checkMail(const QList<int> &only = {}) {
+  // Automatic: the timer's or a follow-up's, which never asks to go online.
+  void checkMail(const QList<int> &only = {}, bool automatic = false) {
+    if (!online("this mail check", !automatic)) return;
     if (check_timer_ && check_timer_->isActive()) {
       say("Already checking mail");
       return;
@@ -2830,18 +2887,19 @@ class Interface {
   }
 
   // Filters on arrival, once for each message: only the ones just fetched.
+  // What stays unread and out of Junk and Trash is announced as new mail.
   void deliverArrived() {
     const auto batch = arrived_;
     arrived_.clear();
     if (batch.isEmpty()) return;
     loadFilters();
-    if (filters_.isEmpty()) return;
     const QByteArray rules = rulesText();
     QSet<int> touched;
-    int moved = 0;
+    int moved = 0, fresh = 0;
+    QString who, about;
     for (const auto &entry : batch) {
       const QString persona =
-          entry.first == "<Dominant>" ? QString("Dominant") : entry.first;
+          entry.persona == "<Dominant>" ? QString("Dominant") : entry.persona;
       int folder = -1;
       for (int i : shown)
         if (folders[i].depth == 0 && folders[i].name == persona) folder = i;
@@ -2849,12 +2907,31 @@ class Interface {
       long total = 0;
       cb_.open(folder, &total);
       cb_.absorb(folder);
-      const int id = cb_.id_named(folder, entry.second.constData(), entry.second.size());
+      const int id = cb_.id_named(folder, entry.file.constData(), entry.file.size());
       if (id < 0) continue;
+      bool counted = !entry.seen;
+      const QString from = header(folder, id, "from");
+      const QString subject = header(folder, id, "subject");
       int destination = -1, read = 0, priority = 0, label = -1;
-      if (!cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
-                      &read, &priority, &label))
+      if (filters_.isEmpty() ||
+          !cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
+                      &read, &priority, &label)) {
+        if (counted) {
+          ++fresh;
+          who = from;
+          about = subject;
+        }
         continue;
+      }
+      if (read) counted = false;
+      if (destination >= 0 && destination != folder &&
+          (folders[destination].name == "Junk" || folders[destination].name == "Trash"))
+        counted = false;
+      if (counted) {
+        ++fresh;
+        who = from;
+        about = subject;
+      }
       const int row = cb_.row_of(folder, id);
       if (row >= 0) {
         if (read) cb_.mark_read(folder, row, 1);
@@ -2866,16 +2943,46 @@ class Interface {
         cb_.open(destination, &total);
         if (cb_.move(folder, id, destination)) {
           ++moved;
-          report_ << Report{QString::fromUtf8(entry.second), folders[folder].name,
+          report_ << Report{QString::fromUtf8(entry.file), folders[folder].name,
                             folders[destination].name, folder, destination,
                             cb_.last_id(destination), false};
           touched << destination;
         }
       }
     }
-    for (int f : touched) refresh(f);
-    refreshReport();
-    logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
+    if (!filters_.isEmpty()) {
+      for (int f : touched) refresh(f);
+      refreshReport();
+      logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
+    }
+    if (fresh > 0) notifyNew(fresh, who, about);
+  }
+
+  // A freedesktop notification, replacing the previous one. No action: a
+  // click on it would start the program again through its desktop file.
+  void notifyNew(int count, const QString &who, const QString &about) {
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications", "Notify");
+    const QString summary =
+        count == 1 ? QString("New mail") : QString("%1 new messages").arg(count);
+    const QString body =
+        count == 1 ? (who + "\n" + about).toHtmlEscaped() : QString();
+    call << QString("GrumpyDove") << notice_id_ << QString("grumpydove") << summary
+         << body << QStringList() << QVariantMap() << qint32(-1);
+    auto *watch = new QDBusPendingCallWatcher(
+        QDBusConnection::sessionBus().asyncCall(call), &window_);
+    QObject::connect(watch, &QDBusPendingCallWatcher::finished, &window_,
+                     [this, count](QDBusPendingCallWatcher *w) {
+      const QDBusPendingReply<uint> reply = *w;
+      if (reply.isError())
+        logf("ERR notification: %s", qPrintable(reply.error().message()));
+      else {
+        notice_id_ = reply.value();
+        logf("notification: %d new", count);
+      }
+      w->deleteLater();
+    });
   }
 
   void pollCheck() {
@@ -2890,8 +2997,12 @@ class Interface {
         logf("ERR imap: %s", line.constData() + 2);
         tasks_ << Task{0, "Check Mail", "", "Failed: " + QString::fromUtf8(line.mid(2))};
         refreshTasks();
-      } else if (line[0] == '~' && cells.size() > 2) {
-        arrived_ << qMakePair(QString::fromUtf8(cells[1]), cells[2]);
+      } else if (line[0] == '-' && cells.size() > 2) {
+        logf("imap: %s: %s is gone from the server, removed here",
+             cells[1].constData(), cells[2].constData());
+        server_op_ = true;  // the tree is read again in full
+      } else if (line[0] == '~' && cells.size() > 3) {
+        arrived_ << Arrival{QString::fromUtf8(cells[1]), cells[2], cells[3] == "1"};
       } else if (line[0] == '+' && cells.size() > 3) {
         const int count = cells[3].toInt();
         check_new_ += count;
@@ -2940,8 +3051,11 @@ class Interface {
       fill(tasks_table_, i, {tasks_[i].subject, tasks_[i].to, tasks_[i].state});
   }
 
-  void sendQueued(const QList<int> &only = {}) {
+  // Ids: only these messages of Out, for Send Immediately.
+  void sendQueued(const QList<int> &only = {}, const QSet<int> &ids = {}) {
+    if (!online("sending the queued messages")) return;
     send_only_ = only;
+    send_ids_ = ids;
     if (send_timer_ && send_timer_->isActive()) {
       say("Already sending");
       return;
@@ -2975,6 +3089,10 @@ class Interface {
     for (const QByteArray &line : items.split('\n')) {
       if (line.isEmpty()) continue;
       const int id = line.left(line.indexOf('\t')).toInt();
+      if (!send_ids_.isEmpty() && !send_ids_.contains(id)) {
+        cb_.send_done(out, id, 0);  // not asked for now: it stays queued
+        continue;
+      }
       const QString resent = header(out, id, "resent-from");
       const QString sender =
           addressOf(resent.isEmpty() ? header(out, id, "from") : resent);
@@ -3085,7 +3203,7 @@ class Interface {
     say(QString("Sent %1 of %2").arg(sent).arg(tasks_.size()));
     if (send_any_) {
       send_any_ = false;
-      checkMail();  // carries the copies to the server's Sent
+      checkMail({}, true);  // carries the copies to the server's Sent
     }
   }
 
@@ -3694,8 +3812,14 @@ class Interface {
     QByteArray html(1 << 24, Qt::Uninitialized);
     html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
     if (HtmlView::usable(html) && !content.startsWith("PGP:")) {
-      auto *view = new HtmlView(html);
+      HtmlView::Inline inline_image;
+      if (html.contains("cid:")) {
+        const QHash<QString, QByteArray> carried = inlineImages(folder, id);
+        inline_image = [carried](const QString &cid) { return carried.value(cid); };
+      }
+      auto *view = new HtmlView(html, inline_image);
       view->link_clicked = [this](const QString &url) { followLink(url); };
+      if (!view->remote().isEmpty()) outer->addWidget(remoteBar(view));
       auto *area = new QScrollArea;
       area->setWidgetResizable(true);
       area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -3720,6 +3844,92 @@ class Interface {
                      [this, sub] { messages_.remove(sub); });
     logf("open message \"%s\": %lld ms", qPrintable(subject),
          (long long)timer.elapsed());
+  }
+
+  // The message's own images by Content-ID: id NUL length NUL bytes, again.
+  QHash<QString, QByteArray> inlineImages(int folder, int id) {
+    QByteArray blob(1 << 24, Qt::Uninitialized);
+    blob.truncate(qMax(0, cb_.images(folder, id, blob.data(), blob.size())));
+    QHash<QString, QByteArray> found;
+    qsizetype at = 0;
+    while (at < blob.size()) {
+      const qsizetype a = blob.indexOf('\0', at);
+      const qsizetype b = a < 0 ? -1 : blob.indexOf('\0', a + 1);
+      if (b < 0) break;
+      bool ok = false;
+      const qsizetype length = blob.mid(a + 1, b - a - 1).toLongLong(&ok);
+      if (!ok || length < 0 || b + 1 + length > blob.size()) break;  // cut short
+      found.insert(QString::fromUtf8(blob.mid(at, a - at)), blob.mid(b + 1, length));
+      at = b + 1 + length;
+    }
+    return found;
+  }
+
+  // Remote images wait for the user: one message, this once, https only.
+  QWidget *remoteBar(HtmlView *view) {
+    auto *bar = new QWidget;
+    auto *row = new QHBoxLayout(bar);
+    row->setContentsMargins(4, 2, 4, 2);
+    const QStringList urls = view->remote();
+    auto *label = new QLabel(QString("Remote images blocked: %1").arg(urls.size()));
+    auto *load = new QPushButton("Load");
+    row->addWidget(label);
+    row->addStretch();
+    row->addWidget(load);
+    QObject::connect(load, &QPushButton::clicked, &window_,
+                     [this, view, label, load, urls] {
+      if (!online("loading remote images")) return;
+      load->setEnabled(false);
+      label->setText(QString("Loading %1 remote images...").arg(urls.size()));
+      logf("images: loading %d remote", int(urls.size()));
+      const QPointer<HtmlView> to(view);
+      const QPointer<QLabel> told(label);
+      std::thread([urls, to, told] {
+        int loaded = 0, failed = 0;
+        size_t total = 0;
+        QString first_why;
+        for (const QString &url : urls) {
+          if (total > 25u * 1024 * 1024) {
+            ++failed;
+            continue;
+          }
+          char *data = nullptr;
+          size_t length = 0;
+          char why[256] = "";
+          const QByteArray address = url.trimmed().toUtf8();
+          QImage image;
+          if (gd_fetch_https(address.constData(), 5 * 1024 * 1024, &data, &length,
+                             why, sizeof why)) {
+            total += length;
+            image = QImage::fromData(QByteArray(data, qsizetype(length)));
+            gd_fetch_free(data);
+            if (image.isNull()) snprintf(why, sizeof why, "not an image");
+          }
+          if (image.isNull()) {
+            ++failed;
+            if (first_why.isEmpty()) first_why = QString::fromUtf8(why);
+            continue;
+          }
+          ++loaded;
+          QMetaObject::invokeMethod(qApp, [to, url, image] {
+            if (to) to->addImage(url, image);
+          }, Qt::QueuedConnection);
+        }
+        QMetaObject::invokeMethod(qApp, [told, loaded, failed, first_why] {
+          if (failed > 0)
+            logf("ERR images: %d loaded, %d not: %s", loaded, failed,
+                 qPrintable(first_why));
+          else
+            logf("images: %d loaded", loaded);
+          if (told)
+            told->setText(failed == 0
+                              ? QString("Remote images loaded: %1").arg(loaded)
+                              : QString("Remote images: %1 loaded, %2 not (%3)")
+                                    .arg(loaded).arg(failed).arg(first_why));
+        }, Qt::QueuedConnection);
+      }).detach();
+    });
+    return bar;
   }
 
   QString header(int folder, int id, const char *name) {
@@ -3858,7 +4068,8 @@ class Interface {
     return found == composers_.end() ? nullptr : &found.value();
   }
 
-  void submit(bool queue) {
+  // Now: queue it, then send it alone (Send Immediately).
+  void submit(bool queue, bool now = false) {
     QMdiSubWindow *sub = mdi_.activeSubWindow();
     Composer *c = activeComposer();
     if (!c) {
@@ -3900,10 +4111,24 @@ class Interface {
     if (queue) {
       say("Queued in Out");
       sub->close();
+      if (now) sendNow(result);
     } else {
       c->draft = result;
       say("Saved in Out");
     }
+  }
+
+  void sendNow(int id) {
+    if (!online("", false)) {
+      say("Working offline: queued in Out");
+      return;
+    }
+    if (send_timer_ && send_timer_->isActive()) {
+      say("Queued in Out: another sending is under way");
+      return;
+    }
+    logf("send immediately: message %d", id);
+    sendQueued({}, {id});
   }
 
   void attachFile() {
@@ -3994,7 +4219,9 @@ class Interface {
     QToolButton *sign = toggle("Sign");
     bar->addStretch();
     QToolButton *save = barButton(bar, "Save");
-    QToolButton *queue = barButton(bar, "Queue");
+    QToolButton *queue = barButton(bar, immediate_ ? "Send" : "Queue");
+    queue->setToolTip(immediate_ ? "Send now; with Shift, queue it"
+                                 : "Queue it; with Shift, send now");
 
     auto *text = new QPlainTextEdit;
     text->setFont(sheetFont());
@@ -4016,8 +4243,11 @@ class Interface {
                                text, encrypt, sign, signature};
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { composers_.remove(sub); });
-    QObject::connect(queue, &QToolButton::clicked, &window_,
-                     [this] { submit(true); });
+    QObject::connect(queue, &QToolButton::clicked, &window_, [this] {
+      const bool shift =
+          QApplication::keyboardModifiers().testFlag(Qt::ShiftModifier);
+      submit(true, immediate_ != shift);
+    });
     QObject::connect(save, &QToolButton::clicked, &window_,
                      [this] { submit(false); });
   }
@@ -4054,8 +4284,20 @@ class Interface {
   QList<Account> books_;
   Account trying_book_;
   bool trying_book_ok_ = false;
-  QList<QPair<QString, QByteArray>> arrived_;
+  struct Arrival {
+    QString persona;
+    QByteArray file;  // without its flags
+    bool seen;        // read on the server already
+  };
+  QList<Arrival> arrived_;
   QHash<int, qint64> last_check_;
+  bool offline_ = false;
+  bool immediate_ = false;
+  qint64 grace_ = 0;
+  QLabel *offline_label_ = nullptr;
+  QAction *offline_action_ = nullptr;
+  QSet<int> send_ids_;
+  uint notice_id_ = 0;
   QTimer *auto_check_ = nullptr;
   bool server_op_ = false;
   int send_who_ = -1;
@@ -4111,6 +4353,25 @@ long long since_start_ms() {
 
 }  // namespace
 
+// One client at a time: two would share the mailboxes and the server queue.
+// The lock goes with the process, so a crash leaves none behind.
+extern "C" int gd_single_instance(void) {
+  const QByteArray path = qgetenv("HOME") + "/.local/state/GrumpyDove/lock";
+  const int fd = ::open(path.constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (fd < 0) return 1;  // no lock file to be had: better open than refuse
+  if (::flock(fd, LOCK_EX | LOCK_NB) == 0) return 1;  // fd stays open for life
+  ::close(fd);
+  return 0;
+}
+
+extern "C" void gd_already_open(void) {
+  static int argc = 1;
+  static char name[] = "grumpydove";
+  static char *argv[] = {name, nullptr};
+  QApplication application(argc, argv);
+  QMessageBox::information(nullptr, "GrumpyDove", "GrumpyDove is already open.");
+}
+
 extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_body_fn body, gd_sort_fn sort, gd_read_fn mark_read,
                       gd_id_of_fn id_of, gd_row_of_fn row_of, gd_move_fn move,
@@ -4131,7 +4392,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_can_hold_fn forget, gd_can_hold_fn has_box, gd_place_fn place,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
-           gd_queue_sent_fn queue_sent, gd_text_fn html) {
+           gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -4163,7 +4424,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html});
+                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

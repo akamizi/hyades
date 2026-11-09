@@ -1,6 +1,8 @@
 // An HTML message drawn with litehtml in Qt. litehtml has no script engine and
-// asks for nothing on its own; nothing is fetched here, so a message cannot
-// reach the network: no images, no style sheets from outside.
+// asks for nothing on its own, and nothing is fetched here: images come from
+// the message itself (cid:, data:), and the https ones from outside are only
+// listed, for the window to fetch if the user asks. Style sheets from outside
+// never come in.
 
 #ifndef HTML_VIEW_H
 #define HTML_VIEW_H
@@ -11,8 +13,13 @@
 
 class HtmlView : public QWidget, public litehtml::document_container {
  public:
-  explicit HtmlView(const QByteArray &html, QWidget *parent = nullptr)
-      : QWidget(parent), html_(html) {
+  // Inline: the bytes of the message's image with this Content-ID, or none.
+  using Inline = std::function<QByteArray(const QString &)>;
+
+  explicit HtmlView(const QByteArray &html, Inline inline_image = nullptr,
+                    QWidget *parent = nullptr)
+      : QWidget(parent), html_(html), inline_(std::move(inline_image)) {
+    QImageReader::setAllocationLimit(64);  // MB: an image bomb stays out
     setMouseTracking(true);
     setAutoFillBackground(true);
     QPalette p = palette();
@@ -24,6 +31,19 @@ class HtmlView : public QWidget, public litehtml::document_container {
   ~HtmlView() override { doc_.reset(); }
 
   std::function<void(const QString &)> link_clicked;
+
+  // The https images the message names, at most 50, none of them fetched.
+  const QStringList &remote() const { return remote_; }
+
+  void addImage(const QString &src, const QImage &image) {
+    if (image.isNull()) return;
+    images_[src] = image;
+    if (doc_ && rendered_ > 0) {
+      doc_->render(rendered_);
+      setMinimumHeight(doc_->height());
+    }
+    update();
+  }
 
   // A deep tree would recurse the stack away, and a huge one take forever: the
   // plain text is shown for those.
@@ -145,20 +165,62 @@ class HtmlView : public QWidget, public litehtml::document_container {
     painter->setBrush(Qt::NoBrush);
   }
 
-  // No image is ever fetched: their place stays empty.
-  void load_image(const char *, const char *, bool) override {}
-  void get_image_size(const char *, const char *, litehtml::size &sz) override {
-    sz.width = 0;
-    sz.height = 0;
+  // From the message only; an https one is noted, never fetched here; plain
+  // http and anything else stay out for good.
+  void load_image(const char *src, const char *, bool) override {
+    const QString key = QString::fromUtf8(src);
+    const QString s = key.trimmed();
+    if (images_.contains(key)) return;
+    QImage image;
+    if (s.startsWith("cid:", Qt::CaseInsensitive)) {
+      if (inline_)
+        image = QImage::fromData(inline_(QUrl::fromPercentEncoding(s.mid(4).toUtf8())));
+    } else if (s.startsWith("data:image/", Qt::CaseInsensitive)) {
+      const int comma = s.indexOf(',');
+      if (comma > 0 && s.left(comma).endsWith(";base64", Qt::CaseInsensitive))
+        image = QImage::fromData(QByteArray::fromBase64(s.mid(comma + 1).toLatin1()));
+    } else if (s.startsWith("https://", Qt::CaseInsensitive)) {
+      if (!remote_.contains(key) && remote_.size() < 50) remote_ << key;
+    }
+    if (!image.isNull()) images_[key] = image;
   }
 
+  void get_image_size(const char *src, const char *, litehtml::size &sz) override {
+    const auto found = images_.constFind(QString::fromUtf8(src));
+    sz.width = found == images_.constEnd() ? 0 : found->width();
+    sz.height = found == images_.constEnd() ? 0 : found->height();
+  }
+
+  // Regular <img> images come here too, as a layer with no colour.
   void draw_background(litehtml::uint_ptr hdc,
                        const std::vector<litehtml::background_paint> &bg) override {
+    auto *painter = reinterpret_cast<QPainter *>(hdc);
     const litehtml::background_paint &last = bg.back();
-    if (last.color.alpha == 0) return;
-    reinterpret_cast<QPainter *>(hdc)->fillRect(
-        last.clip_box.x, last.clip_box.y, last.clip_box.width, last.clip_box.height,
-        colorOf(last.color));
+    if (last.color.alpha != 0)
+      painter->fillRect(last.clip_box.x, last.clip_box.y, last.clip_box.width,
+                        last.clip_box.height, colorOf(last.color));
+    for (const litehtml::background_paint &layer : bg) {
+      if (layer.image.empty()) continue;
+      const auto found = images_.constFind(QString::fromStdString(layer.image));
+      if (found == images_.constEnd()) continue;
+      const QRect place(layer.position_x, layer.position_y, layer.image_size.width,
+                        layer.image_size.height);
+      const QRect clip(layer.clip_box.x, layer.clip_box.y, layer.clip_box.width,
+                       layer.clip_box.height);
+      if (place.isEmpty() || clip.isEmpty()) continue;
+      painter->save();
+      painter->setClipRect(clip, Qt::IntersectClip);
+      if (layer.repeat == litehtml::background_repeat_no_repeat) {
+        painter->drawImage(place, *found);
+      } else {
+        const QPixmap tile = QPixmap::fromImage(found->scaled(place.size()));
+        const auto wrap = [](int a, int b) { return ((a % b) + b) % b; };
+        painter->drawTiledPixmap(clip, tile,
+                                 QPoint(wrap(clip.x() - place.x(), place.width()),
+                                        wrap(clip.y() - place.y(), place.height())));
+      }
+      painter->restore();
+    }
   }
 
   void draw_borders(litehtml::uint_ptr hdc, const litehtml::borders &b,
@@ -238,6 +300,9 @@ class HtmlView : public QWidget, public litehtml::document_container {
   }
 
   QByteArray html_;
+  Inline inline_;
+  QHash<QString, QImage> images_;
+  QStringList remote_;
   litehtml::document::ptr doc_;
   QList<QRect> clips_;
   int rendered_ = -1;

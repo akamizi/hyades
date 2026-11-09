@@ -49,6 +49,8 @@ typedef void (*gd_send_start_fn)(const char *config, int config_len,
                                  const char *items, int items_len);
 
 /* Runs the interface until its window closes; 0 on a clean exit. */
+int gd_single_instance(void);
+void gd_already_open(void);
 int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_body_fn body, gd_sort_fn sort, gd_read_fn mark_read,
            gd_id_of_fn id_of, gd_row_of_fn row_of, gd_move_fn move,
@@ -68,7 +70,8 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_can_hold_fn forget, gd_can_hold_fn has_box,
            gd_place_fn place, gd_find_start_fn imap_create,
            gd_find_start_fn book_start, gd_find_poll_fn book_poll,
-           gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html);
+           gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html,
+           gd_text_fn images);
 
 #ifdef __cplusplus
 }

@@ -11,6 +11,12 @@ package Mail_Mime is
    --  The first text/html part as UTF-8, or "".
    function Html_Text (Raw : String) return String;
 
+   --  The images a message carries for its HTML, the ones with a Content-ID
+   --  that cid: URLs name: each as the Content-ID without its angle
+   --  brackets, NUL, the length in decimal, NUL, the bytes. At most 50
+   --  images and 16 MB, the rest left out.
+   function Inline_Images (Raw : String) return String;
+
    --  The content of a single part, its transfer encoding undone.
    function Part_Body (Part : String) return String;
 

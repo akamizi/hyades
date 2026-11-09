@@ -15,11 +15,20 @@ with Qt_Bridge;
 
 procedure Grumpydove is
    Result : int;
+   function Single_Instance return int
+   with Import, Convention => C, External_Name => "gd_single_instance";
+   procedure Already_Open
+   with Import, Convention => C, External_Name => "gd_already_open";
 begin
    GNAT.Exception_Traces.Set_Trace_Decorator
      (GNAT.Traceback.Symbolic.Symbolic_Traceback'Access);
    GNAT.Exception_Traces.Trace_On (GNAT.Exception_Traces.Every_Raise);
    Mail_Log.Start;
+   if Single_Instance = 0 then
+      Mail_Log.Write ("another GrumpyDove is open: this one leaves");
+      Already_Open;
+      return;
+   end if;
    Mail_Folders.Scan;
    Result := Qt_Bridge.Run
      (Folder    => Mail_Folders.Folder_At'Access,
@@ -70,7 +79,8 @@ begin
       Book_Poll   => Mail_Carddav.Poll'Access,
       Book_List   => Mail_Carddav.List'Access,
       Queue_Sent  => Mail_Boxes.Queue_Sent'Access,
-      Html        => Mail_Boxes.Html_Of'Access);
+      Html        => Mail_Boxes.Html_Of'Access,
+      Images      => Mail_Boxes.Images_Of'Access);
    Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
    Mail_Carddav.Cancel;

@@ -139,6 +139,79 @@ package body Mail_Mime is
       return To_String (Source);
    end Html_Text;
 
+   procedure Collect
+     (Part : String; Depth : Natural; Result : in out Unbounded_String;
+      Count : in out Natural)
+   is
+      use Ada.Strings.Fixed;
+      use Mail_Header;
+      Limit    : constant := 16 * 1024 * 1024;
+      NUL      : constant Character := Character'Val (0);
+      Kind_Raw : constant String := Field (Part, "content-type");
+      Kind     : constant String := To_Lower (Kind_Raw);
+      Start    : constant Positive := Body_Start (Part);
+      Content  : constant String := Part (Start .. Part'Last);
+   begin
+      if Count >= 50 then
+         return;
+      elsif Depth < Max_Depth and then Index (Kind, "multipart/") = Kind'First
+      then
+         declare
+            Mark   : constant String := "--" & Param (Kind_Raw, "boundary");
+            Pos    : Positive := Content'First;
+            Opened : Natural := 0;
+            First, Next : Positive;
+            Found, Closing : Boolean;
+         begin
+            if Mark'Length = 2 or else Mark'Length > 200 then
+               return;
+            end if;
+            loop
+               Mail_Text.Next_Mark
+                 (Content, Mark, Pos, First, Next, Found, Closing);
+               exit when not Found;
+               if Opened /= 0 then
+                  Collect (Content (Opened .. First - 1), Depth + 1, Result, Count);
+               end if;
+               exit when Closing or else Next > Content'Last;
+               Opened := Next;
+               Pos := Next;
+            end loop;
+         end;
+      elsif Index (Kind, "image/") = Kind'First then
+         declare
+            Raw_Id : constant String :=
+              Trim (Field (Part, "content-id"), Ada.Strings.Both);
+            Id     : constant String :=
+              (if Raw_Id'Length >= 2 and then Raw_Id (Raw_Id'First) = '<'
+                 and then Raw_Id (Raw_Id'Last) = '>'
+               then Raw_Id (Raw_Id'First + 1 .. Raw_Id'Last - 1) else Raw_Id);
+         begin
+            if Id /= "" and then Index (Id, [1 => NUL]) = 0 then
+               declare
+                  Data : constant String := Decoded_Content
+                    (Content, To_Lower (Field (Part, "content-transfer-encoding")));
+               begin
+                  if Length (Result) + Data'Length + Id'Length + 16 <= Limit then
+                     Append (Result, Id & NUL
+                             & Trim (Natural'Image (Data'Length), Ada.Strings.Left)
+                             & NUL & Data);
+                     Count := Count + 1;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+   end Collect;
+
+   function Inline_Images (Raw : String) return String is
+      Result : Unbounded_String;
+      Count  : Natural := 0;
+   begin
+      Collect (Raw, 0, Result, Count);
+      return To_String (Result);
+   end Inline_Images;
+
    function Part_Body (Part : String) return String is
      (Decoded_Content
         (Part (Mail_Header.Body_Start (Part) .. Part'Last),

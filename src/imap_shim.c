@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -309,6 +310,17 @@ char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
     int noselect = box->mb_flag != NULL &&
                    box->mb_flag->mbf_type == MAILIMAP_MBX_LIST_FLAGS_SFLAG &&
                    box->mb_flag->mbf_sflag == MAILIMAP_MBX_LIST_SFLAG_NOSELECT;
+    clistiter *f;
+
+    /* A parent deleted while its children stay is \NonExistent (RFC 5258). */
+    if (box->mb_flag != NULL && box->mb_flag->mbf_oflags != NULL)
+      for (f = clist_begin(box->mb_flag->mbf_oflags); f != NULL; f = clist_next(f)) {
+        const struct mailimap_mbx_list_oflag *o = clist_content(f);
+        if (o->of_type == MAILIMAP_MBX_LIST_OFLAG_FLAG_EXT && o->of_flag_ext != NULL &&
+            (strcasecmp(o->of_flag_ext, "NonExistent") == 0 ||
+             strcasecmp(o->of_flag_ext, "Noselect") == 0))
+          noselect = 1;
+      }
 
     append(&text, &used, &room, "%c\t%d\t%s\n",
            box->mb_delimiter ? box->mb_delimiter : '/', noselect, box->mb_name);

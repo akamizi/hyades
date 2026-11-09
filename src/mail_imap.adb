@@ -425,9 +425,11 @@ package body Mail_Imap is
       end loop;
    end Flush;
 
+   --  Parent: the name has mailboxes under it, so a server that cannot
+   --  select it holds it as their container only, which is no error.
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
-      Limit : unsigned)
+      Limit : unsigned; Parent : Boolean; Unselectable : in out Name_Sets.Set)
    is
       use GNAT.OS_Lib;
 
@@ -442,19 +444,23 @@ package body Mail_Imap is
          Free (Box);
          return;
       end if;
+      if C_Select (S, Box, V'Access, Next'Access, Why'Address, Why_Size) = 0
+      then
+         if Parent then
+            Unselectable.Include (Name);
+         else
+            Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
+         end if;
+         Free (Box);
+         return;
+      end if;
+      Free (Box);
       if not Ada.Directories.Exists (Dir & "/cur") then
          Ada.Directories.Create_Path (Dir & "/cur");
          Ada.Directories.Create_Path (Dir & "/new");
          Ada.Directories.Create_Path (Dir & "/tmp");
          Channel.Put ("*" & Tab & Clean (Name));
       end if;
-      if C_Select (S, Box, V'Access, Next'Access, Why'Address, Why_Size) = 0
-      then
-         Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
-         Free (Box);
-         return;
-      end if;
-      Free (Box);
 
       declare
          Prefix : constant String := "imap." & Image (V) & ".";
@@ -582,8 +588,12 @@ package body Mail_Imap is
                            else
                               Copied := Copied + 1;
                               if Name = "INBOX" then
-                                 Channel.Put ("~" & Tab & Persona & Tab
-                                              & Prefix & Key);
+                                 Channel.Put
+                                   ("~" & Tab & Persona & Tab & Prefix & Key
+                                    & Tab
+                                    & (if Ada.Strings.Fixed.Index
+                                         (List (Mid + 1 .. Stop - 1), "S") > 0
+                                       then "1" else "0"));
                               end if;
                            end if;
                         end;
@@ -924,6 +934,119 @@ package body Mail_Imap is
       end if;
    end Clear_Mark;
 
+   --  The local copy of a mailbox no longer on the server goes, unless it
+   --  holds messages of ours never sent to the server; one that only holds
+   --  mailboxes that stay, as a name the server cannot select, keeps those
+   --  and loses its own messages. Only after a LIST that names INBOX: a
+   --  broken answer removes nothing.
+   procedure Prune (Shown, Base, List : String; Unselectable : Name_Sets.Set) is
+      use Ada.Directories;
+      Known : Name_Sets.Set;
+      Inbox : Boolean := False;
+      I     : Natural := List'First;
+
+      --  As in Flush: an append whose message has left the mailbox is none.
+      function Unsent (Path : String) return Boolean is
+      begin
+         for F of Pending_Files (Path) loop
+            if F'Length > 7 and then F (F'Last - 6 .. F'Last) = ".append"
+              and then Read_File (Path & Pending & "/" & F) /= ""
+              and then Exists (Path & "/cur/" & Read_File (Path & Pending & "/" & F))
+            then
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Unsent;
+
+      --  How many mailboxes stay in the container Dir.
+      function Sweep (Dir : String) return Natural is
+         Search : Search_Type;
+         Item   : Directory_Entry_Type;
+         Boxes  : Name_Sets.Set;
+         Left   : Natural := 0;
+      begin
+         Start_Search (Search, Dir, "", [Directory => True, others => False]);
+         while More_Entries (Search) loop
+            Get_Next_Entry (Search, Item);
+            declare
+               N : constant String := Simple_Name (Item);
+            begin
+               if N'Length > 0 and then N (N'First) /= '.' then
+                  Boxes.Include
+                    (if N'Length > 4 and then N (N'Last - 3 .. N'Last) = ".sbd"
+                     then N (N'First .. N'Last - 4) else N);
+               end if;
+            end;
+         end loop;
+         End_Search (Search);
+         for M of Boxes loop
+            declare
+               Path : constant String := Dir & "/" & M;
+               Sub  : constant String := Path & ".sbd";
+               Kids : constant Natural := (if Exists (Sub) then Sweep (Sub) else 0);
+            begin
+               if Known.Contains (Path) then
+                  Left := Left + 1;
+               elsif Exists (Path) and then Unsent (Path) then
+                  Channel.Put ("!" & Tab & Shown & ": "
+                               & Clean (Path (Base'Length + 2 .. Path'Last))
+                               & " is gone from the server; kept here for the"
+                               & " messages never sent to it: move them away");
+                  Left := Left + 1;
+               elsif Kids > 0 then
+                  if Exists (Path) then
+                     Delete_Tree (Path);
+                     Channel.Put ("-" & Tab & Shown & Tab
+                                  & Clean (Path (Base'Length + 2 .. Path'Last)));
+                  end if;
+                  Left := Left + 1;
+               else
+                  if Exists (Path) then
+                     Delete_Tree (Path);
+                     Channel.Put ("-" & Tab & Shown & Tab
+                                  & Clean (Path (Base'Length + 2 .. Path'Last)));
+                  end if;
+                  if Exists (Sub) then
+                     Delete_Tree (Sub);
+                  end if;
+               end if;
+            end;
+         end loop;
+         return Left;
+      end Sweep;
+   begin
+      while I <= List'Last loop
+         declare
+            Stop : constant Natural :=
+              Ada.Strings.Fixed.Index (List (I .. List'Last), [1 => LF]);
+            Name : constant String := List (I + 4 .. Stop - 1);
+            Dir  : constant String := Local_Path (Base, Name, List (I));
+         begin
+            if Ada.Characters.Handling.To_Upper (Name) = "INBOX" then
+               Inbox := True;
+            end if;
+            if Dir /= "" and then List (I + 2) = '0'
+              and then not Unselectable.Contains (Name)
+            then
+               Known.Include (Dir);
+            end if;
+            I := Stop + 1;
+         end;
+      end loop;
+      if Inbox and then Exists (Base) then
+         declare
+            Left : constant Natural := Sweep (Base);
+         begin
+            pragma Unreferenced (Left);
+         end;
+      end if;
+   exception
+      when Error : others =>
+         Channel.Put ("!" & Tab & Shown & ": "
+                      & Clean (Ada.Exceptions.Exception_Message (Error)));
+   end Prune;
+
    procedure Check_Account (Line : String) is
       Stops : array (0 .. 7) of Natural := [others => 0];
       Count : Natural := 0;
@@ -990,7 +1113,8 @@ package body Mail_Imap is
                Sent : constant String := Named_Like
                  (List, "sent", "gesendet", "sent items", "sent messages",
                   "posta inviata");
-               Subscribed : Name_Sets.Set;
+               Subscribed   : Name_Sets.Set;
+               Unselectable : Name_Sets.Set;
             begin
                C_Free_Text (Listed);
                if Length (Make_Op) > 0 then
@@ -1050,8 +1174,11 @@ package body Mail_Imap is
                                  Clear_Mark (Dir);
                               end if;
                            end;
-                           Copy_Mailbox (S, Clean (Shown), Base, Name,
-                                         List (I), Limit);
+                           Copy_Mailbox
+                             (S, Clean (Shown), Base, Name, List (I), Limit,
+                              Parent => Ada.Strings.Fixed.Index
+                                (List, Tab & Name & List (I)) > 0,
+                              Unselectable => Unselectable);
                         exception
                            when Skip_Mailbox =>
                               null;
@@ -1065,6 +1192,9 @@ package body Mail_Imap is
                      I := Stop + 1;
                   end;
                end loop;
+               if Length (Make_Op) = 0 and then not Channel.Stopped then
+                  Prune (Clean (Shown), Base, List, Unselectable);
+               end if;
             end;
          end;
          C_Close (S);
