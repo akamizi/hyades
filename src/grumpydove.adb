@@ -5,8 +5,11 @@ with GNAT.Traceback.Symbolic;
 with Interfaces.C; use Interfaces.C;
 
 with Mail_Boxes;
+with Mail_Find;
 with Mail_Folders;
+with Mail_Imap;
 with Mail_Log;
+with Mail_Send;
 with Qt_Bridge;
 
 procedure Grumpydove is
@@ -40,10 +43,29 @@ begin
       Sheet     => Mail_Boxes.Sheet_Of'Access,
       Compose   => Mail_Boxes.Compose'Access,
       Filter    => Mail_Boxes.Filter'Access,
-      Last_Id   => Mail_Boxes.Last_Id'Access);
+      Last_Id   => Mail_Boxes.Last_Id'Access,
+      Find_Start  => Mail_Find.Start'Access,
+      Find_Poll   => Mail_Find.Poll'Access,
+      Find_Cancel => Mail_Find.Cancel'Access,
+      Id_Named    => Mail_Boxes.Id_Named'Access,
+      Claim       => Mail_Boxes.Claim_Queued'Access,
+      Send_Done   => Mail_Boxes.Send_Done'Access,
+      Send_Start  => Mail_Send.Start'Access,
+      Send_Poll   => Mail_Send.Poll'Access,
+      Imap_Start  => Mail_Imap.Start'Access,
+      Imap_Poll   => Mail_Imap.Poll'Access,
+      Absorb      => Mail_Boxes.Absorb'Access,
+      Rescan      => Mail_Folders.Rescan'Access,
+      Shown_At    => Mail_Folders.Shown_At'Access);
+   Mail_Imap.Cancel;
+   Mail_Find.Cancel;
+   Mail_Send.Cancel;
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
 exception
    when Error : others =>
+      Mail_Find.Cancel;
+      Mail_Send.Cancel;
+      Mail_Imap.Cancel;
       Mail_Log.Write ("ERR " & Ada.Exceptions.Exception_Information (Error));
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
 end Grumpydove;

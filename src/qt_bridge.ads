@@ -68,6 +68,41 @@ package Qt_Bridge is
    type Row_Of_Fn is access function (Folder, Id : int) return int
    with Convention => C;
 
+   type Find_Start_Fn is access procedure (Query : System.Address; Len : int)
+   with Convention => C;
+
+   type Find_Poll_Fn is access function
+     (Buf : System.Address; Cap : int; Running : out int) return int
+   with Convention => C;
+
+   type Find_Cancel_Fn is access procedure
+   with Convention => C;
+
+   type Id_Named_Fn is access function
+     (Folder : int; Name : System.Address; Len : int) return int
+   with Convention => C;
+
+   type Claim_Fn is access function
+     (Folder : int; Buf : System.Address; Cap : int) return int
+   with Convention => C;
+
+   type Rescan_Fn is access function return int
+   with Convention => C;
+
+   type Shown_At_Fn is access function (Position : int) return int
+   with Convention => C;
+
+   type Absorb_Fn is access function (Folder : int) return int
+   with Convention => C;
+
+   type Send_Done_Fn is access procedure (Folder, Id, Sent : int)
+   with Convention => C;
+
+   type Send_Start_Fn is access procedure
+     (Config : System.Address; Config_Len : int;
+      Items  : System.Address; Items_Len : int)
+   with Convention => C;
+
    function Run
      (Folder    : Folder_Fn;
       Open      : Open_Fn;
@@ -91,7 +126,20 @@ package Qt_Bridge is
       Sheet     : Text_Fn;
       Compose   : Compose_Fn;
       Filter    : Filter_Fn;
-      Last_Id   : Last_Id_Fn) return int
+      Last_Id   : Last_Id_Fn;
+      Find_Start  : Find_Start_Fn;
+      Find_Poll   : Find_Poll_Fn;
+      Find_Cancel : Find_Cancel_Fn;
+      Id_Named    : Id_Named_Fn;
+      Claim       : Claim_Fn;
+      Send_Done   : Send_Done_Fn;
+      Send_Start  : Send_Start_Fn;
+      Send_Poll   : Find_Poll_Fn;
+      Imap_Start  : Find_Start_Fn;
+      Imap_Poll   : Find_Poll_Fn;
+      Absorb      : Absorb_Fn;
+      Rescan      : Rescan_Fn;
+      Shown_At    : Shown_At_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

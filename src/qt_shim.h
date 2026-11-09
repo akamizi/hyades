@@ -31,6 +31,17 @@ typedef int (*gd_compose_fn)(int out_box, const char *sheet, int len, int queue,
                              int origin_id, int draft, char *status, int cap);
 typedef int (*gd_id_of_fn)(int folder, int row);
 typedef int (*gd_row_of_fn)(int folder, int id);
+typedef void (*gd_find_start_fn)(const char *query, int len);
+typedef int (*gd_find_poll_fn)(char *buf, int cap, int *running);
+typedef void (*gd_find_cancel_fn)(void);
+typedef int (*gd_id_named_fn)(int folder, const char *name, int len);
+typedef int (*gd_absorb_fn)(int folder);
+typedef int (*gd_rescan_fn)(void);
+typedef int (*gd_shown_at_fn)(int position);
+typedef int (*gd_claim_fn)(int folder, char *buf, int cap);
+typedef void (*gd_send_done_fn)(int folder, int id, int sent);
+typedef void (*gd_send_start_fn)(const char *config, int config_len,
+                                 const char *items, int items_len);
 
 /* Runs the interface until its window closes; 0 on a clean exit. */
 int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
@@ -40,7 +51,13 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
            gd_text_fn sender, gd_text_fn key_of, gd_header_fn header,
            gd_text_fn plain, gd_text_fn sheet, gd_compose_fn compose,
-           gd_filter_fn filter, gd_last_id_fn last_id);
+           gd_filter_fn filter, gd_last_id_fn last_id,
+           gd_find_start_fn find_start, gd_find_poll_fn find_poll,
+           gd_find_cancel_fn find_cancel, gd_id_named_fn id_named,
+           gd_claim_fn claim, gd_send_done_fn send_done,
+           gd_send_start_fn send_start, gd_find_poll_fn send_poll,
+           gd_find_start_fn imap_start, gd_find_poll_fn imap_poll,
+           gd_absorb_fn absorb, gd_rescan_fn rescan, gd_shown_at_fn shown_at);
 
 #ifdef __cplusplus
 }

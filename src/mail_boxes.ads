@@ -107,4 +107,24 @@ package Mail_Boxes is
    function Row_Of (Folder, Id : int) return int
    with Convention => C;
 
+   --  Adds the files that arrived since the mailbox was read, keeping the
+   --  Ids of the others; returns how many, 0 if the mailbox is not open.
+   function Absorb (Folder : int) return int
+   with Convention => C;
+
+   --  Renames every queued message to "being sent" and writes "id<TAB>path"
+   --  lines, returning their length. A message in that state is never sent by
+   --  a later Send Queued: if the program dies, whether it left is unknown.
+   function Claim_Queued (Folder : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
+   --  Sent /= 0: the server took it. Otherwise it goes back to the queue.
+   procedure Send_Done (Folder, Id, Sent : int)
+   with Convention => C;
+
+   --  The Id of the message whose file name, flags aside, is Name, or -1.
+   function Id_Named (Folder : int; Name : System.Address; Len : int) return int
+   with Convention => C;
+
 end Mail_Boxes;

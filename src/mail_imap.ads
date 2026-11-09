@@ -1,0 +1,26 @@
+--  Check Mail, in a task of its own: every message not yet here is copied from
+--  the server into <root>/<persona>/<mailbox>. What is already here is told
+--  by the file names, imap.<uidvalidity>.<uid>:2,<flags>: no other state.
+--  Only the last messages of a mailbox are kept here, older copies being
+--  removed from this disk. Nothing on the server changes.
+
+with Interfaces.C; use Interfaces.C;
+with System;
+
+package Mail_Imap is
+
+   --  One line per account, tab-separated:
+   --  persona, host, port, security (1 STARTTLS, 2 TLS), messages to keep per
+   --  mailbox (0 all), user, password.
+   procedure Start (Config : System.Address; Len : int)
+   with Convention => C;
+
+   --  Whole lines: "+ persona mailbox count" after copying, "* mailbox" for a
+   --  mailbox made here, "! text" for a problem. Tab-separated.
+   function Poll (Buf : System.Address; Cap : int; Running : out int) return int
+   with Convention => C;
+
+   procedure Cancel
+   with Convention => C;
+
+end Mail_Imap;

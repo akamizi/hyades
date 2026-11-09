@@ -107,6 +107,10 @@ package body Mail_Boxes is
          return 'Q';
       elsif Index (Flags, "D") /= 0 then
          return 'D';
+      elsif Index (Flags, "z") /= 0 then
+         return 'Z';
+      elsif Index (Flags, "s") /= 0 then
+         return 'S';
       elsif From_New or else Index (Flags, "S") = 0 then
          return 'U';
       elsif Index (Flags, "R") /= 0 then
@@ -1348,6 +1352,184 @@ package body Mail_Boxes is
                  & Ada.Exceptions.Exception_Information (Error));
          return 1;
    end Id_Of;
+
+   --  Moves message Id from one state flag to another, in one rename.
+   function Reflagged (B : Box_Access; Id : Positive; From, To : Character)
+      return String
+   is
+      use Ada.Strings.Fixed;
+      M    : Message := B.Messages (Id);
+      Was  : constant String := To_String (M.Path);
+      Name : constant String := File_Part (Was);
+      Mark : constant Natural := Index (Name, ":2,");
+      Flag : constant Natural :=
+        (if Mark = 0 then 0 else Index (Name (Mark .. Name'Last), [1 => From]));
+   begin
+      if Flag = 0 then
+         Report ("no flag " & From & " in " & Was);
+         return "";
+      end if;
+      declare
+         New_Name : String := Name;
+      begin
+         New_Name (Flag) := To;
+         declare
+            Now : constant String := Maildir_Of (Was) & "/cur/" & New_Name;
+         begin
+            if not Renamed (Was, Now) then
+               return "";
+            end if;
+            M.Path := To_Unbounded_String (Now);
+            M.Status := Status_Of (New_Name, False);
+            B.Messages.Replace_Element (Id, M);
+            return Now;
+         end;
+      end;
+   end Reflagged;
+
+   function Absorb (Folder : int) return int is
+      B     : constant Box_Access :=
+        (if Folder in Boxes'Range then Boxes (Folder) else null);
+      Added : Natural := 0;
+   begin
+      if B = null then
+         return 0;
+      end if;
+      declare
+         use GNAT.Directory_Operations;
+         Path  : constant String := Mail_Folders.Path_Of (Folder);
+         Known : Summary_Maps.Map;
+
+         procedure Look (Dir : String; From_New : Boolean) is
+            Handle : Dir_Type;
+            Name   : String (1 .. 1024);
+            Last   : Natural;
+         begin
+            if not Dirs.Exists (Dir) then
+               return;
+            end if;
+            Open (Handle, Dir);
+            loop
+               Read (Handle, Name, Last);
+               exit when Last = 0;
+               if Name (1) /= '.'
+                 and then not Known.Contains (Base_Of (Name (1 .. Last)))
+               then
+                  declare
+                     Full : constant String := Dir & "/" & Name (1 .. Last);
+                     M    : Message := Parsed (Full);
+                  begin
+                     Set_Keys (M);
+                     M.Path := To_Unbounded_String (Full);
+                     M.Status := Status_Of (Name (1 .. Last), From_New);
+                     B.Messages.Append (M);
+                     B.Total := B.Total + long (M.Size_K);
+                     Added := Added + 1;
+                  end;
+               end if;
+            end loop;
+            Close (Handle);
+         end Look;
+      begin
+         for M of B.Messages loop
+            --  Mail_Imap removes the copies past a personality's limit.
+            if not M.Gone and then not Dirs.Exists (To_String (M.Path)) then
+               M.Gone := True;
+               B.Total := B.Total - long (M.Size_K);
+               Added := Added + 1;
+            end if;
+            Known.Include (Base_Of (File_Part (To_String (M.Path))), M);
+         end loop;
+         Look (Path & "/cur", False);
+         Look (Path & "/new", True);
+      end;
+      return int (Added);
+   exception
+      when Error : others =>
+         Report ("Absorb: " & Ada.Exceptions.Exception_Information (Error));
+         return int (Added);
+   end Absorb;
+
+   function Claim_Queued (Folder : int; Buf : System.Address; Cap : int)
+      return int
+   is
+      Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
+      Used   : Natural := 0;
+   begin
+      declare
+         B : constant Box_Access := Boxes (Folder);
+      begin
+         for Id in 1 .. Natural (B.Messages.Length) loop
+            if B.Messages (Id).Status = 'Q' and then not B.Messages (Id).Gone
+              and then Used + 8192 < Target'Last
+            then
+               declare
+                  Now  : constant String := Reflagged (B, Id, 'q', 'z');
+                  Line : constant String :=
+                    Trimmed (Id'Image) & Character'Val (9) & Now
+                    & Character'Val (10);
+               begin
+                  if Now /= "" then
+                     Target (Used + 1 .. Used + Line'Length) := Line;
+                     Used := Used + Line'Length;
+                  end if;
+               end;
+            end if;
+         end loop;
+      end;
+      return int (Used);
+   exception
+      when Error : others =>
+         Report ("Claim_Queued: "
+                 & Ada.Exceptions.Exception_Information (Error));
+         return int (Used);
+   end Claim_Queued;
+
+   procedure Send_Done (Folder, Id, Sent : int) is
+      Now : constant String :=
+        Reflagged (Boxes (Folder), Positive (Id), 'z',
+                   (if Sent /= 0 then 's' else 'q'));
+   begin
+      if Now = "" then
+         Report ("ERR after sending: the message stays marked as being sent, id"
+                 & Id'Image);
+      else
+         Mail_Log.Write ((if Sent /= 0 then "sent " else "back in the queue ")
+                         & Now);
+      end if;
+   exception
+      when Error : others =>
+         Report ("Send_Done: " & Ada.Exceptions.Exception_Information (Error));
+   end Send_Done;
+
+   function Id_Named (Folder : int; Name : System.Address; Len : int) return int
+   is
+      Wanted : String (1 .. Natural (Len)) with Import, Address => Name;
+   begin
+      declare
+         Messages : Message_Vectors.Vector renames Boxes (Folder).Messages;
+      begin
+         for I in 1 .. Natural (Messages.Length) loop
+            declare
+               M : Message renames Messages.Constant_Reference (I);
+               Path : constant String := To_String (M.Path);
+            begin
+               if not M.Gone
+                 and then Base_Of (Path (Last_Slash (Path) + 1 .. Path'Last))
+                          = Wanted
+               then
+                  return int (I);
+               end if;
+            end;
+         end loop;
+      end;
+      return -1;
+   exception
+      when Error : others =>
+         Report ("Id_Named" & Folder'Image & ": "
+                 & Ada.Exceptions.Exception_Information (Error));
+         return -1;
+   end Id_Named;
 
    function Row_Of (Folder, Id : int) return int is
    begin

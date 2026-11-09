@@ -1,5 +1,6 @@
 with Ada.Characters.Handling;
 with Ada.Containers.Indefinite_Vectors;
+with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Exceptions;
@@ -16,6 +17,7 @@ package body Mail_Folders is
       Name  : Unbounded_String;
       Path  : Unbounded_String;  -- "" when it holds only other folders
       Depth : Natural;
+      Key   : Unbounded_String;  -- its directory: what makes it the same folder
    end record;
 
    package Folder_Vectors is new Ada.Containers.Indefinite_Vectors
@@ -23,7 +25,58 @@ package body Mail_Folders is
    package Name_Vectors is new Ada.Containers.Indefinite_Vectors
      (Positive, String);
 
-   Found : Folder_Vectors.Vector;
+   package Index_Vectors is new Ada.Containers.Vectors (Positive, Positive);
+
+   Walked : Folder_Vectors.Vector;  -- only while the interface thread scans
+
+   --  Find's task asks for paths while a Check Mail may be ending.
+   protected Store is
+      procedure Install (Scan : Folder_Vectors.Vector; Added : out Natural);
+      function Has (Index : Natural) return Boolean;
+      function Item (Index : Natural) return Folder;
+      function At_Position (Position : Natural) return Integer;
+   private
+      Found : Folder_Vectors.Vector;
+      Order : Index_Vectors.Vector;
+   end Store;
+
+   protected body Store is
+      procedure Install (Scan : Folder_Vectors.Vector; Added : out Natural) is
+      begin
+         Added := 0;
+         Order.Clear;
+         for E of Scan loop
+            declare
+               Index : Natural := 0;
+            begin
+               for I in 1 .. Natural (Found.Length) loop
+                  if Found (I).Key = E.Key then
+                     Index := I;
+                     exit;
+                  end if;
+               end loop;
+               if Index = 0 then
+                  Found.Append (E);
+                  Index := Natural (Found.Length);
+                  Added := Added + 1;
+               else
+                  Found.Replace_Element (Index, E);
+               end if;
+               Order.Append (Index);
+            end;
+         end loop;
+      end Install;
+
+      function Has (Index : Natural) return Boolean is
+        (Index < Natural (Found.Length));
+
+      function Item (Index : Natural) return Folder is
+        (Found (Index + 1));
+
+      function At_Position (Position : Natural) return Integer is
+        (if Position < Natural (Order.Length)
+         then Order (Position + 1) - 1 else -1);
+   end Store;
 
    procedure Report (What : String) is
    begin
@@ -129,8 +182,8 @@ package body Mail_Folders is
       then Name (Name'First .. Name'Last - 4) else Name);
 
    --  At the top level the standard mailboxes come first, as in Eudora.
-   function Rank (Name : String; Depth : Natural) return Natural is
-     (if Depth > 0 then 4
+   function Rank (Name : String; Special : Boolean) return Natural is
+     (if not Special then 4
       elsif Name = "INBOX" then 0
       elsif Name = "Sent" then 1
       elsif Name = "Junk" then 2
@@ -145,16 +198,21 @@ package body Mail_Folders is
 
    package Name_Sorting is new Name_Vectors.Generic_Sorting ("<" => Before);
 
-   function Shown (Name : String; Depth : Natural) return String is
-     (if Depth = 0 and then Name = "INBOX" then "In"
-      elsif Depth = 0 and then Name = "Sent" then "Out"
-      elsif Depth = 0 and then Name = "Entw&APw-rfe" then "Drafts"
-      elsif Depth = 0 and then Name = "Gesendet" then "Sent"
-      elsif Depth = 0 and then Name = "Gel&APY-scht" then "Trash"
-      elsif Depth = 0 and then Name = "Spamverdacht" then "Junk"
+   function Shown (Name : String; Special : Boolean) return String is
+     (if not Special then Decoded (Name)
+      elsif Name = "INBOX" then "In"
+      elsif Name = "Sent" then "Out"
+      elsif Name = "Entw&APw-rfe" then "Drafts"
+      elsif Name = "Gesendet" then "Sent"
+      elsif Name = "Gel&APY-scht" then "Trash"
+      elsif Name = "Spamverdacht" then "Junk"
       else Decoded (Name));
 
-   procedure Walk (Path : String; Depth : Natural) is
+   --  Special: the top of Local, with the standard mailboxes. Skip_Inbox: the
+   --  top of an account, whose INBOX is the account's own line in the tree.
+   procedure Walk (Path : String; Depth : Natural;
+                   Special, Skip_Inbox : Boolean := False)
+   is
       use Dirs;
       Names  : Name_Vectors.Vector;
       Search : Search_Type;
@@ -169,6 +227,7 @@ package body Mail_Folders is
             if Name (Name'First) /= '.'
               and then Name /= "cur" and then Name /= "new"
               and then Name /= "tmp"
+              and then not (Skip_Inbox and then Stem (Name) = "INBOX")
             then
                Names.Append (Name);
             end if;
@@ -179,7 +238,7 @@ package body Mail_Folders is
 
       for Pass in 0 .. 4 loop
          for Name of Names loop
-            if Rank (Stem (Name), Depth) = Pass then
+            if Rank (Stem (Name), Special) = Pass then
                declare
                   Full : constant String := Path & "/" & Name;
                   Tree : constant Boolean := Ends_With (Name, ".sbd");
@@ -188,18 +247,18 @@ package body Mail_Folders is
                   --  Thunderbird keeps a folder X beside a directory X.sbd
                   --  of its children: the two are listed once, as X.
                   if Tree then
-                     Found.Append
-                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Depth)),
+                     Walked.Append
+                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Special)),
                                 To_Unbounded_String
                                   (if Exists (Box & "/cur") then Box else ""),
-                                Depth));
+                                Depth, To_Unbounded_String (Full)));
                   elsif Exists (Full & "/cur")
                     and then not Names.Contains (Name & ".sbd")
                   then
-                     Found.Append
-                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Depth)),
+                     Walked.Append
+                       (Folder'(To_Unbounded_String (Shown (Stem (Name), Special)),
                                 To_Unbounded_String (Full),
-                                Depth));
+                                Depth, To_Unbounded_String (Full)));
                   end if;
                   if Tree then
                      Walk (Full, Depth + 1);
@@ -213,35 +272,110 @@ package body Mail_Folders is
          Report (Path & ": " & Ada.Exceptions.Exception_Message (Error));
    end Walk;
 
-   procedure Scan is
-      Root : constant String :=
-        (if Env.Exists ("GRUMPYDOVE_MAIL") then Env.Value ("GRUMPYDOVE_MAIL")
-         else Env.Value ("HOME", "") & "/Mail");
+   function Root return String is
+     (if Env.Exists ("GRUMPYDOVE_MAIL") then Env.Value ("GRUMPYDOVE_MAIL")
+      else Env.Value ("HOME", "") & "/Mail");
+
+   --  The standard mailboxes exist from the first start.
+   procedure Arrange (Top : String) is
+      procedure Make (Name : String) is
+         Box : constant String := Top & "/Local/" & Name;
+      begin
+         if not Dirs.Exists (Box) then
+            Dirs.Create_Path (Box & "/cur");
+            Dirs.Create_Path (Box & "/new");
+            Dirs.Create_Path (Box & "/tmp");
+         end if;
+      end Make;
    begin
-      if Dirs.Exists (Root) then
-         Walk (Root, 0);
-      else
-         Report (Root & " does not exist");
+      Make ("INBOX");
+      Make ("Sent");
+      Make ("Junk");
+      Make ("Trash");
+   end Arrange;
+
+   procedure Account (Top, Name : String) is
+      Dir   : constant String := Top & "/" & Name;
+      Inbox : constant String := Dir & "/INBOX";
+   begin
+      Walked.Append
+        (Folder'(To_Unbounded_String (Decoded (Name)),
+                 To_Unbounded_String
+                   (if Dirs.Exists (Inbox & "/cur") then Inbox else ""),
+                 0, To_Unbounded_String (Dir)));
+      if Dirs.Exists (Dir & "/INBOX.sbd") then
+         Walk (Dir & "/INBOX.sbd", 1);
       end if;
+      Walk (Dir, 1, Skip_Inbox => True);
+   end Account;
+
+   function Rescan return int is
+      use Dirs;
+      Top    : constant String := Root;
+      Names  : Name_Vectors.Vector;
+      Search : Search_Type;
+      Item   : Directory_Entry_Type;
+      Added  : Natural;
+   begin
+      Walked.Clear;
+      Arrange (Top);
+      --  Local first: the standard mailboxes are looked up by name.
+      Walked.Append (Folder'(To_Unbounded_String ("Local"),
+                             Null_Unbounded_String, 0,
+                             To_Unbounded_String (Top & "/Local")));
+      Walk (Top & "/Local", 1, Special => True);
+
+      Start_Search (Search, Top, "", [Directory => True, others => False]);
+      while More_Entries (Search) loop
+         Get_Next_Entry (Search, Item);
+         if Simple_Name (Item) (Simple_Name (Item)'First) /= '.'
+           and then Simple_Name (Item) /= "Local"
+         then
+            Names.Append (Simple_Name (Item));
+         end if;
+      end loop;
+      End_Search (Search);
+      Name_Sorting.Sort (Names);
+      if Names.Contains ("Dominant") then
+         Account (Top, "Dominant");
+      end if;
+      for Name of Names loop
+         if Name /= "Dominant" then
+            Account (Top, Name);
+         end if;
+      end loop;
+      Store.Install (Walked, Added);
+      return int (Added);
    exception
       when Error : others =>
-         Report (Root & ": " & Ada.Exceptions.Exception_Message (Error));
+         Report (Top & ": " & Ada.Exceptions.Exception_Message (Error));
+         return 0;
+   end Rescan;
+
+   procedure Scan is
+      Added : constant int := Rescan with Unreferenced;
+   begin
+      null;
    end Scan;
 
+   function Shown_At (Position : int) return int is
+     (if Position < 0 then -1
+      else int (Store.At_Position (Natural (Position))));
+
    function Path_Of (Index : int) return String is
-     (if Index < 0 or else Natural (Index) >= Natural (Found.Length) then ""
-      else To_String (Found (Positive (Index + 1)).Path));
+     (if Index < 0 or else not Store.Has (Natural (Index)) then ""
+      else To_String (Store.Item (Natural (Index)).Path));
 
    function Folder_At
      (Index : int; Depth : out int; Buf : System.Address; Cap : int) return int
    is
    begin
       Depth := 0;
-      if Index < 0 or else Natural (Index) >= Natural (Found.Length) then
+      if Index < 0 or else not Store.Has (Natural (Index)) then
          return -1;
       end if;
       declare
-         F : constant Folder := Found (Positive (Index + 1));
+         F : constant Folder := Store.Item (Natural (Index));
          S : constant String := To_String (F.Name);
          N : constant Natural := Natural'Min (S'Length, Natural (Cap));
          Target : String (1 .. N) with Import, Address => Buf;

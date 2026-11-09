@@ -13,6 +13,9 @@
 #include <fcntl.h>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -77,6 +80,18 @@ struct Callbacks {
   gd_compose_fn compose;
   gd_filter_fn filter;
   gd_last_id_fn last_id;
+  gd_find_start_fn find_start;
+  gd_find_poll_fn find_poll;
+  gd_find_cancel_fn find_cancel;
+  gd_id_named_fn id_named;
+  gd_claim_fn claim;
+  gd_send_done_fn send_done;
+  gd_send_start_fn send_start;
+  gd_find_poll_fn send_poll;
+  gd_find_start_fn imap_start;
+  gd_find_poll_fn imap_poll;
+  gd_absorb_fn absorb;
+  gd_rescan_fn rescan;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -166,7 +181,8 @@ QIcon rowIcon(int column, const QString &value) {
            : value == "5" ? icons->status(StatusLowest)
                           : QIcon();
   if (value == "Q") return icons->queued();
-  if (value == "D") return icons->unsent();
+  if (value == "D" || value == "Z") return icons->unsent();
+  if (value == "S") return icons->status(StatusRead);
   if (value == "R") return icons->status(StatusReplied);
   if (value == "F") return icons->status(StatusForwarded);
   if (value.isEmpty()) return icons->status(StatusRead);
@@ -280,11 +296,18 @@ struct Folder {
   int depth;
 };
 
-QList<Folder> folders;
+QList<Folder> folders;  // by number, which never changes while running
+QList<int> shown;       // the numbers in the order of the tree
+gd_folder_fn folder_source = nullptr;
+gd_shown_at_fn shown_source = nullptr;
 
-void loadFolders(gd_folder_fn folder) {
+void loadFolders() {
+  const gd_folder_fn folder = folder_source;
   char buf[512];
   int depth = 0;
+  folders.clear();
+  shown.clear();
+  for (int at = 0, i; (i = shown_source(at)) >= 0; ++at) shown << i;
   for (int i = 0;; ++i) {
     const int n = folder(i, &depth, buf, sizeof buf);
     if (n < 0) break;
@@ -293,7 +316,9 @@ void loadFolders(gd_folder_fn folder) {
 }
 
 bool hasChildren(int i) {
-  return i + 1 < folders.size() && folders[i + 1].depth > folders[i].depth;
+  const int at = shown.indexOf(i);
+  return at >= 0 && at + 1 < shown.size() &&
+         folders[shown[at + 1]].depth > folders[i].depth;
 }
 
 QString menuLabel(QString name) { return name.replace('&', "&&"); }
@@ -351,13 +376,17 @@ class Interface {
     buildMailboxes();
     buildMenus();
     buildToolBar();
-    openNamed("In");
+    openIn();
     window_.statusBar()->showMessage("For Help, press F1");
     window_.show();
     if (view_) view_->table->setFocus();
   }
 
   ~Interface() {
+    {
+      std::lock_guard<std::mutex> lock(alive_->mutex);
+      alive_->open = false;
+    }
     // Members die before mdi_, whose windows would then report to them.
     for (QMdiSubWindow *sub : mdi_.subWindowList()) sub->disconnect(&window_);
   }
@@ -393,15 +422,69 @@ class Interface {
     add(menu, name, {}, [this, target] { moveSelected(target); });
   }
 
+  // Menus may be on the screen when mail arrives: deleteLater, not delete.
+  void fillFolderMenus() {
+    const QList<QAction *> old = mailbox_menu_->actions();
+    for (int at = 1; at < old.size(); ++at) {  // In stays, with its shortcut
+      mailbox_menu_->removeAction(old[at]);
+      old[at]->deleteLater();
+    }
+    for (int i : shown)
+      if (folders[i].name != "In")
+        add(mailbox_menu_, menuLabel(folders[i].name), {},
+            [this, i] { openMailbox(i); });
+
+    for (QAction *action : transfer_menu_->actions()) {
+      transfer_menu_->removeAction(action);
+      if (!action->menu()) action->deleteLater();
+    }
+    for (QMenu *menu : transfer_menu_->findChildren<QMenu *>(
+             QString(), Qt::FindDirectChildrenOnly))
+      menu->deleteLater();
+    QList<QMenu *> levels{transfer_menu_};
+    for (int i : shown) {
+      const Folder &folder = folders[i];
+      levels.resize(qMin(folder.depth + 1, int(levels.size())));
+      QMenu *menu = levels.last();
+      if (hasChildren(i)) {
+        levels << menu->addMenu(menuLabel(folder.name));
+        // An account's line is its INBOX, a mailbox besides a parent.
+        if (folder.depth == 0 && folder.name != "Local")
+          transferTo(levels.last(), menuLabel(folder.name), i);
+      } else {
+        transferTo(menu, menuLabel(folder.name), i);
+      }
+    }
+  }
+
+  void fillTree() {
+    mail_tree_->clear();
+    QList<QTreeWidgetItem *> parents;
+    for (int i : shown) {
+      const QString name = folders[i].name;
+      parents.resize(qMin(folders[i].depth, int(parents.size())));
+      auto *item = new QTreeWidgetItem(QStringList{name});
+      item->setData(0, Qt::UserRole, i);
+      if (parents.isEmpty()) mail_tree_->addTopLevelItem(item);
+      else parents.last()->addChild(item);
+      item->setIcon(0, icons->tree(hasChildren(i)   ? TreeFolder
+                                   : name == "In"    ? TreeIn
+                                   : name == "Out"   ? TreeOut
+                                   : name == "Junk"  ? TreeJunk
+                                   : name == "Trash" ? TreeTrash
+                                                     : TreeMailbox));
+      if (hasChildren(i)) parents << item;
+    }
+    mail_tree_->expandAll();
+  }
+
   void buildMenus() {
     QMenuBar *bar = window_.menuBar();
 
     QMenu *file = bar->addMenu("&File");
-    add(file, "&Check Mail", Qt::CTRL | Qt::Key_M, [this] {
-      window_.statusBar()->showMessage("Would check mail in the background",
-                                       4000);
-    });
-    stub(file, "&Send Queued Messages", Qt::CTRL | Qt::Key_T);
+    add(file, "&Check Mail", Qt::CTRL | Qt::Key_M, [this] { checkMail(); });
+    add(file, "&Send Queued Messages", Qt::CTRL | Qt::Key_T,
+        [this] { sendQueued(); });
     file->addSeparator();
     add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
@@ -409,7 +492,11 @@ class Interface {
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
 
     QMenu *edit = bar->addMenu("&Edit");
-    stub(edit, "&Find...", Qt::CTRL | Qt::Key_F);
+    QMenu *find = edit->addMenu("&Find");
+    add(find, "Find &Text...", Qt::CTRL | Qt::Key_F, [this] { findText(); });
+    add(find, "Find &Again", Qt::CTRL | Qt::Key_G, [this] { findAgain(); });
+    add(find, "Find &Messages...", Qt::CTRL | Qt::SHIFT | Qt::Key_F,
+        [this] { openFind(); });
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
     QMenu *sort = edit->addMenu("S&ort");
@@ -427,12 +514,8 @@ class Interface {
     add(sort, "&Group by Subject", {}, [this] { sortBy(Subject); });
     add(sort, "&Reverse Order", {}, [this] { reverseSort(); });
 
-    QMenu *mailbox = bar->addMenu("&Mailbox");
-    add(mailbox, "&In", Qt::CTRL | Qt::Key_I, [this] { openNamed("In"); });
-    for (int i = 0; i < folders.size(); ++i)
-      if (folders[i].name != "In")
-        add(mailbox, menuLabel(folders[i].name), {},
-            [this, i] { openMailbox(i); });
+    mailbox_menu_ = bar->addMenu("&Mailbox");
+    add(mailbox_menu_, "&In", Qt::CTRL | Qt::Key_I, [this] { openIn(); });
 
     QMenu *message = bar->addMenu("Messa&ge");
     add(message, "&New Message", Qt::CTRL | Qt::Key_N,
@@ -449,6 +532,7 @@ class Interface {
     });
     QObject::connect(reply_with, &QMenu::aboutToShow, &window_,
                      [this, reply_with] { fillStationery(reply_with, true); });
+    add(message, "Change &Personality...", {}, [this] { changePersonality(); });
     add(message, "Attac&h File", Qt::CTRL | Qt::Key_H, [this] { attachFile(); });
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
@@ -468,18 +552,8 @@ class Interface {
     add(status, "&Unread", {}, [this] { markSelected(false); });
     add(status, "&Read", {}, [this] { markSelected(true); });
 
-    QMenu *transfer = bar->addMenu("&Transfer");
-    QList<QMenu *> levels{transfer};
-    for (int i = 0; i < folders.size(); ++i) {
-      const Folder &folder = folders[i];
-      levels.resize(qMin(folder.depth + 1, int(levels.size())));
-      QMenu *menu = levels.last();
-      if (hasChildren(i)) {
-        levels << menu->addMenu(menuLabel(folder.name));
-      } else {
-        transferTo(menu, menuLabel(folder.name), i);
-      }
-    }
+    transfer_menu_ = bar->addMenu("&Transfer");
+    fillFolderMenus();
 
     QMenu *special = bar->addMenu("&Special");
     add(special, "&Filter Messages", Qt::CTRL | Qt::Key_J,
@@ -493,6 +567,9 @@ class Interface {
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
 
     QMenu *tools = bar->addMenu("T&ools");
+    add(tools, "&Mailboxes", {}, [this] { showDock(mail_dock_); });
+    add(tools, "&Personalities", {}, [this] { openAccount(); });
+    add(tools, "&Task Status", {}, [this] { openTasks(); });
     add(tools, "&Filters", {}, [this] { openFilters(); });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
     add(tools, "&Signature: Standard...", {},
@@ -552,13 +629,12 @@ class Interface {
     const QList<Tool> tools = {
         {ToolTrash, "Delete (Ctrl+D)", [this] { deleteSelected(); }},
         {-1, "", {}},
-        {ToolIn, "In (Ctrl+I)", [this] { openNamed("In"); }},
+        {ToolIn, "In (Ctrl+I)", [this] { openIn(); }},
         {ToolOut, "Out", [this] { openNamed("Out"); }},
         {-1, "", {}},
         {ToolCheck, "Check Mail (Ctrl+M)",
          [this] {
-           window_.statusBar()->showMessage(
-               "Would check mail in the background", 4000);
+           checkMail();
          }},
         {-1, "", {}},
         {ToolNew, "New Message (Ctrl+N)", [this] { compose("", "", ""); }},
@@ -571,7 +647,7 @@ class Interface {
         {-1, "", {}},
         {ToolAttach, "Attach File (Ctrl+H)", [this] { attachFile(); }},
         {-1, "", {}},
-        {ToolFind, "Find (Ctrl+F)", later("Find")},
+        {ToolFind, "Find (Ctrl+F)", [this] { findText(); }},
         {-1, "", {}},
         {ToolBook, "Address Book (Ctrl+L)", [this] { openBook(); }},
         {-1, "", {}},
@@ -596,29 +672,15 @@ class Interface {
 
   void buildMailboxes() {
     auto *dock = new QDockWidget("Mailboxes", &window_);
+    mail_dock_ = dock;
     dock->setFeatures(QDockWidget::DockWidgetMovable |
                       QDockWidget::DockWidgetFloatable);
     auto *tree = new QTreeWidget(dock);
     tree->setHeaderHidden(true);
     tree->setIndentation(14);
     tree->setUniformRowHeights(true);
-    QList<QTreeWidgetItem *> parents;
-    for (int i = 0; i < folders.size(); ++i) {
-      const QString name = folders[i].name;
-      parents.resize(qMin(folders[i].depth, int(parents.size())));
-      auto *item = new QTreeWidgetItem(QStringList{name});
-      item->setData(0, Qt::UserRole, i);
-      if (parents.isEmpty()) tree->addTopLevelItem(item);
-      else parents.last()->addChild(item);
-      item->setIcon(0, icons->tree(hasChildren(i)   ? TreeFolder
-                                   : name == "In"    ? TreeIn
-                                   : name == "Out"   ? TreeOut
-                                   : name == "Junk"  ? TreeJunk
-                                   : name == "Trash" ? TreeTrash
-                                                     : TreeMailbox));
-      if (hasChildren(i)) parents << item;
-    }
-    tree->expandAll();
+    mail_tree_ = tree;
+    fillTree();
     QObject::connect(tree, &QTreeWidget::itemActivated, &window_,
                      [this](QTreeWidgetItem *item, int) {
                        openMailbox(item->data(0, Qt::UserRole).toInt());
@@ -626,6 +688,7 @@ class Interface {
     dock->setWidget(tree);
     dock->setMinimumWidth(170);
     window_.addDockWidget(Qt::LeftDockWidgetArea, dock);
+    buildPersonalities(dock);
   }
 
   QToolButton *barButton(QHBoxLayout *layout, const QString &label) {
@@ -1381,6 +1444,868 @@ class Interface {
     refreshReport();
   }
 
+  QString accountPath() const { return dataPath("accounts.gpg"); }
+
+  // Blocks of key=value lines, one block per personality, a blank line between.
+  void parseAccount(const QByteArray &text) {
+    accounts_.clear();
+    Account current;
+    bool any = false;
+    const auto finish = [&] {
+      if (!any) return;
+      if (accounts_.isEmpty() && current.name.isEmpty())
+        current.name = "<Dominant>";
+      if (current.from.isEmpty()) current.from = fromLine();
+      accounts_ << current;
+      current = Account{};
+      any = false;
+    };
+    for (const QByteArray &line : text.split('\n')) {
+      if (line.isEmpty()) {
+        finish();
+        continue;
+      }
+      const int mark = line.indexOf('=');
+      if (mark < 0) continue;
+      const QByteArray key = line.left(mark), value = line.mid(mark + 1);
+      any = true;
+      if (key == "name") current.name = QString::fromUtf8(value);
+      else if (key == "from") current.from = QString::fromUtf8(value);
+      else if (key == "host") current.host = QString::fromUtf8(value);
+      else if (key == "auth") current.authenticate = value != "0";
+      else if (key == "imap") current.incoming = QString::fromUtf8(value);
+      else if (key == "imapsec") current.incoming_security = value.toInt();
+      else if (key == "check") current.check = value != "0";
+      else if (key == "last") current.last = value.toInt();
+      else if (key == "port") current.port = value.toInt();
+      else if (key == "security") current.security = value.toInt();
+      else if (key == "user") current.user = QString::fromUtf8(value);
+      else if (key == "password") current.password = QString::fromUtf8(value);
+    }
+    finish();
+    account_ready_ = true;
+    refreshPersonalities();
+  }
+
+  // gpg-agent may ask for the passphrase, so never on this thread.
+  void unlock(std::function<void(bool)> done) {
+    if (account_ready_) {
+      done(true);
+      return;
+    }
+    QFile file(accountPath());
+    if (!file.open(QIODevice::ReadOnly)) {
+      done(false);
+      return;
+    }
+    if (unlocking_) {
+      say("Still waiting for the passphrase");
+      return;
+    }
+    unlocking_ = true;
+    say("Waiting for the passphrase of the accounts file...");
+    const QByteArray data = file.readAll();
+    auto guard = alive_;
+    std::thread([this, data, done, guard] {
+      char *plain = nullptr;
+      int size = 0;
+      char status[512];
+      const int length = gd_pgp_decrypt(data.constData(), data.size(), &plain,
+                                        &size, status, sizeof status);
+      const QByteArray text = plain ? QByteArray(plain, size) : QByteArray();
+      const bool ok = plain != nullptr;
+      if (plain) gd_pgp_free(plain);
+      const QByteArray why(status, length);
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) return;
+      QMetaObject::invokeMethod(
+          &window_,
+          [this, text, ok, why, done] {
+            unlocking_ = false;
+            if (ok) {
+              parseAccount(text);
+            } else {
+              logf("ERR accounts file: %s", why.constData());
+              say("Cannot open the accounts file: " + QString::fromUtf8(why));
+            }
+            done(ok);
+          },
+          Qt::QueuedConnection);
+    }).detach();
+  }
+
+  bool saveAccount() {
+    QByteArray text;
+    for (const Account &a : accounts_)
+      text += "name=" + a.name.toUtf8() + "\nfrom=" + a.from.toUtf8() +
+              "\nhost=" + a.host.toUtf8() +
+              "\nauth=" + (a.authenticate ? "1" : "0") +
+              "\nimap=" + a.incoming.toUtf8() +
+              "\nimapsec=" + QByteArray::number(a.incoming_security) +
+              "\ncheck=" + (a.check ? "1" : "0") +
+              "\nlast=" + QByteArray::number(a.last) +
+              "\nport=" + QByteArray::number(a.port) +
+              "\nsecurity=" + QByteArray::number(a.security) +
+              "\nuser=" + a.user.toUtf8() +
+              "\npassword=" + a.password.toUtf8() + "\n\n";
+    char *output = nullptr;
+    int size = 0;
+    char micalg[64], status[512];
+    const QByteArray self = selfAddress().toUtf8();
+    const int length =
+        gd_pgp_protect(text.constData(), text.size(), 2, self.constData(), "",
+                       &output, &size, micalg, sizeof micalg, status,
+                       sizeof status);
+    if (!output) {
+      const QString why = QString::fromUtf8(status, length);
+      logf("ERR accounts file: %s", qPrintable(why));
+      say("Cannot encrypt the accounts file: " + why);
+      return false;
+    }
+    writeFile(accountPath(), QString::fromUtf8(output, size));
+    gd_pgp_free(output);
+    QFile::setPermissions(accountPath(),
+                          QFile::ReadOwner | QFile::WriteOwner);
+    logf("accounts file written");
+    return true;
+  }
+
+  void openAccount() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      if (QFile::exists(accountPath()) && !account_ready_) return;
+      account_ready_ = true;
+      showPersonalities();
+    });
+  }
+
+  // As the Personalities window of Eudora 7's manual, pp. 113-115.
+  void refreshPersonalities() {
+    if (!people_list_) return;
+    people_list_->clear();
+    if (QFile::exists(accountPath()) && !account_ready_) {
+      people_list_->addTopLevelItem(
+          new QTreeWidgetItem(QStringList{"(double-click to unlock)"}));
+      return;
+    }
+    if (accounts_.isEmpty())  // Eudora always lists the dominant personality
+      people_list_->addTopLevelItem(new QTreeWidgetItem(
+          QStringList{"<Dominant>", "(double-click to set up)"}));
+    for (const Account &a : accounts_)
+      people_list_->addTopLevelItem(new QTreeWidgetItem(
+          QStringList{a.name, a.user + "@" + a.host}));
+  }
+
+  // Dragging a floating window back cannot work on Wayland, where Qt is not
+  // told where the window is: the Tools menu puts it back in its place.
+  void showDock(QDockWidget *dock) {
+    dock->setFloating(false);
+    dock->show();
+    dock->raise();
+  }
+
+  void showPersonalities() {
+    showDock(people_dock_);
+    refreshPersonalities();
+  }
+
+  QList<int> selectedPersonalities() const {
+    QList<int> rows;
+    for (QTreeWidgetItem *item : people_list_->selectedItems())
+      rows << people_list_->indexOfTopLevelItem(item);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  }
+
+  void asPersonality(int row, const std::function<void()> &action) {
+    if (row < 0 || row >= accounts_.size()) return;
+    as_from_ = accounts_[row].from;
+    action();
+    as_from_.clear();
+  }
+
+  void newMessageAs(int row) {
+    asPersonality(row, [this] { compose("", "", "", 0, -1, -1, -1, ""); });
+  }
+
+  void deletePersonalities() {
+    QList<int> rows = selectedPersonalities();
+    std::reverse(rows.begin(), rows.end());
+    for (int row : rows) {
+      if (row <= 0 || row >= accounts_.size()) continue;  // never <Dominant>
+      if (QMessageBox::question(
+              &window_, "Delete Personality",
+              "Delete the personality " + accounts_[row].name + "?") !=
+          QMessageBox::Yes)
+        continue;
+      logf("personality removed");
+      accounts_.removeAt(row);
+      saveAccount();
+    }
+    refreshPersonalities();
+  }
+
+  void personalityMenu(const QPoint &at) {
+    if (QFile::exists(accountPath()) && !account_ready_) {
+      openAccount();  // nothing on the rows can be done while they are locked
+      return;
+    }
+    const QList<int> rows = selectedPersonalities();
+    const bool one = rows.size() == 1;
+    const int row = one ? rows[0] : -1;
+    const bool usable = !rows.isEmpty() && !accounts_.isEmpty();
+    QMenu menu;
+    QAction *check = menu.addAction("Check Mail");
+    check->setEnabled(usable);
+    QAction *send = menu.addAction("Send Queued Messages");
+    send->setEnabled(usable);
+    QMenu *message = menu.addMenu("Message");
+    message->setEnabled(one && usable);
+    QAction *as_new = message->addAction("New Message As");
+    QAction *as_reply = message->addAction("Reply As");
+    QAction *as_all = message->addAction("Reply to All As");
+    QAction *as_forward = message->addAction("Forward As");
+    QAction *as_redirect = message->addAction("Redirect As");
+    QAction *as_again = message->addAction("Send Again As");
+    QAction *fresh = menu.addAction("New");
+    QAction *properties = menu.addAction("Properties");
+    properties->setEnabled(one);
+    QAction *remove = menu.addAction("Delete");
+    remove->setEnabled(usable && rows != QList<int>{0});
+    QAction *chosen = menu.exec(people_list_->viewport()->mapToGlobal(at));
+    if (!chosen) return;
+    if (chosen == check) checkMail(rows);
+    else if (chosen == send) sendQueued(rows);
+    else if (chosen == as_new) newMessageAs(row);
+    else if (chosen == as_reply) asPersonality(row, [this] { reply(false); });
+    else if (chosen == as_all) asPersonality(row, [this] { reply(true); });
+    else if (chosen == as_forward) asPersonality(row, [this] { forward(); });
+    else if (chosen == as_redirect) asPersonality(row, [this] { redirect(); });
+    else if (chosen == as_again) asPersonality(row, [this] { sendAgain(); });
+    else if (chosen == properties) {
+      account_ready_ = true;
+      editAccount(accounts_.isEmpty() ? -1 : row);
+    }
+    else if (chosen == remove) deletePersonalities();
+    else if (chosen == fresh) {
+      account_ready_ = true;
+      editAccount(-1);
+    }
+  }
+
+  void buildPersonalities(QDockWidget *mailboxes) {
+    people_dock_ = new QDockWidget("Personalities", &window_);
+    people_dock_->setFeatures(QDockWidget::DockWidgetMovable |
+                              QDockWidget::DockWidgetFloatable);
+    people_list_ = new QTreeWidget(people_dock_);
+    people_list_->setColumnCount(2);
+    people_list_->setHeaderLabels({"Persona", "Account"});
+    people_list_->setRootIsDecorated(false);
+    people_list_->setUniformRowHeights(true);
+    people_list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    people_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    people_dock_->setWidget(people_list_);
+    window_.addDockWidget(Qt::LeftDockWidgetArea, people_dock_);
+    window_.setTabPosition(Qt::LeftDockWidgetArea, QTabWidget::South);
+    window_.tabifyDockWidget(mailboxes, people_dock_);
+    mailboxes->raise();
+    QObject::connect(people_list_, &QTreeWidget::itemActivated, &window_,
+                     [this](QTreeWidgetItem *item, int) {
+      if (QFile::exists(accountPath()) && !account_ready_) openAccount();
+      else if (accounts_.isEmpty()) {
+        account_ready_ = true;
+        editAccount(-1);
+      } else newMessageAs(people_list_->indexOfTopLevelItem(item));
+    });
+    QObject::connect(people_list_, &QTreeWidget::customContextMenuRequested,
+                     &window_, [this](const QPoint &at) { personalityMenu(at); });
+    auto *del = new QShortcut(Qt::Key_Delete, people_list_);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_,
+                     [this] { deletePersonalities(); });
+    refreshPersonalities();
+  }
+
+  void editAccount(int row) {
+    if (row >= accounts_.size()) return;
+    Account a = row >= 0 ? accounts_[row] : Account{};
+    const bool dominant = row == 0 || (row < 0 && accounts_.isEmpty());
+    if (dominant && a.name.isEmpty()) a.name = "<Dominant>";
+    if (row < 0 && accounts_.isEmpty()) a.from = fromLine();
+    const int bracket = a.from.indexOf('<');
+    const QString known_real =
+        bracket < 0 ? QString() : a.from.left(bracket).trimmed();
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Account Settings");
+    auto *outer = new QVBoxLayout(&dialog);
+    auto *tabs = new QTabWidget(&dialog);
+    auto *generic = new QWidget;
+    tabs->addTab(generic, "Generic Properties");
+    outer->addWidget(tabs);
+    auto *form = new QFormLayout(generic);
+    auto *name = new QLineEdit(a.name, &dialog);
+    auto *real = new QLineEdit(known_real, &dialog);
+    auto *from = new QLineEdit(addressOf(a.from), &dialog);
+    auto *user = new QLineEdit(a.user, &dialog);
+    auto *password = new QLineEdit(a.password, &dialog);
+    password->setEchoMode(QLineEdit::Password);
+    auto *host = new QLineEdit(a.host, &dialog);
+    auto *authenticate = new QCheckBox("Allow Authentication", &dialog);
+    authenticate->setChecked(a.authenticate);
+    auto *security = new QComboBox(&dialog);
+    security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    security->setCurrentIndex(a.security == 2 ? 1 : 0);
+    form->addRow("Personality Name:", name);
+    form->addRow("Real Name:", real);
+    form->addRow("Email Address:", from);
+    form->addRow("User Name:", user);
+    form->addRow("Password:", password);
+    form->addRow("SMTP Server:", host);
+    form->addRow("", authenticate);
+    form->addRow("Secure Sockets when Sending:", security);
+    auto *check_mail = new QCheckBox("Check Mail", &dialog);
+    check_mail->setChecked(a.check);
+    form->addRow("", check_mail);
+    auto *incoming_page = new QWidget;
+    tabs->addTab(incoming_page, "Incoming Mail");
+    auto *incoming_form = new QFormLayout(incoming_page);
+    auto *incoming = new QLineEdit(a.incoming, &dialog);
+    auto *incoming_security = new QComboBox(&dialog);
+    incoming_security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    incoming_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
+    incoming_form->addRow("Server:", incoming);
+    incoming_form->addRow("Configuration:", new QLabel("IMAP", &dialog));
+    incoming_form->addRow("Secure Sockets when Receiving:", incoming_security);
+    auto *last = new QSpinBox(&dialog);
+    last->setRange(0, 10000000);
+    last->setSpecialValueText("All");  // shown for 0
+    last->setSuffix(" per mailbox");
+    last->setValue(a.last);
+    incoming_form->addRow("Download only the last:", last);
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    outer->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog,
+                     &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog,
+                     &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return;
+    a.name = name->text().trimmed();
+    a.from = real->text().trimmed().isEmpty()
+                 ? from->text().trimmed()
+                 : real->text().trimmed() + " <" + from->text().trimmed() + ">";
+    a.host = host->text().trimmed();
+    a.security = security->currentIndex() == 1 ? 2 : 1;
+    a.port = a.security == 2 ? 465 : 587;
+    a.user = user->text().trimmed();
+    a.password = password->text();
+    a.authenticate = authenticate->isChecked();
+    a.check = check_mail->isChecked();
+    a.last = last->value();
+    a.incoming = incoming->text().trimmed();
+    a.incoming_security = incoming_security->currentIndex() == 1 ? 2 : 1;
+    if (a.name.isEmpty() || addressOf(a.from).indexOf('@') < 0 ||
+        a.host.isEmpty()) {
+      say("A personality needs a name, a From address and a server");
+      return;
+    }
+    for (int i = 0; i < accounts_.size(); ++i)
+      if (i != row &&
+          (accounts_[i].name == a.name ||
+           addressOf(accounts_[i].from).compare(addressOf(a.from),
+                                                Qt::CaseInsensitive) == 0)) {
+        say("Another personality has that name or address");
+        return;
+      }
+    if (row >= 0) accounts_[row] = a;
+    else accounts_ << a;
+    if (saveAccount()) say("Personality saved");
+    refreshPersonalities();
+  }
+
+  static QString addressOf(const QString &line) {
+    const int open = line.indexOf('<');
+    return open < 0 ? line.trimmed()
+                    : line.mid(open + 1).section('>', 0, 0).trimmed();
+  }
+
+  void changePersonality() {
+    if (!composers_.contains(mdi_.activeSubWindow())) {
+      say("Change Personality works on a composition window");
+      return;
+    }
+    QMdiSubWindow *target = mdi_.activeSubWindow();
+    unlock([this, target](bool) {
+      if (unlocking_ || accounts_.isEmpty()) {
+        if (!unlocking_) say("There are no personalities yet");
+        return;
+      }
+      const auto sheet = composers_.constFind(target);
+      if (sheet == composers_.constEnd()) return;
+      QStringList names;
+      for (const Account &a : accounts_) names << a.name;
+      bool ok = false;
+      const QString chosen = QInputDialog::getItem(
+          &window_, "Change Personality", "Personality:", names, 0, false, &ok);
+      if (!ok) return;
+      const auto again = composers_.constFind(target);
+      if (again == composers_.constEnd()) return;
+      for (QTextBlock block = again->text->document()->begin();
+           block.isValid() && !block.text().isEmpty(); block = block.next()) {
+        if (!block.text().startsWith("From:")) continue;
+        QTextCursor cursor(block);
+        cursor.select(QTextCursor::LineUnderCursor);
+        cursor.insertText("From: " + accounts_[names.indexOf(chosen)].from);
+        break;
+      }
+    });
+  }
+
+  void checkMail(const QList<int> &only = {}) {
+    if (check_timer_ && check_timer_->isActive()) {
+      say("Already checking mail");
+      return;
+    }
+    unlock([this, only](bool ok) {
+      if (!ok || accounts_.isEmpty()) {
+        if (!unlocking_) say("Set up a personality in Tools > Personalities first");
+        return;
+      }
+      QByteArray config;
+      for (int i = 0; i < accounts_.size(); ++i) {
+        const Account &a = accounts_[i];
+        if (a.incoming.isEmpty()) continue;
+        if (only.isEmpty() ? !a.check : !only.contains(i)) continue;
+        const int port = a.incoming_security == 2 ? 993 : 143;
+        // The first personality's folder stays Dominant.sbd whatever it is
+        // called, so that renaming it does not fetch the mail all over again.
+        config += (i == 0 ? QByteArray("<Dominant>") : a.name.toUtf8()) + '\t' +
+                  a.incoming.toUtf8() + '\t' +
+                  QByteArray::number(port) + '\t' +
+                  QByteArray::number(a.incoming_security) + '\t' +
+                  QByteArray::number(a.last) + '\t' +
+                  a.user.toUtf8() + '\t' + a.password.toUtf8() + '\n';
+      }
+      if (config.isEmpty()) {
+        say("No personality has an incoming server to check");
+        return;
+      }
+      if (!check_timer_) {
+        check_timer_ = new QTimer(&window_);
+        QObject::connect(check_timer_, &QTimer::timeout, &window_,
+                         [this] { pollCheck(); });
+      }
+      check_new_ = 0;
+      check_errors_ = 0;
+      logf("check mail");
+      say("Checking mail...");
+      cb_.imap_start(config.constData(), config.size());
+      check_timer_->start(200);
+    });
+  }
+
+  void pollCheck() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = cb_.imap_poll(buffer.data(), buffer.size(), &running);
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      if (line.isEmpty()) continue;
+      const QList<QByteArray> cells = line.split('\t');
+      if (line[0] == '!') {
+        ++check_errors_;
+        logf("ERR imap: %s", line.constData() + 2);
+        tasks_ << Task{0, "Check Mail", "", "Failed: " + QString::fromUtf8(line.mid(2))};
+        refreshTasks();
+      } else if (line[0] == '+' && cells.size() > 3) {
+        const int count = cells[3].toInt();
+        check_new_ += count;
+        if (count > 0)
+          logf("imap: %d new in %s", count, cells[2].constData());
+      }
+    }
+    if (running) return;
+    check_timer_->stop();
+    if (cb_.rescan() > 0) {
+      loadFolders();
+      fillTree();
+      fillFolderMenus();
+    }
+    for (const auto &entry : views_)
+      if (cb_.absorb(entry.first) > 0) refresh(entry.first);
+    QString state = QString("%1 new messages").arg(check_new_);
+    if (check_errors_ > 0) {
+      state += QString(", %1 problems: see Task Status").arg(check_errors_);
+      openTasks();
+    }
+    say(state);
+  }
+
+  void openTasks() {
+    if (tasks_sub_) {
+      mdi_.setActiveSubWindow(tasks_sub_);
+      return;
+    }
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    tasks_table_ = table({"Subject", "To", "State"});
+    tasks_table_->setColumnWidth(0, 260);
+    tasks_table_->setColumnWidth(1, 180);
+    outer->addWidget(tasks_table_);
+    tasks_sub_ = child(page, "Task Status", tasks_table_);
+    QObject::connect(tasks_sub_, &QObject::destroyed, &window_, [this] {
+      tasks_sub_ = nullptr;
+      tasks_table_ = nullptr;
+    });
+    refreshTasks();
+  }
+
+  void refreshTasks() {
+    if (!tasks_table_) return;
+    tasks_table_->setRowCount(tasks_.size());
+    for (int i = 0; i < tasks_.size(); ++i)
+      fill(tasks_table_, i, {tasks_[i].subject, tasks_[i].to, tasks_[i].state});
+  }
+
+  void sendQueued(const QList<int> &only = {}) {
+    send_only_ = only;
+    if (send_timer_ && send_timer_->isActive()) {
+      say("Already sending");
+      return;
+    }
+    unlock([this](bool ok) {
+      if (!ok || accounts_.isEmpty()) {
+        if (!unlocking_) say("Set up a personality in Tools > Personalities first");
+        return;
+      }
+      startSending();
+    });
+  }
+
+  void startSending() {
+    const int out = folderNamed("Out");
+    long total_k = 0;
+    if (out < 0 || cb_.open(out, &total_k) < 0) {
+      say("There is no Out mailbox");
+      return;
+    }
+    QByteArray items(1 << 20, Qt::Uninitialized);
+    const int used = cb_.claim(out, items.data(), items.size());
+    if (used == 0) {
+      say("Nothing is queued");
+      return;
+    }
+    items.truncate(used);
+    send_folder_ = out;
+    tasks_.clear();
+    batches_.clear();
+    for (const QByteArray &line : items.split('\n')) {
+      if (line.isEmpty()) continue;
+      const int id = line.left(line.indexOf('\t')).toInt();
+      const QString resent = header(out, id, "resent-from");
+      const QString sender =
+          addressOf(resent.isEmpty() ? header(out, id, "from") : resent);
+      Task task{id, header(out, id, "subject"), header(out, id, "to"), "Sending"};
+      int who = -1;
+      for (int i = 0; i < accounts_.size(); ++i)
+        if (addressOf(accounts_[i].from).compare(sender,
+                                                 Qt::CaseInsensitive) == 0)
+          who = i;
+      if (who >= 0 && !send_only_.isEmpty() && !send_only_.contains(who)) {
+        cb_.send_done(out, id, 0);  // another personality's: it stays queued
+        continue;
+      }
+      if (who < 0) {
+        cb_.send_done(out, id, 0);
+        task.state = "Failed: no personality for " + sender;
+        logf("ERR send: message %d: no personality for its From", id);
+      } else {
+        int at = 0;
+        while (at < batches_.size() && batches_[at].who != who) ++at;
+        if (at == batches_.size()) batches_ << Batch{who, {}};
+        batches_[at].items += line + '\n';
+      }
+      tasks_ << task;
+    }
+    logf("send: %d messages, %d personalities", int(tasks_.size()),
+         int(batches_.size()));
+    refresh(out);
+    openTasks();
+    refreshTasks();
+    if (batches_.isEmpty()) {
+      say("Nothing could be sent: see Task Status");
+      return;
+    }
+    if (!send_timer_) {
+      send_timer_ = new QTimer(&window_);
+      QObject::connect(send_timer_, &QTimer::timeout, &window_,
+                       [this] { pollSending(); });
+    }
+    startBatch();
+  }
+
+  void startBatch() {
+    const Batch batch = batches_.takeFirst();
+    const Account &a = accounts_[batch.who];
+    const QByteArray config = a.host.toUtf8() + '\t' +
+                              QByteArray::number(a.port) + '\t' +
+                              QByteArray::number(a.security) + '\t' +
+                              (a.authenticate ? a.user.toUtf8() : QByteArray()) +
+                              '\t' + a.password.toUtf8();
+    logf("send: through %s", qPrintable(a.host));
+    cb_.send_start(config.constData(), config.size(), batch.items.constData(),
+                   batch.items.size());
+    send_timer_->start(100);
+  }
+
+  void pollSending() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = cb_.send_poll(buffer.data(), buffer.size(), &running);
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      if (line.isEmpty()) continue;
+      const QList<QByteArray> cells = line.split('\t');
+      if (line[0] == '!') {
+        logf("ERR send: %s", line.constData() + 2);
+        continue;
+      }
+      if (cells.size() < 2) continue;
+      const int id = cells[1].toInt();
+      const bool sent = line[0] == '+';
+      const QString state =
+          sent ? QString("Sent")
+               : QString::fromUtf8(cells.size() > 2 ? cells[2] : QByteArray());
+      cb_.send_done(send_folder_, id, sent ? 1 : 0);
+      if (!sent) logf("ERR send: message %d: %s", id, qPrintable(state));
+      for (Task &task : tasks_)
+        if (task.id == id) task.state = sent ? state : "Failed: " + state;
+    }
+    refreshTasks();
+    if (running) return;
+    if (!batches_.isEmpty()) {
+      startBatch();
+      return;
+    }
+    send_timer_->stop();
+    int sent = 0;
+    for (Task &task : tasks_) {
+      if (task.state == "Sent") ++sent;
+      // The worker stopped or died before reaching it.
+      if (task.state == "Sending") {
+        cb_.send_done(send_folder_, task.id, 0);
+        task.state = "Not sent: back in the queue";
+      }
+    }
+    refreshTasks();
+    refresh(send_folder_);
+    say(QString("Sent %1 of %2").arg(sent).arg(tasks_.size()));
+  }
+
+  QPlainTextEdit *activeText() {
+    QMdiSubWindow *active = mdi_.activeSubWindow();
+    const auto message = messages_.constFind(active);
+    if (message != messages_.constEnd()) return message->text;
+    const auto sheet = composers_.constFind(active);
+    return sheet != composers_.constEnd() ? sheet->text : nullptr;
+  }
+
+  void findText() {
+    if (!activeText()) {
+      openFind();
+      return;
+    }
+    bool ok = false;
+    const QString wanted =
+        QInputDialog::getText(&window_, "Find Text", "Find:", QLineEdit::Normal,
+                              last_find_, &ok);
+    if (!ok || wanted.isEmpty()) return;
+    last_find_ = wanted;
+    findAgain();
+  }
+
+  void findAgain() {
+    QPlainTextEdit *text = activeText();
+    if (!text || last_find_.isEmpty()) return;
+    if (text->find(last_find_)) return;
+    const QTextCursor before = text->textCursor();
+    QTextCursor start = before;
+    start.movePosition(QTextCursor::Start);
+    text->setTextCursor(start);
+    if (text->find(last_find_)) return;
+    text->setTextCursor(before);
+    say("Not found: " + last_find_);
+  }
+
+  void startFind(bool rebuild) {
+    if (!find_table_) return;
+    const auto cleaned = [](const QLineEdit *line) {
+      QString value = line->text();
+      value.replace('\t', ' ');
+      value.replace('\n', ' ');
+      return value;
+    };
+    const QString needle1 = cleaned(find_needle1_);
+    if (!rebuild && needle1.isEmpty()) {
+      say("Find Messages: nothing to look for");
+      return;
+    }
+    QStringList places;
+    const int only = find_scope_->currentData().toInt();
+    if (only >= 0 && !rebuild) {
+      places << QString::number(only);
+    } else {
+      for (int i = 0; i < folders.size(); ++i) places << QString::number(i);
+    }
+    const QByteArray query =
+        QStringList{places.join(','),
+                    QString::number(find_field1_->currentIndex()),
+                    QString::number(find_match1_->currentIndex()), needle1,
+                    QString::number(find_join_->currentIndex()),
+                    QString::number(find_field2_->currentIndex()),
+                    QString::number(find_match2_->currentIndex()),
+                    cleaned(find_needle2_), rebuild ? "1" : "0"}
+            .join('\t')
+            .toUtf8();
+    find_table_->setRowCount(0);
+    find_limited_ = false;
+    find_rebuilding_ = rebuild;
+    find_status_->setText(rebuild ? "Rebuilding the index..." : "Searching...");
+    logf("find: %s", rebuild ? "rebuild index" : "search");
+    find_clock_.start();
+    cb_.find_start(query.constData(), query.size());
+    find_timer_->start(40);
+  }
+
+  void pollFind() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = cb_.find_poll(buffer.data(), buffer.size(), &running);
+    const QList<QByteArray> lines = buffer.left(got).split('\n');
+    find_table_->setUpdatesEnabled(false);
+    for (const QByteArray &line : lines) {
+      if (line.isEmpty()) continue;
+      if (line[0] == '=') {
+        find_limited_ = true;
+      } else if (line[0] == '!') {
+        logf("ERR find: %s", line.constData() + 2);
+      } else {
+        const QList<QByteArray> cells = line.split('\t');
+        if (cells.size() < 6) continue;
+        const int folder = cells[1].toInt();
+        const int row = find_table_->rowCount();
+        find_table_->setRowCount(row + 1);
+        fill(find_table_, row,
+             {folder >= 0 && folder < folders.size() ? folders[folder].name : "",
+              QString::fromUtf8(cells[3]), QString::fromUtf8(cells[4]),
+              QString::fromUtf8(cells[5])});
+        QTableWidgetItem *first = find_table_->item(row, 0);
+        first->setData(Qt::UserRole, folder);
+        first->setData(Qt::UserRole + 1, cells[2]);
+      }
+    }
+    find_table_->setUpdatesEnabled(true);
+    QString state = find_rebuilding_
+                        ? QString("Index rebuilt")
+                        : QString("%1 found").arg(find_table_->rowCount());
+    if (find_limited_) state += " (the first ones only)";
+    if (running) {
+      find_status_->setText(state + "...");
+      return;
+    }
+    find_timer_->stop();
+    find_status_->setText(state);
+    logf("find: %d results, %lld ms", int(find_table_->rowCount()),
+         (long long)find_clock_.elapsed());
+  }
+
+  void openFound(int row) {
+    const QTableWidgetItem *first = find_table_->item(row, 0);
+    if (!first) return;
+    const int folder = first->data(Qt::UserRole).toInt();
+    const QByteArray name = first->data(Qt::UserRole + 1).toByteArray();
+    openMailbox(folder);
+    const auto view = views_.find(folder);
+    if (view == views_.end()) return;
+    const int id = cb_.id_named(folder, name.constData(), name.size());
+    if (id < 0) {
+      say("That message is no longer in " + folders[folder].name);
+      return;
+    }
+    openMessage(view->second.model, cb_.row_of(folder, id));
+  }
+
+  void openFind() {
+    if (find_sub_) {
+      mdi_.setActiveSubWindow(find_sub_);
+      find_needle1_->setFocus();
+      return;
+    }
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    const QStringList fields = {"Anywhere", "From", "To", "Cc", "Subject", "Body"};
+    const QStringList matches = {"contains", "does not contain", "starts with",
+                                 "ends with", "is"};
+    const auto combo = [](const QStringList &items) {
+      auto *box = new QComboBox;
+      box->addItems(items);
+      return box;
+    };
+    QHBoxLayout *first = commandBar(outer);
+    find_field1_ = combo(fields);
+    find_match1_ = combo(matches);
+    find_needle1_ = new QLineEdit;
+    first->addWidget(find_field1_);
+    first->addWidget(find_match1_);
+    first->addWidget(find_needle1_, 1);
+    QHBoxLayout *second = commandBar(outer);
+    find_join_ = combo({"(no second condition)", "and", "or"});
+    find_field2_ = combo(fields);
+    find_match2_ = combo(matches);
+    find_needle2_ = new QLineEdit;
+    second->addWidget(find_join_);
+    second->addWidget(find_field2_);
+    second->addWidget(find_match2_);
+    second->addWidget(find_needle2_, 1);
+    QHBoxLayout *bar = commandBar(outer);
+    find_scope_ = new QComboBox;
+    find_scope_->addItem("All mailboxes", -1);
+    for (int i : shown) find_scope_->addItem(folders[i].name, i);
+    bar->addWidget(find_scope_);
+    QObject::connect(barButton(bar, "Search"), &QToolButton::clicked, &window_,
+                     [this] { startFind(false); });
+    QObject::connect(barButton(bar, "Stop"), &QToolButton::clicked, &window_,
+                     [this] { cb_.find_cancel(); });
+    QObject::connect(barButton(bar, "Rebuild Index"), &QToolButton::clicked,
+                     &window_, [this] { startFind(true); });
+    find_status_ = new QLabel;
+    bar->addWidget(find_status_);
+    bar->addStretch();
+    find_table_ = table({"Mailbox", "From", "Date", "Subject"});
+    find_table_->setColumnWidth(0, 120);
+    find_table_->setColumnWidth(1, 180);
+    find_table_->setColumnWidth(2, 140);
+    find_table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    find_table_->verticalHeader()->setDefaultSectionSize(
+        qMax(find_table_->fontMetrics().height() + 2, 17));
+    outer->addWidget(find_table_);
+    QObject::connect(find_table_, &QTableWidget::activated, &window_,
+                     [this](const QModelIndex &index) { openFound(index.row()); });
+    QObject::connect(find_needle1_, &QLineEdit::returnPressed, &window_,
+                     [this] { startFind(false); });
+    QObject::connect(find_needle2_, &QLineEdit::returnPressed, &window_,
+                     [this] { startFind(false); });
+    find_timer_ = new QTimer(page);
+    QObject::connect(find_timer_, &QTimer::timeout, &window_,
+                     [this] { pollFind(); });
+    find_sub_ = child(page, "Find Messages", find_needle1_);
+    find_sub_->resize(760, 460);
+    QObject::connect(find_sub_, &QObject::destroyed, &window_, [this] {
+      cb_.find_cancel();
+      find_sub_ = nullptr;
+      find_table_ = nullptr;
+      find_timer_ = nullptr;
+    });
+  }
+
   void openReport() {
     if (report_sub_) {
       mdi_.setActiveSubWindow(report_sub_);
@@ -1566,6 +2491,16 @@ class Interface {
     saveFilters();
     refreshFilters();
     say("Filter added: Special > Filter Messages applies it");
+  }
+
+  // In: the first account's INBOX, its line in the tree, or else Local's In.
+  void openIn() {
+    for (int i = 0; i < folders.size(); ++i)
+      if (folders[i].depth == 0 && folders[i].name == "Dominant") {
+        openMailbox(i);
+        return;
+      }
+    openNamed("In");
   }
 
   void openNamed(const QString &name) {
@@ -1791,6 +2726,8 @@ class Interface {
   }
 
   QString fromLine() const {
+    if (!as_from_.isEmpty()) return as_from_;
+    if (account_ready_ && !accounts_.isEmpty()) return accounts_[0].from;
     return QSettings("GrumpyDove", "GrumpyDove").value("from").toString();
   }
 
@@ -2075,6 +3012,55 @@ class Interface {
   QMdiSubWindow *filters_sub_ = nullptr;
   QTableWidget *filters_table_ = nullptr;
   QMdiSubWindow *report_sub_ = nullptr;
+  struct Account {
+    QString name, from, host, user, password;
+    int port = 587, security = 1;
+    bool authenticate = true, check = true;
+    QString incoming;
+    int incoming_security = 1;
+    int last = 200;  // messages kept per mailbox, 0 for all
+  };
+  struct Batch {
+    int who;
+    QByteArray items;
+  };
+  struct Task {
+    int id;
+    QString subject, to, state;
+  };
+  struct Alive {
+    std::mutex mutex;
+    bool open = true;
+  };
+  QList<Account> accounts_;
+  QList<int> send_only_;
+  QString as_from_;
+  QList<Batch> batches_;
+  QDockWidget *people_dock_ = nullptr;
+  QDockWidget *mail_dock_ = nullptr;
+  QTreeWidget *mail_tree_ = nullptr;
+  QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
+  QTreeWidget *people_list_ = nullptr;
+  bool account_ready_ = false, unlocking_ = false;
+  std::shared_ptr<Alive> alive_ = std::make_shared<Alive>();
+  QList<Task> tasks_;
+  int send_folder_ = -1;
+  QTimer *send_timer_ = nullptr;
+  QTimer *check_timer_ = nullptr;
+  int check_new_ = 0, check_errors_ = 0;
+  QMdiSubWindow *tasks_sub_ = nullptr;
+  QTableWidget *tasks_table_ = nullptr;
+  QMdiSubWindow *find_sub_ = nullptr;
+  QTableWidget *find_table_ = nullptr;
+  QTimer *find_timer_ = nullptr;
+  QLabel *find_status_ = nullptr;
+  QComboBox *find_field1_ = nullptr, *find_match1_ = nullptr;
+  QComboBox *find_join_ = nullptr, *find_field2_ = nullptr;
+  QComboBox *find_match2_ = nullptr, *find_scope_ = nullptr;
+  QLineEdit *find_needle1_ = nullptr, *find_needle2_ = nullptr;
+  QElapsedTimer find_clock_;
+  QString last_find_;
+  bool find_limited_ = false, find_rebuilding_ = false;
   QTableWidget *report_table_ = nullptr;
   QList<Contact> contacts_;
   QMdiSubWindow *book_sub_ = nullptr;
@@ -2101,7 +3087,13 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_text_fn sender, gd_text_fn key_of,
                       gd_header_fn header, gd_text_fn plain, gd_text_fn sheet,
                       gd_compose_fn compose, gd_filter_fn filter,
-                      gd_last_id_fn last_id) {
+                      gd_last_id_fn last_id, gd_find_start_fn find_start,
+                      gd_find_poll_fn find_poll, gd_find_cancel_fn find_cancel,
+                      gd_id_named_fn id_named, gd_claim_fn claim,
+                      gd_send_done_fn send_done, gd_send_start_fn send_start,
+                      gd_find_poll_fn send_poll, gd_find_start_fn imap_start,
+                      gd_find_poll_fn imap_poll, gd_absorb_fn absorb,
+           gd_rescan_fn rescan, gd_shown_at_fn shown_at) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -2114,16 +3106,25 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                                  O_CREAT | O_WRONLY | O_APPEND, 0600);
     if (traces_fd >= 0) ::dup2(traces_fd, 2);
     Application application(argc, argv);
+    // GNOME finds the dock's icon through the .desktop file of this name.
+    QGuiApplication::setDesktopFileName("grumpydove");
+    QApplication::setWindowIcon(QIcon(QCoreApplication::applicationDirPath() +
+                                      "/../icons/grumpydove.png"));
     restoreTheme();
 
     const IconSet icon_set;
     icons = &icon_set;
-    loadFolders(folder);
+    folder_source = folder;
+    shown_source = shown_at;
+    loadFolders();
 
     Interface interface(
         Callbacks{open, cell, body, sort, mark_read, id_of, row_of, move,
                   commit, empty, priority, label, decrypt, sender, key_of,
-                  header, plain, sheet, compose, filter, last_id});
+                  header, plain, sheet, compose, filter, last_id, find_start,
+                  find_poll, find_cancel, id_named, claim, send_done,
+                  send_start, send_poll, imap_start, imap_poll, absorb,
+                  rescan});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });
