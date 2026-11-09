@@ -213,6 +213,26 @@ const char *const drag_format = "application/x-grumpydove-messages";
 
 QByteArray dragToken() { return QByteArray::number(QCoreApplication::applicationPid()); }
 
+// The seven labels: their names and colours, from Options > Labels.
+QStringList label_names;
+QList<QColor> label_colors;
+
+void loadLabels() {
+  const QSettings settings("GrumpyDove", "GrumpyDove");
+  static const QList<QColor> base{{204, 51, 0},  {0, 102, 204}, {0, 153, 51},
+                                  {153, 0, 153}, {204, 136, 0}, {0, 136, 136},
+                                  {102, 102, 102}};
+  label_names.clear();
+  label_colors.clear();
+  for (int i = 0; i < 7; ++i) {
+    label_names << settings.value(QString("labels/name%1").arg(i + 1),
+                                  QString("Label %1").arg(i + 1)).toString();
+    const QColor color(settings.value(QString("labels/color%1").arg(i + 1),
+                                      base[i].name()).toString());
+    label_colors << (color.isValid() ? color : base[i]);
+  }
+}
+
 class MailModel : public QAbstractTableModel {
  public:
   MailModel(int folder, int rows, long total_k, Callbacks callbacks)
@@ -257,8 +277,23 @@ class MailModel : public QAbstractTableModel {
         return rowIcon(column, text(index.row(), column));
       return {};
     }
+    if (role == Qt::ForegroundRole) {
+      const int n = labelOf(index.row());
+      return n > 0 ? QVariant(label_colors[n - 1]) : QVariant();
+    }
     if (role != Qt::DisplayRole) return {};
+    if (column == Label) {
+      const int n = labelOf(index.row());
+      return n > 0 ? label_names[n - 1] : QString();
+    }
     return text(index.row(), column);
+  }
+
+  // The cell says "Label N", or nothing.
+  int labelOf(int row) const {
+    const QString t = text(row, Label);
+    const int n = t.startsWith("Label") ? t.mid(5).trimmed().toInt() : 0;
+    return n >= 1 && n <= 7 ? n : 0;
   }
 
   QVariant headerData(int section, Qt::Orientation orientation,
@@ -467,6 +502,22 @@ struct View {
   QToolButton *counter;
 };
 
+// Asks before the main window closes, as Extra Warnings want.
+class CloseGuard : public QObject {
+ public:
+  using QObject::QObject;
+  std::function<bool()> allow;
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::Close && allow && !allow()) {
+      event->ignore();
+      return true;
+    }
+    return QObject::eventFilter(object, event);
+  }
+};
+
 extern "C" int gd_fetch_https(const char *url, size_t limit, char **out,
                               size_t *out_length, char *why, size_t why_cap);
 extern "C" void gd_fetch_free(char *p);
@@ -486,15 +537,17 @@ class Interface {
                        for (auto &entry : views_)
                          if (entry.second.sub == active) view_ = &entry.second;
                      });
-    const QSettings settings("GrumpyDove", "GrumpyDove");
-    offline_ = settings.value("offline", false).toBool();
-    immediate_ = settings.value("immediate", false).toBool();
+    loadOptions();
     offline_label_ = new QLabel("Offline");
     window_.statusBar()->addPermanentWidget(offline_label_);
     offline_label_->setVisible(offline_);
     buildMailboxes();
     buildMenus();
     buildToolBar();
+    applyDisplay();
+    close_guard_ = new CloseGuard(&window_);
+    close_guard_->allow = [this] { return mayQuit(); };
+    window_.installEventFilter(close_guard_);
     openIn();
     auto_check_ = new QTimer(&window_);
     QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] { autoCheck(); });
@@ -767,12 +820,9 @@ class Interface {
                      [this, reply_with] { fillStationery(reply_with, true); });
     add(message, "Change &Personality...", {}, [this] { changePersonality(); });
     add(message, "Attac&h File", Qt::CTRL | Qt::Key_H, [this] { attachFile(); });
-    add(message, "Send &Immediately", immediate_ ? QKeySequence(Qt::CTRL | Qt::Key_E)
-                                                 : QKeySequence(),
-        [this] { submit(true, true); });
-    add(message, "&Queue For Delivery", immediate_ ? QKeySequence()
-                                                   : QKeySequence(Qt::CTRL | Qt::Key_E),
-        [this] { submit(true, false); });
+    send_now_action_ = add(message, "Send &Immediately", {}, [this] { submit(true, true); });
+    queue_action_ = add(message, "&Queue For Delivery", {}, [this] { submit(true, false); });
+    applySendKeys();
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
     QMenu *change = message->addMenu("&Change");
@@ -785,8 +835,8 @@ class Interface {
     QMenu *label = change->addMenu("&Label");
     add(label, "&None", {}, [this] { setLabel(0); });
     for (int value = 1; value <= 7; ++value)
-      add(label, QString("Label &%1").arg(value), {},
-          [this, value] { setLabel(value); });
+      label_actions_ << add(label, menuLabel(label_names[value - 1]), {},
+                            [this, value] { setLabel(value); });
     QMenu *status = change->addMenu("&Status");
     add(status, "&Unread", {}, [this] { markSelected(false); });
     add(status, "&Read", {}, [this] { markSelected(true); });
@@ -809,6 +859,7 @@ class Interface {
     QMenu *tools = bar->addMenu("T&ools");
     add(tools, "&Mailboxes", {}, [this] { showDock(mail_dock_); });
     add(tools, "&Personalities", {}, [this] { openAccount(); });
+    add(tools, "&Options...", {}, [this] { openOptions(); });
     add(tools, "&Task Status", {}, [this] { openTasks(); });
     add(tools, "&Filters", {}, [this] { openFilters(); });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
@@ -866,6 +917,7 @@ class Interface {
 
   void buildToolBar() {
     QToolBar *bar = window_.addToolBar("Main");
+    main_bar_ = bar;
     bar->setMovable(false);
     bar->setIconSize(QSize(32, 32));
     struct Tool {
@@ -912,6 +964,7 @@ class Interface {
         continue;
       }
       QAction *action = bar->addAction(icons->large(tool.index), tool.tip);
+      tool_actions_ << qMakePair(action, tool.index);
       auto run = tool.run;
       const QString tip = tool.tip;
       QObject::connect(action, &QAction::triggered, &window_, [run, tip] {
@@ -954,8 +1007,304 @@ class Interface {
     grace_ = 0;
     QSettings("GrumpyDove", "GrumpyDove").setValue("offline", on);
     offline_label_->setVisible(on);
+    if (offline_action_) offline_action_->setChecked(on);
     logf("work offline: %d", int(on));
     say(on ? "Working offline" : "Working online");
+  }
+
+  // ------- Options, as Eudora 7's manual, pp. 289-340 -------
+
+  void loadOptions() {
+    const QSettings o("GrumpyDove", "GrumpyDove");
+    offline_ = o.value("offline", false).toBool();
+    immediate_ = o.value("immediate", false).toBool();
+    send_on_check_ = o.value("sendoncheck", false).toBool();
+    auto_images_ = o.value("autoimages", false).toBool();
+    show_toolbar_ = o.value("toolbar", true).toBool();
+    show_status_ = o.value("statusbar", true).toBool();
+    large_buttons_ = o.value("largebuttons", true).toBool();
+    message_font_ = o.value("font", "").toString();
+    notify_ = o.value("notify", true).toBool();
+    alert_ = o.value("alert", false).toBool();
+    open_new_ = o.value("opennew", false).toBool();
+    filter_report_ = o.value("filterreport", true).toBool();
+    task_front_ = o.value("taskfront", true).toBool();
+    warn_unread_ = o.value("warn/unread", true).toBool();
+    warn_queued_ = o.value("warn/queued", true).toBool();
+    warn_trash_ = o.value("warn/trash", true).toBool();
+    warn_subject_ = o.value("warn/subject", true).toBool();
+    warn_quit_ = o.value("warn/quit", true).toBool();
+    loadLabels();
+  }
+
+  void applyDisplay() {
+    if (main_bar_) {
+      main_bar_->setVisible(show_toolbar_);
+      const int size = large_buttons_ ? 32 : 16;
+      main_bar_->setIconSize(QSize(size, size));
+      for (const auto &tool : tool_actions_)
+        tool.first->setIcon(large_buttons_ ? icons->large(tool.second)
+                                           : icons->small(tool.second));
+    }
+    window_.statusBar()->setVisible(show_status_);
+  }
+
+  // Ctrl+E does what the composition window's button does by default.
+  void applySendKeys() {
+    if (!send_now_action_ || !queue_action_) return;
+    send_now_action_->setShortcut(immediate_ ? QKeySequence(Qt::CTRL | Qt::Key_E)
+                                             : QKeySequence());
+    queue_action_->setShortcut(immediate_ ? QKeySequence()
+                                          : QKeySequence(Qt::CTRL | Qt::Key_E));
+  }
+
+  int queuedCount() {
+    const int out = folderNamed("Out");
+    long total_k = 0;
+    const int rows = out < 0 ? 0 : cb_.open(out, &total_k);
+    int queued = 0;
+    char buf[16];
+    for (int row = 0; row < rows; ++row) {
+      const int n = cb_.cell(out, row, Status, buf, sizeof buf);
+      if (n == 1 && buf[0] == 'Q') ++queued;
+    }
+    return queued;
+  }
+
+  bool mayQuit() {
+    if (!warn_quit_) return true;
+    const int queued = queuedCount();
+    return queued == 0 ||
+           QMessageBox::question(&window_, "Exit",
+                                 QString("%1 messages are queued to be sent. "
+                                         "Exit anyway?").arg(queued)) ==
+               QMessageBox::Yes;
+  }
+
+  void openOptions() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      if (QFile::exists(accountPath()) && !account_ready_) return;
+      account_ready_ = true;
+      showOptions();
+    });
+  }
+
+  static bool sameAccount(const Account &a, const Account &b) {
+    return a.name == b.name && a.from == b.from && a.host == b.host &&
+           a.user == b.user && a.password == b.password &&
+           a.smtp_user == b.smtp_user && a.smtp_password == b.smtp_password &&
+           a.port == b.port && a.security == b.security &&
+           a.authenticate == b.authenticate && a.incoming == b.incoming &&
+           a.incoming_security == b.incoming_security && a.every == b.every &&
+           a.last == b.last;
+  }
+
+  // Getting Started, Checking Mail and Sending Mail are the dominant
+  // personality's, as in Eudora; the others are this program's own.
+  void showOptions() {
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Options");
+    dialog.resize(640, 460);
+    auto *outer = new QVBoxLayout(&dialog);
+    auto *middle = new QHBoxLayout;
+    outer->addLayout(middle);
+    auto *list = new QListWidget;
+    list->setFixedWidth(170);
+    auto *pages = new QStackedWidget;
+    middle->addWidget(list);
+    middle->addWidget(pages, 1);
+    QObject::connect(list, &QListWidget::currentRowChanged, pages,
+                     &QStackedWidget::setCurrentIndex);
+    const auto page = [list, pages](const QString &title, const QString &about) {
+      auto *w = new QWidget;
+      auto *v = new QVBoxLayout(w);
+      auto *head = new QLabel("<b>" + title + "</b><br>" + about);
+      head->setWordWrap(true);
+      v->addWidget(head);
+      auto *form = new QFormLayout;
+      v->addLayout(form);
+      v->addStretch();
+      list->addItem(title);
+      pages->addWidget(w);
+      return form;
+    };
+    const auto check = [](QFormLayout *form, const QString &text, bool on) {
+      auto *box = new QCheckBox(text);
+      box->setChecked(on);
+      form->addRow(box);
+      return box;
+    };
+
+    const bool have = !accounts_.isEmpty();
+    const Account before = have ? accounts_[0] : Account{};
+    Account a = before;
+    const QString address = addressOf(a.from);
+    const int open = a.from.indexOf('<');
+    QString real = open < 0 ? QString() : a.from.left(open).trimmed();
+    if (real.startsWith('"') && real.endsWith('"') && real.size() >= 2)
+      real = real.mid(1, real.size() - 2);
+
+    QFormLayout *f = page("Getting Started",
+                          "Your dominant personality: who you are and where your mail is.");
+    auto *real_name = new QLineEdit(real);
+    auto *email = new QLineEdit(address);
+    auto *incoming = new QLineEdit(a.incoming);
+    auto *user = new QLineEdit(a.user);
+    auto *password = new QLineEdit(a.password);
+    password->setEchoMode(QLineEdit::Password);
+    f->addRow("Real name:", real_name);
+    f->addRow("Email address:", email);
+    f->addRow("Mail Server (Incoming):", incoming);
+    f->addRow("User Name:", user);
+    f->addRow("Password:", password);
+
+    f = page("Checking Mail", "When and how mail is checked.");
+    auto *every = new QSpinBox;
+    every->setRange(0, 1440);
+    every->setValue(a.every);
+    every->setSpecialValueText("Never");
+    every->setSuffix(" minutes");
+    auto *last = new QSpinBox;
+    last->setRange(0, 1000000);
+    last->setValue(a.last);
+    last->setSpecialValueText("All");
+    auto *in_security = new QComboBox;
+    in_security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    in_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
+    f->addRow("Check for mail every:", every);
+    f->addRow("Messages kept in each mailbox:", last);
+    f->addRow("Secure Sockets when Receiving:", in_security);
+    QCheckBox *on_check = check(f, "Send on check", send_on_check_);
+    QCheckBox *offline = check(f, "Offline", offline_);
+
+    f = page("Sending Mail", "Where and how your mail goes out.");
+    const SmtpRows smtp = smtpRows(f, a);
+    QCheckBox *immediate = check(f, "Immediate send", immediate_);
+
+    f = page("Display", "What the windows show.");
+    QCheckBox *toolbar = check(f, "Show toolbar", show_toolbar_);
+    QCheckBox *status = check(f, "Show status bar", show_status_);
+    QCheckBox *large = check(f, "Show large buttons", large_buttons_);
+    QCheckBox *graphics = check(f, "Automatically download HTML graphics", auto_images_);
+
+    f = page("Fonts", "The font of messages, read and written; for windows opened next.");
+    auto *family = new QFontComboBox;
+    auto *size = new QSpinBox;
+    size->setRange(6, 48);
+    const QFont current = sheetFont();
+    family->setCurrentFont(current);
+    size->setValue(current.pointSize() > 0 ? current.pointSize() : 10);
+    const QString shown_family = family->currentFont().family();
+    const int shown_size = size->value();
+    f->addRow("Message font:", family);
+    f->addRow("Size:", size);
+
+    f = page("Labels", "Click a number to change its colour.");
+    QList<QLineEdit *> names;
+    QList<QColor> colors = label_colors;
+    for (int i = 0; i < 7; ++i) {
+      auto *swatch = new QPushButton(QString::number(i + 1));
+      swatch->setFixedWidth(40);
+      const auto paint = [swatch](const QColor &c) {
+        swatch->setStyleSheet(QString("background:%1;color:white").arg(c.name()));
+      };
+      paint(colors[i]);
+      QObject::connect(swatch, &QPushButton::clicked, &dialog,
+                       [&dialog, &colors, i, paint] {
+        const QColor c = QColorDialog::getColor(colors[i], &dialog, "Label Colour");
+        if (c.isValid()) {
+          colors[i] = c;
+          paint(c);
+        }
+      });
+      auto *name = new QLineEdit(label_names[i]);
+      names << name;
+      f->addRow(swatch, name);
+    }
+
+    f = page("Getting Attention", "What happens when new mail arrives.");
+    QCheckBox *notify = check(f, "Show a desktop notification", notify_);
+    QCheckBox *alert = check(f, "Use an alert dialog box", alert_);
+    QCheckBox *open_box = check(f, "Open mailbox", open_new_);
+    QCheckBox *report = check(f, "Generate filter report", filter_report_);
+
+    f = page("Background Tasks", "The Task Status window.");
+    QCheckBox *front = check(f, "Bring Task Status to front on errors", task_front_);
+
+    f = page("Extra Warnings", "Ask before doing these.");
+    QCheckBox *w_unread = check(f, "Delete unread mail", warn_unread_);
+    QCheckBox *w_queued = check(f, "Delete queued mail", warn_queued_);
+    QCheckBox *w_trash = check(f, "Empty the Trash mailbox", warn_trash_);
+    QCheckBox *w_subject = check(f, "Queue a message with no subject", warn_subject_);
+    QCheckBox *w_quit = check(f, "Quit with messages queued to be sent", warn_quit_);
+
+    list->setCurrentRow(0);
+    auto *buttons =
+        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    outer->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return;
+
+    // The personality first: only if something of it changed.
+    const QString mail = email->text().trimmed();
+    const QString who = real_name->text().trimmed();
+    a.from = who.isEmpty() ? mail : who + " <" + mail + ">";
+    a.incoming = incoming->text().trimmed();
+    a.user = user->text().trimmed();
+    a.password = password->text();
+    a.every = every->value();
+    a.last = last->value();
+    a.incoming_security = in_security->currentIndex() == 1 ? 2 : 1;
+    readSmtp(smtp, a);
+    if (!have) a.name = "Dominant";
+    if (!sameAccount(a, before) && !(a.from == before.from && !have && mail.isEmpty()))
+      storeAccount(have ? 0 : -1, a);
+
+    QSettings o("GrumpyDove", "GrumpyDove");
+    const auto keep = [&o](const char *key, QCheckBox *box, bool &member) {
+      member = box->isChecked();
+      o.setValue(key, member);
+    };
+    keep("sendoncheck", on_check, send_on_check_);
+    keep("immediate", immediate, immediate_);
+    keep("toolbar", toolbar, show_toolbar_);
+    keep("statusbar", status, show_status_);
+    keep("largebuttons", large, large_buttons_);
+    keep("autoimages", graphics, auto_images_);
+    keep("notify", notify, notify_);
+    keep("alert", alert, alert_);
+    keep("opennew", open_box, open_new_);
+    keep("filterreport", report, filter_report_);
+    keep("taskfront", front, task_front_);
+    keep("warn/unread", w_unread, warn_unread_);
+    keep("warn/queued", w_queued, warn_queued_);
+    keep("warn/trash", w_trash, warn_trash_);
+    keep("warn/subject", w_subject, warn_subject_);
+    keep("warn/quit", w_quit, warn_quit_);
+    // Only a font the user chose: the box may not be able to show the default.
+    if (family->currentFont().family() != shown_family || size->value() != shown_size) {
+      QFont font = family->currentFont();
+      font.setPointSize(size->value());
+      message_font_ = font.toString();
+      o.setValue("font", message_font_);
+    }
+    for (int i = 0; i < 7; ++i) {
+      const QString name = names[i]->text().trimmed();
+      o.setValue(QString("labels/name%1").arg(i + 1),
+                 name.isEmpty() ? QString("Label %1").arg(i + 1) : name);
+      o.setValue(QString("labels/color%1").arg(i + 1), colors[i].name());
+    }
+    if (offline->isChecked() != offline_) setOffline(offline->isChecked());
+    loadLabels();
+    for (int i = 0; i < label_actions_.size(); ++i)
+      label_actions_[i]->setText(menuLabel(label_names[i]));
+    applyDisplay();
+    applySendKeys();
+    for (auto &entry : views_) entry.second.table->viewport()->update();
+    logf("options saved");
+    say("Options saved");
   }
 
   void serverOp(int folder, const QString &op, const QString &argument) {
@@ -1176,10 +1525,7 @@ class Interface {
       openMailbox(folder);
     } else if (chosen == filter) {
       filterFolder(folder);
-    } else if (chosen == empty &&
-               QMessageBox::question(&window_, "Empty Trash",
-                                     "Remove every message in Trash for good?") ==
-                   QMessageBox::Yes) {
+    } else if (chosen == empty) {
       emptyTrash();
     }
   }
@@ -1346,6 +1692,24 @@ class Interface {
           "Already in Trash: use Special > Empty Trash", 4000);
       return;
     }
+    if (view_) {
+      int unread = 0, queued = 0;
+      for (int row : selectedRows()) {
+        const QString status = view_->model->text(row, Status);
+        if (status == QString::fromUtf8("\u2022")) ++unread;
+        if (status == "Q") ++queued;
+      }
+      if (warn_unread_ && unread > 0 &&
+          QMessageBox::question(&window_, "Delete",
+                                QString("Delete %1 unread messages?").arg(unread)) !=
+              QMessageBox::Yes)
+        return;
+      if (warn_queued_ && queued > 0 &&
+          QMessageBox::question(&window_, "Delete",
+                                QString("Delete %1 messages queued to be sent?")
+                                    .arg(queued)) != QMessageBox::Yes)
+        return;
+    }
     moveSelected(trash);
   }
 
@@ -1379,6 +1743,11 @@ class Interface {
   void emptyTrash() {
     const int trash = folderNamed("Trash");
     if (trash < 0) return;
+    if (warn_trash_ &&
+        QMessageBox::question(&window_, "Empty Trash",
+                              "Remove every message in Trash for good?") !=
+            QMessageBox::Yes)
+      return;
     const int removed = cb_.empty(trash);
     refresh(trash);
     window_.statusBar()->showMessage(
@@ -2201,7 +2570,8 @@ class Interface {
     for (const Pending &m : moves) {
       cb_.open(m.target, &total);  // so that the move has an Id to undo with
       if (cb_.move(folder, m.id, m.target)) {
-        report_ << Report{m.subject, folders[folder].name, folders[m.target].name,
+        if (filter_report_)
+          report_ << Report{m.subject, folders[folder].name, folders[m.target].name,
                           folder, m.target, cb_.last_id(m.target), false};
         touched << m.target;
       }
@@ -2883,6 +3253,9 @@ class Interface {
       say("Checking mail...");
       cb_.imap_start(config.constData(), config.size());
       check_timer_->start(200);
+      if (send_on_check_ && !(send_timer_ && send_timer_->isActive()) &&
+          queuedCount() > 0)
+        sendQueued();
     });
   }
 
@@ -2895,7 +3268,7 @@ class Interface {
     loadFilters();
     const QByteArray rules = rulesText();
     QSet<int> touched;
-    int moved = 0, fresh = 0;
+    int moved = 0, fresh = 0, fresh_folder = -1;
     QString who, about;
     for (const auto &entry : batch) {
       const QString persona =
@@ -2918,6 +3291,7 @@ class Interface {
                       &read, &priority, &label)) {
         if (counted) {
           ++fresh;
+          fresh_folder = folder;
           who = from;
           about = subject;
         }
@@ -2929,6 +3303,7 @@ class Interface {
         counted = false;
       if (counted) {
         ++fresh;
+        fresh_folder = folder;
         who = from;
         about = subject;
       }
@@ -2943,7 +3318,8 @@ class Interface {
         cb_.open(destination, &total);
         if (cb_.move(folder, id, destination)) {
           ++moved;
-          report_ << Report{QString::fromUtf8(entry.file), folders[folder].name,
+          if (filter_report_)
+            report_ << Report{QString::fromUtf8(entry.file), folders[folder].name,
                             folders[destination].name, folder, destination,
                             cb_.last_id(destination), false};
           touched << destination;
@@ -2955,7 +3331,19 @@ class Interface {
       refreshReport();
       logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
     }
-    if (fresh > 0) notifyNew(fresh, who, about);
+    if (fresh > 0) {
+      if (notify_) notifyNew(fresh, who, about);
+      if (open_new_ && fresh_folder >= 0) openMailbox(fresh_folder);
+      if (alert_ && window_.isActiveWindow()) {
+        auto *box = new QMessageBox(QMessageBox::Information, "New Mail",
+                                    fresh == 1 ? QString("You have new mail.")
+                                               : QString("You have %1 new messages.")
+                                                     .arg(fresh),
+                                    QMessageBox::Ok, &window_);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->open();
+      }
+    }
   }
 
   // A freedesktop notification, replacing the previous one. No action: a
@@ -3020,7 +3408,7 @@ class Interface {
     QString state = QString("%1 new messages").arg(check_new_);
     if (check_errors_ > 0) {
       state += QString(", %1 problems: see Task Status").arg(check_errors_);
-      openTasks();
+      if (task_front_) openTasks();
     }
     say(state);
   }
@@ -3744,6 +4132,8 @@ class Interface {
   }
 
   QFont sheetFont() const {
+    QFont chosen;
+    if (!message_font_.isEmpty() && chosen.fromString(message_font_)) return chosen;
     return QFontDatabase::systemFont(QFontDatabase::FixedFont);
   }
 
@@ -3819,7 +4209,7 @@ class Interface {
       }
       auto *view = new HtmlView(html, inline_image);
       view->link_clicked = [this](const QString &url) { followLink(url); };
-      if (!view->remote().isEmpty()) outer->addWidget(remoteBar(view));
+      if (!view->remote().isEmpty()) outer->addWidget(remoteBar(view, auto_images_));
       auto *area = new QScrollArea;
       area->setWidgetResizable(true);
       area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -3866,7 +4256,8 @@ class Interface {
   }
 
   // Remote images wait for the user: one message, this once, https only.
-  QWidget *remoteBar(HtmlView *view) {
+  // Automatic: Options > Display asks for them always, online only.
+  QWidget *remoteBar(HtmlView *view, bool automatic) {
     auto *bar = new QWidget;
     auto *row = new QHBoxLayout(bar);
     row->setContentsMargins(4, 2, 4, 2);
@@ -3929,6 +4320,8 @@ class Interface {
         }, Qt::QueuedConnection);
       }).detach();
     });
+    if (automatic && !offline_)
+      QMetaObject::invokeMethod(load, "click", Qt::QueuedConnection);
     return bar;
   }
 
@@ -4083,6 +4476,18 @@ class Interface {
       return;
     }
     QString text = c->text->toPlainText();
+    if (queue && warn_subject_) {
+      bool none = false;
+      for (const QString &line : text.split('\n')) {
+        if (line.trimmed().isEmpty()) break;
+        if (line.startsWith("Subject:", Qt::CaseInsensitive))
+          none = line.mid(8).trimmed().isEmpty();
+      }
+      if (none && QMessageBox::question(&window_, "No Subject",
+                                        "Queue this message with no subject?") !=
+                      QMessageBox::Yes)
+        return;
+    }
     if (queue && c->kind != 3) {
       const QString choice = c->signature->currentText().toLower();
       const QString signature =
@@ -4293,6 +4698,18 @@ class Interface {
   QHash<int, qint64> last_check_;
   bool offline_ = false;
   bool immediate_ = false;
+  bool send_on_check_ = false, auto_images_ = false;
+  bool show_toolbar_ = true, show_status_ = true, large_buttons_ = true;
+  bool notify_ = true, alert_ = false, open_new_ = false, filter_report_ = true;
+  bool task_front_ = true;
+  bool warn_unread_ = true, warn_queued_ = true, warn_trash_ = true,
+       warn_subject_ = true, warn_quit_ = true;
+  QString message_font_;
+  QToolBar *main_bar_ = nullptr;
+  QList<QPair<QAction *, int>> tool_actions_;
+  QAction *send_now_action_ = nullptr, *queue_action_ = nullptr;
+  QList<QAction *> label_actions_;
+  CloseGuard *close_guard_ = nullptr;
   qint64 grace_ = 0;
   QLabel *offline_label_ = nullptr;
   QAction *offline_action_ = nullptr;
