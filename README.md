@@ -1,0 +1,75 @@
+# GrumpyDove
+
+A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt 6.
+
+Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP,
+sends with SMTP, keeps CardDAV address books, signs and encrypts with PGP,
+and shows HTML mail without scripts, remote images or remote styles.
+
+This is a beta: version 0.9.
+
+## Getting a package
+
+There are no ready-made packages: you build one on the machine that will
+use it, which takes a few minutes. A package fits the release it was built
+on, so build it on the same Debian or Fedora where you will install it.
+
+`make deb` and `make rpm` install what building needs with `apt` or `dnf`,
+asking for your password through `sudo`.
+
+### Debian (13 and later)
+
+```sh
+sudo apt install git make
+git clone https://git.keinpfusch.net/loweel/grumpydove.git
+cd grumpydove
+make deb
+sudo apt install ./bin/grumpydove_*.deb
+```
+
+### Fedora
+
+```sh
+sudo dnf install git make
+git clone https://git.keinpfusch.net/loweel/grumpydove.git
+cd grumpydove
+make rpm
+sudo dnf install ./bin/grumpydove-*.rpm
+```
+
+A package made once can be copied to other machines running the same
+release and installed there with the same last command.
+
+## Running
+
+Start GrumpyDove from the applications menu, or with `grumpydove` in a
+terminal.
+
+Account passwords are kept in a file encrypted to your own PGP key, the
+one for your own address, so you need it before adding an account. If you
+have none, make it with PGP > Generate Key Pair... or with:
+
+```sh
+gpg --full-generate-key
+```
+
+Mail lives in `~/Mail`, the log in `~/.local/state/GrumpyDove/grumpydove.log`.
+
+## Removing
+
+```sh
+sudo apt remove grumpydove      # Debian
+sudo dnf remove grumpydove      # Fedora
+```
+
+Your mail in `~/Mail` and your settings in `~/.local/share/GrumpyDove`
+stay where they are.
+
+## Licence
+
+GrumpyDove is licensed under the EUPL 1.2 (`LICENSE.md`), except:
+
+- `icons/`, the classic bitmaps from the released Eudora sources:
+  BSD 3-Clause, © Computer History Museum (`icons/LICENSE`);
+- `third_party/litehtml`: BSD 3-Clause, with gumbo under the Apache
+  License 2.0 (their `LICENSE` files).
