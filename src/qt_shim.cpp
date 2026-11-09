@@ -835,7 +835,9 @@ class Interface {
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
                          "GrumpyDove 0.9 beta\n\nA mail client in the manner of Eudora "
-                         "Pro for Windows, written in Ada and Qt.");
+                         "Pro for Windows, written in Ada and Qt.\n\n"
+                         "Author: Uriel Fanelli uriel@keinpfusch.net\n"
+                         "https://git.keinpfusch.net/loweel/grumpydove.git");
     });
   }
 
