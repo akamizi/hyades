@@ -4,6 +4,10 @@ JOBS ?= 0
 VERSION := 0.9~beta1
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
+# Root through sudo (sudo -s, sudo make): build as the user who asked, so
+# obj/ and bin/ stay theirs; root without sudo, as in a container, builds as root.
+AS_USER := $(shell [ "$$(id -u)" = 0 ] && [ -n "$$SUDO_USER" ] && [ "$$SUDO_USER" != root ] \
+	&& echo sudo -u $$SUDO_USER)
 DEPS := gnat gprbuild g++ make dpkg-dev binutils qt6-base-dev libetpan-dev \
 	libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev libxml2-dev libhunspell-dev
 RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
@@ -16,22 +20,24 @@ all:
 
 # What building needs, on Debian.
 deps:
-	$(SUDO) apt-get update
+	@command -v apt-get >/dev/null || { echo "ERR no apt-get here: make deb is for Debian and Ubuntu, make rpm for Fedora"; exit 1; }
+	$(SUDO) apt-get update || echo "WARN apt-get update failed for some repository: installing from the lists already here"
 	$(SUDO) apt-get install -y --no-install-recommends $(DEPS)
 
 # The package, for the Debian this runs on.
 deb: deps
-	$(MAKE) all
-	sh packaging/build-deb.sh $(VERSION)
+	$(AS_USER) $(MAKE) all
+	$(AS_USER) sh packaging/build-deb.sh $(VERSION)
 
 # What building needs, on Fedora.
 rpm-deps:
+	@command -v dnf >/dev/null || { echo "ERR no dnf here: make rpm is for Fedora, make deb for Debian and Ubuntu"; exit 1; }
 	$(SUDO) dnf install -y --setopt=install_weak_deps=False $(RPM_DEPS)
 
 # The package, for the Fedora this runs on.
 rpm: rpm-deps
-	$(MAKE) all
-	sh packaging/build-rpm.sh $(VERSION)
+	$(AS_USER) $(MAKE) all
+	$(AS_USER) sh packaging/build-rpm.sh $(VERSION)
 
 run: all
 	./bin/grumpydove
