@@ -57,6 +57,11 @@ gpg --full-generate-key
 
 Mail lives in `~/Mail`, the log in `~/.local/state/GrumpyDove/grumpydove.log`.
 
+File > Import copies the mail of Thunderbird, found by itself, or of mbox
+files, Maildirs and Eudora folders into new mailboxes under Local >
+Imported, and vCard files into the Address Book; the originals stay as
+they are.
+
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
 file); spelling needs a Hunspell dictionary, such as `hunspell-it` or

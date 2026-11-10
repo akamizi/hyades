@@ -807,6 +807,9 @@ class CloseGuard : public QObject {
 extern "C" int gd_fetch_https(const char *url, size_t limit, char **out,
                               size_t *out_length, char *why, size_t why_cap);
 extern "C" void gd_fetch_free(char *p);
+extern "C" void gd_import_start(const char *config, int len);
+extern "C" int gd_import_poll(char *buf, int cap, int *running);
+extern "C" void gd_import_cancel(void);
 
 class Interface {
  public:
@@ -1059,6 +1062,7 @@ class Interface {
     file->addSeparator();
     add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
+    add(file, "&Import...", {}, [this] { importDialog(); });
     add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
     file->addSeparator();
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
@@ -2505,6 +2509,246 @@ class Interface {
   void fill(QTableWidget *widget, int row, const QStringList &cells) {
     for (int column = 0; column < cells.size(); ++column)
       widget->setItem(row, column, new QTableWidgetItem(cells[column]));
+  }
+
+  // ------- File > Import: other programs' mail, copied into new mailboxes
+  // under Local > Imported; vCards into the Address Book. Sources only read.
+
+  struct ImportSource {
+    QString label, kind, path, dest;
+    bool checked;
+  };
+
+  static QList<ImportSource> thunderbirdSources() {
+    QList<ImportSource> found;
+    const QString home = QDir::homePath();
+    QList<QPair<QString, QString>> profiles;  // name, directory
+    for (const QString &root : {home + "/.thunderbird",
+                                home + "/snap/thunderbird/common/.thunderbird",
+                                home + "/.var/app/org.mozilla.Thunderbird/.thunderbird"}) {
+      const QString ini = root + "/profiles.ini";
+      if (!QFileInfo::exists(ini)) continue;
+      QSettings s(ini, QSettings::IniFormat);
+      for (const QString &group : s.childGroups()) {
+        if (!group.startsWith("Profile")) continue;
+        s.beginGroup(group);
+        const QString name = s.value("Name").toString();
+        QString path = s.value("Path").toString();
+        if (s.value("IsRelative", 1).toInt() == 1) path = root + "/" + path;
+        s.endGroup();
+        if (QFileInfo(path).isDir()) profiles << qMakePair(name, path);
+      }
+    }
+    for (const auto &profile : profiles) {
+      const QString top = profiles.size() > 1 ? "Imported/Thunderbird " + profile.first
+                                              : QString("Imported/Thunderbird");
+      for (const QString &where : {QString("Mail"), QString("ImapMail")}) {
+        const QDir dir(profile.second + "/" + where);
+        for (const QString &account :
+             dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+          if (account == "smart mailboxes") continue;  // views, no mail
+          const bool imap = where == "ImapMail";
+          found << ImportSource{
+              QString("Thunderbird %1: %2%3")
+                  .arg(profile.first, account, imap ? ", a copy of an IMAP server" : ""),
+              "T", dir.filePath(account), top + "/" + account, !imap};
+        }
+      }
+    }
+    return found;
+  }
+
+  void importDialog() {
+    if (import_timer_ && import_timer_->isActive()) {
+      if (QMessageBox::question(&window_, "Import",
+                                "An import is running. Stop it?\n\nWhat it has "
+                                "copied so far stays under Local > Imported.") ==
+          QMessageBox::Yes) {
+        gd_import_cancel();
+        logf("import: stopped by the user");
+      }
+      return;
+    }
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Import Mail and Addresses");
+    dialog.resize(620, 380);
+    auto *v = new QVBoxLayout(&dialog);
+    v->addWidget(new QLabel(
+        "Copied into new mailboxes under Local > Imported; the originals stay as they are."));
+    auto *list = new QListWidget;
+    QList<ImportSource> sources = thunderbirdSources();
+    const auto show = [list](const ImportSource &s, int index) {
+      auto *item = new QListWidgetItem(s.label, list);
+      item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+      item->setCheckState(s.checked ? Qt::Checked : Qt::Unchecked);
+      item->setData(Qt::UserRole, index);
+    };
+    for (int i = 0; i < sources.size(); ++i) show(sources[i], i);
+    if (sources.isEmpty()) {
+      auto *none = new QListWidgetItem("No other mail program found here", list);
+      none->setFlags(Qt::NoItemFlags);
+      none->setData(Qt::UserRole, -1);
+    }
+    v->addWidget(list);
+    v->addWidget(new QLabel("Advanced: pick the files yourself"));
+    auto *row = new QHBoxLayout;
+    auto *mbox = new QPushButton("Mbox Files...");
+    auto *maildir = new QPushButton("Maildir...");
+    auto *eudora = new QPushButton("Eudora Folder...");
+    auto *vcard = new QPushButton("vCard Files...");
+    for (QPushButton *b : {mbox, maildir, eudora, vcard}) row->addWidget(b);
+    row->addStretch();
+    v->addLayout(row);
+    const auto added = [&](const ImportSource &s) {
+      sources << s;
+      show(s, sources.size() - 1);
+    };
+    QObject::connect(mbox, &QPushButton::clicked, &dialog, [&] {
+      for (const QString &path : QFileDialog::getOpenFileNames(&dialog, "Mbox Files"))
+        added({"Mbox: " + path, "M", path, "Imported/" + QFileInfo(path).completeBaseName(),
+               true});
+    });
+    QObject::connect(maildir, &QPushButton::clicked, &dialog, [&] {
+      const QString path = QFileDialog::getExistingDirectory(&dialog, "Maildir");
+      if (!path.isEmpty())
+        added({"Maildir: " + path, "D", path, "Imported/" + QFileInfo(path).fileName(), true});
+    });
+    QObject::connect(eudora, &QPushButton::clicked, &dialog, [&] {
+      const QString path = QFileDialog::getExistingDirectory(&dialog, "Eudora Mail Folder");
+      if (!path.isEmpty()) added({"Eudora: " + path, "E", path, "Imported/Eudora", true});
+    });
+    QObject::connect(vcard, &QPushButton::clicked, &dialog, [&] {
+      for (const QString &path : QFileDialog::getOpenFileNames(
+               &dialog, "vCard Files", QString(), "vCard (*.vcf *.vcard);;All files (*)"))
+        added({"Address Book: " + path, "V", path, "", true});
+    });
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Import");
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    v->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted) return;
+
+    QByteArray config;
+    int jobs = 0, cards = 0;
+    for (int i = 0; i < list->count(); ++i) {
+      const QListWidgetItem *item = list->item(i);
+      const int index = item->data(Qt::UserRole).toInt();
+      if (index < 0 || item->checkState() != Qt::Checked) continue;
+      const ImportSource &s = sources[index];
+      if (s.kind == "V") {
+        cards += importCards(s.path);
+        continue;
+      }
+      config += (s.kind + '\t' + s.path + '\t' + s.dest + '\n').toUtf8();
+      ++jobs;
+    }
+    if (cards > 0) {
+      saveBook();
+      refreshBook();
+      say(QString("Address Book: %1 addresses imported").arg(cards));
+    }
+    if (jobs == 0) return;
+    import_count_ = import_skipped_ = import_problems_ = 0;
+    importState(QString("Started, %1 sources").arg(jobs));
+    if (task_front_) openTasks();
+    gd_import_start(config.constData(), config.size());
+    if (!import_timer_) {
+      import_timer_ = new QTimer(&window_);
+      QObject::connect(import_timer_, &QTimer::timeout, &window_, [this] { pollImport(); });
+    }
+    import_timer_->start(300);
+  }
+
+  // The Import line of Task Status, there again if the list was cleared.
+  void importState(const QString &state) {
+    for (Task &t : tasks_)
+      if (t.id == -2) {
+        t.state = state;
+        refreshTasks();
+        return;
+      }
+    tasks_ << Task{-2, "Import", "Local > Imported", state};
+    refreshTasks();
+  }
+
+  void pollImport() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = gd_import_poll(buffer.data(), buffer.size(), &running);
+    QString now;
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      const QList<QByteArray> cells = line.split('\t');
+      if (line.isEmpty()) continue;
+      if (line[0] == '#' && cells.size() > 2) {
+        now = QString("%1 messages, in %2").arg(import_count_ + cells[1].toInt())
+                  .arg(QString::fromUtf8(cells[2]));
+      } else if (line[0] == '+' && cells.size() > 2) {
+        logf("import: %s, %s messages", cells[1].constData(), cells[2].constData());
+      } else if (line[0] == '!') {
+        ++import_problems_;
+      } else if (line[0] == '=' && cells.size() > 2) {
+        import_count_ += cells[1].toInt();
+        import_skipped_ += cells[2].toInt();
+        now = QString("%1 messages").arg(import_count_);
+      }
+    }
+    if (!now.isEmpty()) importState(now);
+    if (running) return;
+    import_timer_->stop();
+    QString done = QString("Done: %1 messages").arg(import_count_);
+    if (import_skipped_ > 0) done += QString(", %1 skipped").arg(import_skipped_);
+    if (import_problems_ > 0) done += QString(", %1 problems in the log").arg(import_problems_);
+    importState(done);
+    say("Import " + done.left(1).toLower() + done.mid(1));
+    rereadFolders(true);
+  }
+
+  // The names and addresses of a vCard file into the Address Book, an
+  // address already there left alone. Returns how many were added.
+  int importCards(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+      say("Cannot read " + path);
+      return 0;
+    }
+    QStringList lines;
+    for (QByteArray raw : file.readAll().split('\n')) {
+      if (raw.endsWith('\r')) raw.chop(1);
+      if ((raw.startsWith(' ') || raw.startsWith('\t')) && !lines.isEmpty())
+        lines.last() += QString::fromUtf8(raw.mid(1));  // folded
+      else
+        lines << QString::fromUtf8(raw);
+    }
+    QSet<QString> known;
+    for (const Contact &c : contacts_) known << c.address.toLower();
+    int added = 0;
+    QString name;
+    QStringList addresses;
+    for (const QString &line : lines) {
+      const int colon = line.indexOf(':');
+      const QString key = colon < 0 ? line.toUpper() : line.left(colon).toUpper();
+      const QString value = colon < 0 ? QString() : line.mid(colon + 1).trimmed();
+      const QString field = key.section(';', 0, 0).section('.', -1);
+      if (key == "BEGIN" && value.compare("VCARD", Qt::CaseInsensitive) == 0) {
+        name.clear();
+        addresses.clear();
+      } else if (field == "FN") {
+        name = value;
+        name.replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\");
+      } else if (field == "EMAIL" && value.contains('@')) {
+        addresses << value;
+      } else if (key == "END" && value.compare("VCARD", Qt::CaseInsensitive) == 0) {
+        for (const QString &a : addresses) {
+          if (known.contains(a.toLower())) continue;
+          known << a.toLower();
+          contacts_ << Contact{name.isEmpty() ? a : name, a, "", false};
+          ++added;
+        }
+      }
+    }
+    logf("import: %d addresses from %s", added, qPrintable(path));
+    return added;
   }
 
   void refreshBook() {
@@ -6054,6 +6298,8 @@ class Interface {
   };
   QList<RemoteContact> remote_;
   QTimer *book_timer_ = nullptr;
+  QTimer *import_timer_ = nullptr;
+  int import_count_ = 0, import_skipped_ = 0, import_problems_ = 0;
   QList<int> send_only_;
   QString as_from_;
   QList<Batch> batches_;
