@@ -18,7 +18,9 @@ std::string pgp_import(const std::string &data, std::string *fingerprint);
 std::string pgp_export(const std::string &fingerprint, std::string *armored);
 std::string pgp_generate(const std::string &user_id);
 /* WKD and whatever the user's gpg is configured to try. Network. */
-std::string pgp_locate(const std::string &email, std::string *fingerprint);
+/* Keyserver: "" for gpg's own choice, else an hkps:// address tried after WKD. */
+std::string pgp_locate(const std::string &email, std::string *fingerprint,
+                       const std::string &keyserver = "");
 /* Secret material only with allow_secret, and gpg-agent then asks too. */
 std::string pgp_delete(const std::string &fingerprint, bool allow_secret);
 bool pgp_key_names(const std::string &fingerprint, const std::string &email);

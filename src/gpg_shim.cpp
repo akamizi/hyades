@@ -471,10 +471,17 @@ std::string pgp_generate(const std::string &user_id) {
   return error ? message(error) : "";
 }
 
-std::string pgp_locate(const std::string &email, std::string *fingerprint) {
+std::string pgp_locate(const std::string &email, std::string *fingerprint,
+                       const std::string &keyserver) {
   Context c;
   if (c.error) return message(c.error);
   gpgme_set_keylist_mode(c.ctx, GPGME_KEYLIST_MODE_LOCATE);
+  if (!keyserver.empty()) {
+    // For this lookup only: the keyring, the sender's domain, then the server.
+    const std::string order = "clear,local,wkd," + keyserver;
+    const gpgme_error_t flag = gpgme_set_ctx_flag(c.ctx, "auto-key-locate", order.c_str());
+    if (flag) return message(flag);
+  }
   gpgme_key_t key = nullptr;
   gpgme_error_t error = gpgme_op_keylist_start(c.ctx, email.c_str(), 0);
   if (!error) error = gpgme_op_keylist_next(c.ctx, &key);

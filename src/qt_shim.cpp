@@ -1381,6 +1381,7 @@ class Interface {
     sign_default_ = o.value("pgp/sign", false).toBool();
     encrypt_self_ = o.value("pgp/self", true).toBool();
     signer_ = o.value("pgp/signer", "").toString();
+    keyserver_ = o.value("pgp/keyserver", "").toString();
     spelling.dictionary = o.value("spell/dictionary", "").toString();
     spelling.capitalized = o.value("spell/capitalized", false).toBool();
     spelling.all_caps = o.value("spell/allcaps", true).toBool();
@@ -1742,6 +1743,14 @@ class Interface {
       if (at > 0) pg_signer->setCurrentIndex(at);
     }
     f->addRow("Sign as:", pg_signer);
+    auto *pg_server = new QComboBox;
+    pg_server->setEditable(true);
+    pg_server->addItem("");
+    pg_server->addItem("hkps://keys.openpgp.org");
+    pg_server->addItem("hkps://keyserver.ubuntu.com");
+    pg_server->setCurrentText(keyserver_);
+    pg_server->lineEdit()->setPlaceholderText("none: the sender's own domain (WKD) only");
+    f->addRow("Key server, for Look Up Sender's Key Online:", pg_server);
     f->addRow(new QLabel("Received S/MIME messages are read either way, if gpgsm is installed."));
 
     f = page("Labels", "Click a number to change its colour.");
@@ -1896,6 +1905,17 @@ class Interface {
     keep("pgp/self", pg_self, encrypt_self_);
     signer_ = pg_signer->currentData().toString();
     o.setValue("pgp/signer", signer_);
+    {
+      const QString server = pg_server->currentText().trimmed();
+      // hkps only, and one address: a comma would add other ways to look.
+      if (server.isEmpty() || (server.startsWith("hkps://") && server.size() > 7 &&
+                               !server.contains(',') && !server.contains(' '))) {
+        keyserver_ = server;
+        o.setValue("pgp/keyserver", keyserver_);
+      } else {
+        say("Key server not changed: it must be one hkps:// address");
+      }
+    }
     o.setValue("spell/dictionary", sp_dict->currentIndex() == 0 ? QString() : sp_dict->currentText());
     o.setValue("spell/capitalized", sp_cap->isChecked());
     o.setValue("spell/allcaps", sp_caps->isChecked());
@@ -3347,20 +3367,47 @@ class Interface {
       return;
     }
     const QString address = who[1];
+    const QString name = who[0];
     std::string fingerprint, error;
     if (online) {
-      say("Looking up the key of " + address);
-      QApplication::processEvents();
-      error = pgp_locate(address.toStdString(), &fingerprint);
-    } else {
-      QByteArray buffer(1 << 22, Qt::Uninitialized);
-      const int size = cb_.key_of(folder, id, buffer.data(), buffer.size());
-      if (size == 0) {
-        say("This message carries no key: try Look Up Sender's Key Online");
+      // The network may take its time: in a thread of its own, the window
+      // stays usable and the answer comes back to it.
+      if (looking_up_.contains(address.toLower())) {
+        say("Still looking up the key of " + address);
         return;
       }
-      error = pgp_import(std::string(buffer.constData(), size), &fingerprint);
+      looking_up_ << address.toLower();
+      say("Looking up the key of " + address +
+          (keyserver_.isEmpty() ? QString() : " at " + keyserver_) + "...");
+      auto guard = alive_;
+      const std::string server = keyserver_.toStdString();
+      std::thread([this, name, address, guard, server] {
+        std::string found;
+        const std::string why = pgp_locate(address.toStdString(), &found, server);
+        std::lock_guard<std::mutex> lock(guard->mutex);
+        if (!guard->open) return;
+        QMetaObject::invokeMethod(
+            &window_,
+            [this, name, address, found, why] {
+              looking_up_.remove(address.toLower());
+              keyFound(name, address, found, why);
+            },
+            Qt::QueuedConnection);
+      }).detach();
+      return;
     }
+    QByteArray buffer(1 << 22, Qt::Uninitialized);
+    const int size = cb_.key_of(folder, id, buffer.data(), buffer.size());
+    if (size == 0) {
+      say("This message carries no key: try Look Up Sender's Key Online");
+      return;
+    }
+    error = pgp_import(std::string(buffer.constData(), size), &fingerprint);
+    keyFound(name, address, fingerprint, error);
+  }
+
+  void keyFound(const QString &name, const QString &address,
+                const std::string &fingerprint, const std::string &error) {
     if (!error.empty()) {
       logf("ERR key of %s: %s", qPrintable(address), error.c_str());
       say("No key: " + QString::fromStdString(error));
@@ -3377,7 +3424,7 @@ class Interface {
       refreshKeys();
       return;
     }
-    record(who[0], address, QString::fromStdString(fingerprint));
+    record(name, address, QString::fromStdString(fingerprint));
     refreshKeys();
   }
 
@@ -6284,6 +6331,7 @@ class Interface {
   bool smime_ = false, encrypt_default_ = false, sign_default_ = false,
        encrypt_self_ = true;
   QString signer_;  // a fingerprint, or empty for the key of one's address
+  QString keyserver_;  // hkps://..., or empty for WKD and gpg's own choice
   qint64 grace_ = 0;
   QLabel *offline_label_ = nullptr;
   QAction *offline_action_ = nullptr;
@@ -6299,6 +6347,7 @@ class Interface {
   QList<RemoteContact> remote_;
   QTimer *book_timer_ = nullptr;
   QTimer *import_timer_ = nullptr;
+  QSet<QString> looking_up_;  // addresses whose key is being looked up online
   int import_count_ = 0, import_skipped_ = 0, import_problems_ = 0;
   QList<int> send_only_;
   QString as_from_;
