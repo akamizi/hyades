@@ -5,9 +5,9 @@ VERSION := 0.9~beta1
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 DEPS := gnat gprbuild g++ make dpkg-dev binutils qt6-base-dev libetpan-dev \
-	libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev libxml2-dev
+	libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev libxml2-dev libhunspell-dev
 RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
-	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel
+	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel
 
 .PHONY: all run clean desktop deps deb rpm-deps rpm
 

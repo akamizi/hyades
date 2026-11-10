@@ -6,6 +6,7 @@
 #include "qt_shim.h"
 
 #include <QtDBus>
+#include <hunspell.h>
 #include <QtPrintSupport>
 #include <QtWidgets>
 
@@ -266,6 +267,177 @@ QString shownDate(const QString &header) {
   out.replace("%4", zone);
   return out.simplified();
 }
+
+// ------- Options > Spell Checking, with Hunspell and the system's dictionaries
+
+struct SpellOptions {
+  QString dictionary;  // e.g. it_IT; empty: the locale's, else en_US
+  bool capitalized = false, all_caps = true, numbers = true, mixed = true;
+  bool doubled = true, suggest = true, automatic = true, original = true,
+       warn = false;
+};
+SpellOptions spelling;
+
+QStringList dictionaryDirs() {
+  return {"/usr/share/hunspell", "/usr/share/myspell", "/usr/share/myspell/dicts"};
+}
+
+QStringList dictionaries() {
+  QStringList names;
+  for (const QString &dir : dictionaryDirs())
+    for (const QString &file : QDir(dir).entryList({"*.dic"}, QDir::Files))
+      if (QFile::exists(dir + "/" + file.chopped(4) + ".aff")) names << file.chopped(4);
+  names.removeDuplicates();
+  names.sort();
+  return names;
+}
+
+class Speller {
+ public:
+  ~Speller() { close(); }
+
+  // The dictionary of the options, opened once; false if there is none.
+  bool ready() {
+    QString want = spelling.dictionary;
+    const QStringList have = dictionaries();
+    if (want.isEmpty() || !have.contains(want))
+      want = have.contains(QLocale().name()) ? QLocale().name()
+             : have.contains("en_US")        ? QString("en_US")
+             : have.isEmpty()                ? QString()
+                                             : have.first();
+    if (want.isEmpty()) return false;
+    if (handle_ && want == open_) return true;
+    close();
+    for (const QString &dir : dictionaryDirs()) {
+      const QString base = dir + "/" + want;
+      if (!QFile::exists(base + ".dic")) continue;
+      handle_ = Hunspell_create(QFile::encodeName(base + ".aff").constData(),
+                                QFile::encodeName(base + ".dic").constData());
+      break;
+    }
+    if (!handle_) {
+      logf("ERR spelling: cannot open the dictionary %s", qPrintable(want));
+      return false;
+    }
+    open_ = want;
+    utf8_ = QByteArray(Hunspell_get_dic_encoding(handle_)).toUpper() == "UTF-8";
+    for (const QString &word : personal()) Hunspell_add(handle_, encode(word).constData());
+    logf("spelling: dictionary %s", qPrintable(want));
+    return true;
+  }
+
+  // A word the options leave out, or one the dictionary knows.
+  bool fine(const QString &word) {
+    if (word.size() < 2 || ignored_.contains(word)) return true;
+    bool upper = false, lower = false, digit = false;
+    for (const QChar ch : word) {
+      if (ch.isDigit()) digit = true;
+      else if (ch.isUpper()) upper = true;
+      else if (ch.isLower()) lower = true;
+    }
+    if (digit && spelling.numbers) return true;
+    if (upper && !lower && spelling.all_caps) return true;
+    if (word[0].isUpper() && spelling.capitalized) return true;
+    bool inner_upper = false;
+    for (int i = 1; i < word.size(); ++i)
+      if (word[i].isUpper()) inner_upper = true;
+    if (inner_upper && lower && spelling.mixed) return true;
+    if (!ready()) return true;
+    return Hunspell_spell(handle_, encode(word).constData()) != 0;
+  }
+
+  QStringList suggestions(const QString &word) {
+    QStringList found;
+    if (!spelling.suggest || !ready()) return found;
+    char **list = nullptr;
+    const int n = Hunspell_suggest(handle_, &list, encode(word).constData());
+    for (int i = 0; i < n; ++i)
+      found << (utf8_ ? QString::fromUtf8(list[i]) : QString::fromLatin1(list[i]));
+    if (list) Hunspell_free_list(handle_, &list, n);
+    return found;
+  }
+
+  void ignore(const QString &word) { ignored_ << word; }
+
+  // Add: in the personal list for good, ~/.local/share/GrumpyDove/words.
+  void add(const QString &word) {
+    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/words");
+    QDir().mkpath(QFileInfo(file).path());
+    if (file.open(QIODevice::Append)) file.write((word + '\n').toUtf8());
+    if (ready()) Hunspell_add(handle_, encode(word).constData());
+  }
+
+  void reopen() { close(); }
+
+ private:
+  QStringList personal() const {
+    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/words");
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts);
+  }
+
+  QByteArray encode(const QString &word) const {
+    return utf8_ ? word.toUtf8() : word.toLatin1();
+  }
+
+  void close() {
+    if (handle_) Hunspell_destroy(handle_);
+    handle_ = nullptr;
+    open_.clear();
+  }
+
+  Hunhandle *handle_ = nullptr;
+  QString open_;
+  bool utf8_ = true;
+  QSet<QString> ignored_;  // Ignore All, while the program runs
+};
+Speller speller;
+
+// The words of a line, with where each starts.
+QList<QPair<int, QString>> wordsOf(const QString &line) {
+  static const QRegularExpression word("[\\p{L}\\p{M}\\p{Nd}]+(?:['\u2019][\\p{L}\\p{M}]+)*");
+  QList<QPair<int, QString>> found;
+  for (auto it = word.globalMatch(line); it.hasNext();) {
+    const auto m = it.next();
+    found << qMakePair(int(m.capturedStart()), m.captured());
+  }
+  return found;
+}
+
+// Where the misspelled words of a body line are: start, length.
+QList<QPair<int, int>> misspelled(const QString &line) {
+  QList<QPair<int, int>> bad;
+  if (spelling.original && line.startsWith('>')) return bad;
+  const auto words = wordsOf(line);
+  for (int i = 0; i < words.size(); ++i) {
+    const QString &w = words[i].second;
+    if (spelling.doubled && i > 0 && !w[0].isDigit() &&
+        w.compare(words[i - 1].second, Qt::CaseInsensitive) == 0) {
+      bad << qMakePair(words[i].first, int(w.size()));
+      continue;
+    }
+    if (!speller.fine(w)) bad << qMakePair(words[i].first, int(w.size()));
+  }
+  return bad;
+}
+
+// Checking as you type: the body's misspelled words underlined, the
+// header lines above the first empty one left alone.
+class SpellHighlighter : public QSyntaxHighlighter {
+ public:
+  using QSyntaxHighlighter::QSyntaxHighlighter;
+
+ protected:
+  void highlightBlock(const QString &text) override {
+    const bool body = previousBlockState() == 1;
+    setCurrentBlockState(body || text.trimmed().isEmpty() ? 1 : 0);
+    if (!body || !spelling.automatic) return;
+    QTextCharFormat wrong;
+    wrong.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+    wrong.setUnderlineColor(Qt::red);
+    for (const auto &w : misspelled(text)) setFormat(w.first, w.second, wrong);
+  }
+};
 
 // The seven labels: their names and colours, from Options > Labels.
 QStringList label_names;
@@ -891,6 +1063,7 @@ class Interface {
         [this] { openFind(); });
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
+    add(edit, "Check Spe&lling", Qt::CTRL | Qt::Key_6, [this] { checkSpelling(); });
     QMenu *sort = edit->addMenu("S&ort");
     const QList<QPair<QString, int>> sorts = {
         {"by &Status", Status},     {"by &Priority", Priority},
@@ -1183,6 +1356,16 @@ class Interface {
     complete_delay_ = o.value("complete/delay", 300).toInt();
     history_max_ = o.value("complete/max", 200).toInt();
     loadDateDisplay();
+    spelling.dictionary = o.value("spell/dictionary", "").toString();
+    spelling.capitalized = o.value("spell/capitalized", false).toBool();
+    spelling.all_caps = o.value("spell/allcaps", true).toBool();
+    spelling.numbers = o.value("spell/numbers", true).toBool();
+    spelling.mixed = o.value("spell/mixed", true).toBool();
+    spelling.doubled = o.value("spell/doubled", true).toBool();
+    spelling.suggest = o.value("spell/suggest", true).toBool();
+    spelling.automatic = o.value("spell/automatic", true).toBool();
+    spelling.original = o.value("spell/original", true).toBool();
+    spelling.warn = o.value("spell/warn", false).toBool();
     loadLabels();
   }
 
@@ -1430,6 +1613,30 @@ class Interface {
     QCheckBox *b_drag = check(f, "Allow drag and drop transfers", drag_transfer_);
     QCheckBox *b_select = check(f, "Allow drag-select of messages", drag_select_);
 
+    f = page("Spell Checking", "Hunspell, with the dictionaries installed on this system.");
+    auto *sp_dict = new QComboBox;
+    sp_dict->addItem("(the system's language)");
+    sp_dict->addItems(dictionaries());
+    if (!spelling.dictionary.isEmpty()) sp_dict->setCurrentText(spelling.dictionary);
+    f->addRow("Dictionary:", sp_dict);
+    QCheckBox *sp_cap = check(f, "Ignore capitalized words", spelling.capitalized);
+    QCheckBox *sp_caps = check(f, "Ignore words with all capitals", spelling.all_caps);
+    QCheckBox *sp_num = check(f, "Ignore words with numbers", spelling.numbers);
+    QCheckBox *sp_mixed = check(f, "Ignore words with mixed case", spelling.mixed);
+    QCheckBox *sp_double = check(f, "Report doubled words", spelling.doubled);
+    QCheckBox *sp_suggest = check(f, "Suggest words", spelling.suggest);
+    auto *sp_auto = new QRadioButton("Automatically as you type");
+    auto *sp_asked = new QRadioButton("Only when requested");
+    (spelling.automatic ? sp_auto : sp_asked)->setChecked(true);
+    auto *sp_when = new QButtonGroup(&dialog);
+    sp_when->addButton(sp_auto);
+    sp_when->addButton(sp_asked);
+    f->addRow("Check spelling:", sp_auto);
+    f->addRow("", sp_asked);
+    QCheckBox *sp_orig = check(f, "Ignore original text", spelling.original);
+    QCheckBox *sp_warn =
+        check(f, "Warn me when sending/queueing message with misspellings", spelling.warn);
+
     f = page("Auto-Completion", "Names offered on the To, Cc and Bcc lines.");
     QCheckBox *ac_history = check(f, "History File", complete_history_);
     QCheckBox *ac_book = check(f, "Address Book", complete_book_);
@@ -1624,6 +1831,28 @@ class Interface {
     o.setValue("date/hoursold", d_hours_old->value());
     o.setValue("date/hoursancient", d_hours_ancient->value());
     loadDateDisplay();
+    o.setValue("spell/dictionary", sp_dict->currentIndex() == 0 ? QString() : sp_dict->currentText());
+    o.setValue("spell/capitalized", sp_cap->isChecked());
+    o.setValue("spell/allcaps", sp_caps->isChecked());
+    o.setValue("spell/numbers", sp_num->isChecked());
+    o.setValue("spell/mixed", sp_mixed->isChecked());
+    o.setValue("spell/doubled", sp_double->isChecked());
+    o.setValue("spell/suggest", sp_suggest->isChecked());
+    o.setValue("spell/automatic", sp_auto->isChecked());
+    o.setValue("spell/original", sp_orig->isChecked());
+    o.setValue("spell/warn", sp_warn->isChecked());
+    spelling.dictionary = sp_dict->currentIndex() == 0 ? QString() : sp_dict->currentText();
+    spelling.capitalized = sp_cap->isChecked();
+    spelling.all_caps = sp_caps->isChecked();
+    spelling.numbers = sp_num->isChecked();
+    spelling.mixed = sp_mixed->isChecked();
+    spelling.doubled = sp_double->isChecked();
+    spelling.suggest = sp_suggest->isChecked();
+    spelling.automatic = sp_auto->isChecked();
+    spelling.original = sp_orig->isChecked();
+    spelling.warn = sp_warn->isChecked();
+    speller.reopen();
+    rehighlightAll();
     // Only a font the user chose: the box may not be able to show the default.
     if (family->currentFont().family() != shown_family || size->value() != shown_size) {
       QFont font = family->currentFont();
@@ -5005,6 +5234,16 @@ class Interface {
                       QMessageBox::Yes)
         return;
     }
+    if (queue && spelling.warn && c->kind != 3) {
+      int wrong = 0;
+      for (const QString &line : text.section("\n\n", 1).split('\n'))
+        wrong += int(misspelled(line).size());
+      if (wrong > 0 &&
+          QMessageBox::question(&window_, "Spelling",
+                                QString("%1 words may be misspelled. Queue it anyway?")
+                                    .arg(wrong)) != QMessageBox::Yes)
+        return;
+    }
     if (queue && c->kind != 3) {
       const QString signature = signatureText(c->signature->currentText());
       // Already on the sheet (Show signature while composing), wherever the
@@ -5347,6 +5586,102 @@ class Interface {
     logf("empty trash: %d saved attachments removed", removed);
   }
 
+  // Edit > Check Spelling: word by word through the body, from the top.
+  void checkSpelling() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Check Spelling works on a message being written");
+      return;
+    }
+    if (!speller.ready()) {
+      say("No dictionary: install a hunspell dictionary, such as hunspell-en-us");
+      return;
+    }
+    QPlainTextEdit *text = c->text;
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Check Spelling");
+    auto *form = new QFormLayout(&dialog);
+    auto *word = new QLabel;
+    auto *change = new QLineEdit;
+    auto *list = new QListWidget;
+    form->addRow("Not in dictionary:", word);
+    form->addRow("Change to:", change);
+    form->addRow("Suggestions:", list);
+    auto *buttons = new QDialogButtonBox;
+    QPushButton *replace = buttons->addButton("Replace", QDialogButtonBox::ActionRole);
+    QPushButton *skip = buttons->addButton("Ignore", QDialogButtonBox::ActionRole);
+    QPushButton *skip_all = buttons->addButton("Ignore All", QDialogButtonBox::ActionRole);
+    QPushButton *learn = buttons->addButton("Add", QDialogButtonBox::ActionRole);
+    buttons->addButton(QDialogButtonBox::Close);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QObject::connect(list, &QListWidget::currentTextChanged, change, &QLineEdit::setText);
+    int block_at = -1, from = 0;
+    // The next misspelled word after the block and column reached, selected.
+    const auto next = [&]() -> bool {
+      bool body = false;
+      for (QTextBlock block = text->document()->begin(); block.isValid();
+           block = block.next()) {
+        if (!body) {
+          if (block.text().trimmed().isEmpty()) body = true;
+          continue;
+        }
+        if (block.blockNumber() < block_at) continue;
+        for (const auto &bad : misspelled(block.text())) {
+          if (block.blockNumber() == block_at && bad.first < from) continue;
+          QTextCursor cursor(block);
+          cursor.setPosition(block.position() + bad.first);
+          cursor.setPosition(block.position() + bad.first + bad.second,
+                             QTextCursor::KeepAnchor);
+          text->setTextCursor(cursor);
+          text->ensureCursorVisible();
+          block_at = block.blockNumber();
+          from = bad.first + bad.second;
+          const QString w = cursor.selectedText();
+          word->setText("<b>" + w.toHtmlEscaped() + "</b>");
+          list->clear();
+          list->addItems(speller.suggestions(w));
+          change->setText(list->count() > 0 ? list->item(0)->text() : w);
+          return true;
+        }
+      }
+      return false;
+    };
+    const auto go_on = [&] {
+      if (!next()) {
+        dialog.accept();
+        say("Spelling checked");
+      }
+    };
+    QObject::connect(replace, &QPushButton::clicked, &dialog, [&] {
+      QTextCursor cursor = text->textCursor();
+      const int grew = int(change->text().size() - cursor.selectedText().size());
+      cursor.insertText(change->text());
+      from += grew;
+      go_on();
+    });
+    QObject::connect(skip, &QPushButton::clicked, &dialog, [&] { go_on(); });
+    QObject::connect(skip_all, &QPushButton::clicked, &dialog, [&] {
+      speller.ignore(text->textCursor().selectedText());
+      go_on();
+    });
+    QObject::connect(learn, &QPushButton::clicked, &dialog, [&] {
+      speller.add(text->textCursor().selectedText());
+      go_on();
+    });
+    if (!next()) {
+      say("No misspellings found");
+      return;
+    }
+    dialog.exec();
+    rehighlightAll();
+  }
+
+  void rehighlightAll() {
+    for (const auto &entry : composers_)
+      if (auto *h = entry.text->document()->findChild<QSyntaxHighlighter *>()) h->rehighlight();
+  }
+
   QString signatureText(const QString &choice) const {
     const QString name = choice.toLower();
     return name == "none" ? QString() : fileText(dataPath("signature-" + name));
@@ -5518,6 +5853,7 @@ class Interface {
               text);
     sub->resize(windowSize());
     addCompletion(text);
+    new SpellHighlighter(text->document());
     composers_[sub] = Composer{kind, origin_folder, origin_id, draft,
                                text, encrypt, sign, signature, priority_box, encoding};
     QObject::connect(sub, &QObject::destroyed, &window_,

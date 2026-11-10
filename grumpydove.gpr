@@ -19,6 +19,7 @@ project Grumpydove is
          "-I" & Qt_Include & "/QtWidgets",
          "-I" & Qt_Include & "/QtPrintSupport",
          "-I" & Qt_Include & "/QtDBus",
+         "-I/usr/include/hunspell",
          "-I" & Project'Project_Dir & "third_party/litehtml/include",
          "-I" & Project'Project_Dir & "third_party/litehtml/include/litehtml",
          "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include",
@@ -37,7 +38,7 @@ project Grumpydove is
    package Linker is
       for Default_Switches ("Ada") use
         ("-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6DBus", "-lQt6Core",
-         "-lstdc++",
+         "-lhunspell-1.7", "-lstdc++",
          External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls", "-lxml2");
    end Linker;
 
