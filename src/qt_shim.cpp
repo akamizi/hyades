@@ -6049,7 +6049,12 @@ class Interface {
       if (completer->completionCount() == 0) return;
       // Not "just list": the first match that begins so is filled in, the
       // rest selected, so that typing on replaces it.
-      if (!list_only_) {
+      // What is written is already a whole candidate, a nickname say: left
+      // as it is.
+      bool whole = false;
+      for (const QString &one : model->stringList())
+        if (one.compare(token, Qt::CaseInsensitive) == 0) whole = true;
+      if (!list_only_ && !whole) {
         const QString first = completer->currentCompletion();
         if (first.startsWith(token, Qt::CaseInsensitive) && first.size() > token.size()) {
           *busy = true;
@@ -6071,7 +6076,10 @@ class Interface {
         completer->complete(place);
       }
     });
-    QObject::connect(text, &QPlainTextEdit::textChanged, text, [this, text, timer, busy] {
+    // Only what is typed or pasted: the spelling highlighter's colouring
+    // changes the document too, with as many characters added as removed.
+    QObject::connect(text->document(), &QTextDocument::contentsChange, text,
+                     [this, text, timer, busy](int, int removed, int added) {
       if (*busy) return;
       if (!complete_history_ && !complete_book_) return;
       QString token;
@@ -6502,6 +6510,10 @@ class Interface {
     int id;
     QPlainTextEdit *text;
   };
+      if (added <= removed) {
+        timer->stop();
+        return;
+      }
 
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;
