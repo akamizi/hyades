@@ -82,6 +82,30 @@ sudo dnf install ./bin/grumpydove-*.rpm
 A package made once can be copied to other machines running the same
 release and installed there with the same last command.
 
+### Void Linux
+
+There is no package for Void, but the program builds and runs there.
+Void has every library and the Ada compiler, not gprbuild, which is made
+first from AdaCore's sources:
+
+```sh
+sudo xbps-install -S gcc-ada make git qt6-base-devel libetpan-devel \
+    gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel gnupg
+for r in gprbuild xmlada gprconfig_kb; do
+    git clone --depth 1 --branch v25.0.0 https://github.com/AdaCore/$r.git
+done
+(cd gprbuild && ./bootstrap.sh --with-xmlada=../xmlada \
+    --with-kb=../gprconfig_kb --prefix=$HOME/.local)
+export PATH=$HOME/.local/bin:$PATH
+git clone https://git.keinpfusch.net/loweel/grumpydove.git
+cd grumpydove
+make
+make desktop
+```
+
+`bin/grumpydove` runs from where it is; `make desktop` puts it in your
+applications menu.
+
 ## Running
 
 Start GrumpyDove from the applications menu, or with `grumpydove` in a
