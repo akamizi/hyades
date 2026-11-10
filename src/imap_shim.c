@@ -20,7 +20,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-enum { NETWORK_SECONDS = 60 };
+/* A healthy server greets within a second; one that has not done so in
+   HELLO_SECONDS is given up and tried again, at most TRIES times, as other
+   clients do: a balancer may send a connection to a backend that is gone. */
+enum { NETWORK_SECONDS = 60, HELLO_SECONDS = 15, TRIES = 3 };
 
 struct gd_imap {
   mailimap *imap;
@@ -28,6 +31,7 @@ struct gd_imap {
 
 struct tls_data {
   int fd;
+  int seconds; /* how long a read waits */
   gnutls_session_t session;
   gnutls_certificate_credentials_t credentials;
 };
@@ -62,7 +66,7 @@ static ssize_t tls_read(mailstream_low *low, void *buffer, size_t size) {
     got = gnutls_record_recv(t->session, buffer, size);
     if (got == GNUTLS_E_INTERRUPTED) continue;
     if (got != GNUTLS_E_AGAIN) break;
-    if (poll(&wanted, 1, NETWORK_SECONDS * 1000) <= 0) return -1;
+    if (poll(&wanted, 1, t->seconds * 1000) <= 0) return -1;
   }
   return got < 0 ? -1 : got;
 }
@@ -116,6 +120,7 @@ static mailstream_low *tls_start(int fd, const char *host, char *why,
     return NULL;
   }
   t->fd = fd;
+  t->seconds = HELLO_SECONDS;
   gnutls_certificate_allocate_credentials(&t->credentials);
   result = authority
                ? gnutls_certificate_set_x509_trust_file(
@@ -133,7 +138,7 @@ static mailstream_low *tls_start(int fd, const char *host, char *why,
   gnutls_server_name_set(t->session, GNUTLS_NAME_DNS, host, strlen(host));
   gnutls_session_set_verify_cert(t->session, host, 0);
   gnutls_transport_set_int(t->session, fd);
-  gnutls_handshake_set_timeout(t->session, NETWORK_SECONDS * 1000);
+  gnutls_handshake_set_timeout(t->session, HELLO_SECONDS * 1000);
   do {
     result = gnutls_handshake(t->session);
   } while (result < 0 && !gnutls_error_is_fatal(result));
@@ -154,10 +159,16 @@ static mailstream_low *tls_start(int fd, const char *host, char *why,
   return low;
 }
 
+static void set_wait(int fd, int seconds) {
+  struct timeval timeout = {seconds, 0};
+
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+}
+
 /* On Linux SO_SNDTIMEO also limits connect. */
 static int tcp_connect(const char *host, int port) {
   struct addrinfo hints, *found = NULL, *at;
-  struct timeval timeout = {NETWORK_SECONDS, 0};
   char service[16];
   int fd = -1;
 
@@ -169,8 +180,7 @@ static int tcp_connect(const char *host, int port) {
   for (at = found; at != NULL; at = at->ai_next) {
     fd = socket(at->ai_family, at->ai_socktype, at->ai_protocol);
     if (fd < 0) continue;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    set_wait(fd, HELLO_SECONDS);
     if (connect(fd, at->ai_addr, at->ai_addrlen) == 0) break;
     close(fd);
     fd = -1;
@@ -179,18 +189,30 @@ static int tcp_connect(const char *host, int port) {
   return fd;
 }
 
-gd_imap *gd_imap_open(const char *host, int port, int security,
-                      const char *user, const char *password, char *why,
-                      size_t cap) {
+/* A connection that never got as far as a greeting: closed without LOGOUT,
+   which a silent server would make us wait for too. */
+static void drop(gd_imap *s) {
+  if (s == NULL) return;
+  if (s->imap != NULL) mailimap_free(s->imap);
+  free(s);
+}
+
+/* From now on reads wait NETWORK_SECONDS: a big mailbox may take a while. */
+static void settle(gd_imap *s) {
+  mailstream_low *low = mailstream_get_low(s->imap->imap_stream);
+
+  set_wait(mailstream_low_get_fd(low), NETWORK_SECONDS);
+  if (low->driver == &tls_driver) ((struct tls_data *)low->data)->seconds = NETWORK_SECONDS;
+  mailimap_set_timeout(s->imap, NETWORK_SECONDS);
+}
+
+/* Connected, in TLS and greeted, or NULL with Why. */
+static gd_imap *greet(const char *host, int port, int security, char *why, size_t cap) {
   gd_imap *s;
   mailstream_low *low;
   mailstream *stream;
   int fd, result;
 
-  if (security != 1 && security != 2) {
-    say(why, cap, "IMAP needs TLS");
-    return NULL;
-  }
   fd = tcp_connect(host, port);
   if (fd < 0) {
     say(why, cap, "cannot connect to %s", host);
@@ -211,12 +233,12 @@ gd_imap *gd_imap_open(const char *host, int port, int security,
     free(s);
     return NULL;
   }
-  mailimap_set_timeout(s->imap, NETWORK_SECONDS);
+  mailimap_set_timeout(s->imap, HELLO_SECONDS);
   result = mailimap_connect(s->imap, stream);
   if (result != MAILIMAP_NO_ERROR && result != MAILIMAP_NO_ERROR_NON_AUTHENTICATED &&
       result != MAILIMAP_NO_ERROR_AUTHENTICATED) {
     say(why, cap, "the server did not greet us (%d)", result);
-    gd_imap_close(s);
+    drop(s);
     return NULL;
   }
 
@@ -226,23 +248,43 @@ gd_imap *gd_imap_open(const char *host, int port, int security,
     result = mailimap_starttls(s->imap);
     if (result != MAILIMAP_NO_ERROR) {
       say_imap(s, "STARTTLS", result, why, cap);
-      gd_imap_close(s);
+      drop(s);
       return NULL;
     }
     /* Anything already buffered came before TLS: an injected answer. */
     if (s->imap->imap_stream->read_buffer_len != 0) {
       say(why, cap, "TLS refused: data sent before the handshake");
-      gd_imap_close(s);
+      drop(s);
       return NULL;
     }
     secure = tls_start(fd, host, why, cap);
     if (secure == NULL) {
-      gd_imap_close(s);
+      drop(s);
       return NULL;
     }
     mailstream_low_free(mailstream_get_low(s->imap->imap_stream));
     mailstream_set_low(s->imap->imap_stream, secure);
   }
+  settle(s);
+  return s;
+}
+
+gd_imap *gd_imap_open(const char *host, int port, int security,
+                      const char *user, const char *password, char *why,
+                      size_t cap) {
+  gd_imap *s = NULL;
+  int result, try;
+
+  if (security != 1 && security != 2) {
+    say(why, cap, "IMAP needs TLS");
+    return NULL;
+  }
+  /* A certificate that fails the check fails again: no second try then. */
+  for (try = 1; try <= TRIES && s == NULL; try++) {
+    s = greet(host, port, security, why, cap);
+    if (s == NULL && why != NULL && strstr(why, "certificate") != NULL) break;
+  }
+  if (s == NULL) return NULL;
 
   result = mailimap_login(s->imap, user, password);
   if (result != MAILIMAP_NO_ERROR) {
