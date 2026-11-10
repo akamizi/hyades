@@ -80,7 +80,8 @@ begin
       Book_List   => Mail_Carddav.List'Access,
       Queue_Sent  => Mail_Boxes.Queue_Sent'Access,
       Html        => Mail_Boxes.Html_Of'Access,
-      Images      => Mail_Boxes.Images_Of'Access);
+      Images      => Mail_Boxes.Images_Of'Access,
+      Attachments => Mail_Boxes.Attachments_Of'Access);
    Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
    Mail_Carddav.Cancel;

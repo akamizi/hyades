@@ -168,7 +168,8 @@ package Qt_Bridge is
       Book_List   : Place_Fn;
       Queue_Sent  : Queue_Sent_Fn;
       Html        : Text_Fn;
-      Images      : Text_Fn) return int
+      Images      : Text_Fn;
+      Attachments : Text_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

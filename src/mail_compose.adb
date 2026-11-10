@@ -470,20 +470,78 @@ package body Mail_Compose is
       end;
    end Option;
 
+   --  The classic uuencode block of a file, as Eudora's "Uuencode" method.
+   function Uuencoded (Name, Bytes : String) return String is
+      function Char (V : Natural) return Character is
+        (if V = 0 then '`' else Character'Val (32 + V));
+      Result : Unbounded_String;
+      I      : Natural := Bytes'First;
+   begin
+      Append (Result, "begin 644 " & Name & LF);
+      while I <= Bytes'Last loop
+         declare
+            Stop : constant Natural := Natural'Min (I + 44, Bytes'Last);
+            Line : constant String := Bytes (I .. Stop);
+            J    : Natural := Line'First;
+         begin
+            Append (Result, Char (Line'Length));
+            while J <= Line'Last loop
+               declare
+                  function Byte (K : Natural) return Natural is
+                    (if K <= Line'Last then Character'Pos (Line (K)) else 0);
+                  A : constant Natural := Byte (J);
+                  B : constant Natural := Byte (J + 1);
+                  C : constant Natural := Byte (J + 2);
+               begin
+                  Append (Result, Char (A / 4));
+                  Append (Result, Char ((A mod 4) * 16 + B / 16));
+                  Append (Result, Char ((B mod 16) * 4 + C / 64));
+                  Append (Result, Char (C mod 64));
+               end;
+               J := J + 3;
+            end loop;
+            Append (Result, LF);
+            I := Stop + 1;
+         end;
+      end loop;
+      Append (Result, "`" & LF & "end" & LF);
+      return To_String (Result);
+   end Uuencoded;
+
+   --  Options: Uu, every file uuencoded in the body; Inline, text files in
+   --  the body as typed (Options > Attachments).
    function Entity
-     (Text, Attached : String; QP : Boolean; Error : in out Unbounded_String)
-      return String
+     (Text, Attached : String; QP, Uu, Inline : Boolean;
+      Error : in out Unbounded_String) return String
    is
       Paths : constant String_Vectors.Vector := Split_Paths (Attached);
       Mark  : constant String := "=_gd_" & Unique;
       Whole : Unbounded_String;
+      Body_Text : Unbounded_String := To_Unbounded_String (Text);
+      Parts : String_Vectors.Vector;
    begin
-      if Paths.Is_Empty then
-         return Text_Part (Text, QP);
+      for Path of Paths loop
+         if Uu or else (Inline and then Type_Of (Simple (Path)) = "text/plain") then
+            declare
+               Bytes : constant String := Read_File (Path, Error);
+            begin
+               if Length (Error) > 0 then
+                  return "";
+               end if;
+               Append (Body_Text, LF & (if Uu then Uuencoded (Simple (Path), Bytes)
+                                         else Bytes));
+            end;
+         else
+            Parts.Append (Path);
+         end if;
+      end loop;
+      if Parts.Is_Empty then
+         return Text_Part (To_String (Body_Text), QP);
       end if;
       Append (Whole, "Content-Type: multipart/mixed; boundary=""" & Mark & """"
-              & LF & LF & "--" & Mark & LF & Text_Part (Text, QP) & LF);
-      for Path of Paths loop
+              & LF & LF & "--" & Mark & LF & Text_Part (To_String (Body_Text), QP)
+              & LF);
+      for Path of Parts loop
          declare
             Bytes : constant String := Read_File (Path, Error);
             Name  : constant String := Simple (Path);
@@ -669,7 +727,10 @@ package body Mail_Compose is
       declare
          Inner : constant String :=
            Entity (To_String (R.Text), To_String (R.Attached),
-                   Option (To_String (R.Options), "qp") /= "0", Error);
+                   QP     => Option (To_String (R.Options), "qp") /= "0",
+                   Uu     => Option (To_String (R.Options), "enc") = "uu",
+                   Inline => Option (To_String (R.Options), "textbody") = "1",
+                   Error  => Error);
       begin
          if Length (Error) > 0 then
             Message := Null_Unbounded_String;

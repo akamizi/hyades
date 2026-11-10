@@ -17,6 +17,11 @@ package Mail_Mime is
    --  images and 16 MB, the rest left out.
    function Inline_Images (Raw : String) return String;
 
+   --  The attached files, to be saved: each as its name (UTF-8, as the
+   --  sender gave it: the caller makes it safe), NUL, the length, NUL, the
+   --  bytes. At most 200.
+   function Attachments (Raw : String) return String;
+
    --  The content of a single part, its transfer encoding undone.
    function Part_Body (Part : String) return String;
 

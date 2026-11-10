@@ -50,6 +50,11 @@ package Mail_Boxes is
       return int
    with Convention => C;
 
+   --  The attached files, as Mail_Mime.Attachments.
+   function Attachments_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
    --  The images the HTML names with cid:, as Mail_Mime.Inline_Images.
    function Images_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int

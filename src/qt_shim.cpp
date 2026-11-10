@@ -110,6 +110,7 @@ struct Callbacks {
   gd_queue_sent_fn queue_sent;
   gd_text_fn html;
   gd_text_fn images;
+  gd_text_fn attachments;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -213,6 +214,59 @@ const char *const drag_format = "application/x-grumpydove-messages";
 
 QByteArray dragToken() { return QByteArray::number(QCoreApplication::applicationPid()); }
 
+// Options > Date Display, as Eudora's: %1 time, %2 date, %3 day of the
+// week, %4 the zone when it is not this computer's.
+struct DateDisplay {
+  bool local = false;   // the sender's time zone, or this computer's
+  bool aged = false;    // Fixed, or Age-sensitive
+  QString fixed = "%1 %2 %4", recent = "%1", old = "%3", ancient = "%2";
+  int hours_old = 24, hours_ancient = 168;
+};
+DateDisplay date_display;
+
+void loadDateDisplay() {
+  const QSettings o("GrumpyDove", "GrumpyDove");
+  date_display.local = o.value("date/local", false).toBool();
+  date_display.aged = o.value("date/aged", false).toBool();
+  date_display.fixed = o.value("date/fixed", "%1 %2 %4").toString();
+  date_display.recent = o.value("date/recent", "%1").toString();
+  date_display.old = o.value("date/old", "%3").toString();
+  date_display.ancient = o.value("date/ancient", "%2").toString();
+  date_display.hours_old = o.value("date/hoursold", 24).toInt();
+  date_display.hours_ancient = o.value("date/hoursancient", 168).toInt();
+}
+
+// A Date header as the options want it, or "" when Qt cannot read it.
+QString shownDate(const QString &header) {
+  QDateTime when = QDateTime::fromString(header.simplified(), Qt::RFC2822Date);
+  if (!when.isValid()) return QString();
+  const QDateTime here = when.toLocalTime();
+  const bool foreign = here.offsetFromUtc() != when.offsetFromUtc();
+  if (date_display.local) when = here;
+  QString format = date_display.fixed;
+  if (date_display.aged) {
+    const qint64 hours = when.secsTo(QDateTime::currentDateTime()) / 3600;
+    format = hours < date_display.hours_old       ? date_display.recent
+             : hours < date_display.hours_ancient ? date_display.old
+                                                  : date_display.ancient;
+  }
+  const QLocale locale;
+  QString zone;
+  if (foreign && !date_display.local) {
+    const int off = when.offsetFromUtc() / 60;
+    zone = QString("%1%2%3")
+               .arg(off < 0 ? '-' : '+')
+               .arg(qAbs(off) / 60, 2, 10, QChar('0'))
+               .arg(qAbs(off) % 60, 2, 10, QChar('0'));
+  }
+  QString out = format;
+  out.replace("%1", locale.toString(when.time(), QLocale::ShortFormat));
+  out.replace("%2", locale.toString(when.date(), QLocale::ShortFormat));
+  out.replace("%3", locale.dayName(when.date().dayOfWeek(), QLocale::ShortFormat));
+  out.replace("%4", zone);
+  return out.simplified();
+}
+
 // The seven labels: their names and colours, from Options > Labels.
 QStringList label_names;
 QList<QColor> label_colors;
@@ -286,7 +340,25 @@ class MailModel : public QAbstractTableModel {
       const int n = labelOf(index.row());
       return n > 0 ? label_names[n - 1] : QString();
     }
+    if (column == Date) {
+      const int id = cb_.id_of(folder_, index.row());
+      auto found = dates_.constFind(id);
+      if (found == dates_.constEnd()) {
+        char buf[512];
+        const int n = cb_.header(folder_, id, "date", buf, sizeof buf);
+        QString shown = shownDate(QString::fromUtf8(buf, qMax(0, n)));
+        if (shown.isEmpty()) shown = text(index.row(), column);
+        found = dates_.insert(id, shown);
+      }
+      return *found;
+    }
     return text(index.row(), column);
+  }
+
+  // After Options > Date Display: every date is shown again.
+  void forgetDates() {
+    dates_.clear();
+    if (rows_ > 0) emit dataChanged(index(0, Date), index(rows_ - 1, Date));
   }
 
   // The cell says "Label N", or nothing.
@@ -328,6 +400,7 @@ class MailModel : public QAbstractTableModel {
 
   void reload() {
     beginResetModel();
+    dates_.clear();
     long total_k = 0;
     rows_ = cb_.open(folder_, &total_k);
     total_k_ = total_k;
@@ -365,6 +438,7 @@ class MailModel : public QAbstractTableModel {
   int rows_;
   long total_k_;
   Callbacks cb_;
+  mutable QHash<int, QString> dates_;  // shown dates by id, filled as drawn
 };
 
 // A wizard page whose Next can refuse what was typed.
@@ -1096,6 +1170,19 @@ class Interface {
     fumlub_ = o.value("box/fumlub", false).toBool();
     drag_transfer_ = o.value("box/dragtransfer", true).toBool();
     drag_select_ = o.value("box/dragselect", true).toBool();
+    uuencode_ = o.value("attach/uuencode", false).toBool();
+    attach_dir_ = o.value("attach/dir", QDir::homePath() + "/Downloads/GrumpyDove").toString();
+    text_in_body_ = o.value("attach/textbody", false).toBool();
+    delete_saved_ = o.value("attach/deletesaved", false).toBool();
+    complete_history_ = o.value("complete/history", true).toBool();
+    complete_book_ = o.value("complete/book", true).toBool();
+    list_only_ = o.value("complete/listonly", false).toBool();
+    complete_dropdown_ = o.value("complete/dropdown", true).toBool();
+    complete_alpha_ = o.value("complete/alpha", false).toBool();
+    complete_replied_ = o.value("complete/replied", true).toBool();
+    complete_delay_ = o.value("complete/delay", 300).toInt();
+    history_max_ = o.value("complete/max", 200).toInt();
+    loadDateDisplay();
     loadLabels();
   }
 
@@ -1272,6 +1359,22 @@ class Interface {
     QCheckBox *r_self = check(f, "Include yourself", include_self_);
     QCheckBox *r_cc = check(f, "Put original To: recipients in Cc: field", to_into_cc_);
 
+    f = page("Attachments", "How files go out, and where the ones received are saved.");
+    auto *a_method = new QComboBox;
+    a_method->addItems({"MIME", "Uuencode"});
+    a_method->setCurrentIndex(uuencode_ ? 1 : 0);
+    f->addRow("Encoding method:", a_method);
+    auto *a_dir = new QPushButton(attach_dir_);
+    QObject::connect(a_dir, &QPushButton::clicked, &dialog, [&dialog, a_dir] {
+      const QString chosen = QFileDialog::getExistingDirectory(&dialog, "Attachment Directory",
+                                                               a_dir->text());
+      if (!chosen.isEmpty()) a_dir->setText(chosen);
+    });
+    f->addRow("Attachment directory:", a_dir);
+    QCheckBox *a_body = check(f, "Put text attachments in body of message", text_in_body_);
+    QCheckBox *a_delete =
+        check(f, "Delete attachments when emptying Trash", delete_saved_);
+
     f = page("Fonts", "The font of messages, read and written; for windows opened next.");
     auto *family = new QFontComboBox;
     auto *size = new QSpinBox;
@@ -1326,6 +1429,57 @@ class Interface {
     f->addRow(new QLabel("When dragging in a mailbox:"));
     QCheckBox *b_drag = check(f, "Allow drag and drop transfers", drag_transfer_);
     QCheckBox *b_select = check(f, "Allow drag-select of messages", drag_select_);
+
+    f = page("Auto-Completion", "Names offered on the To, Cc and Bcc lines.");
+    QCheckBox *ac_history = check(f, "History File", complete_history_);
+    QCheckBox *ac_book = check(f, "Address Book", complete_book_);
+    QCheckBox *ac_list = check(f, "Don\u2019t auto-complete, just list matches", list_only_);
+    QCheckBox *ac_drop = check(f, "Use drop down list for completion choices", complete_dropdown_);
+    QCheckBox *ac_alpha = check(f, "Names should appear in alphabetical order", complete_alpha_);
+    QCheckBox *ac_replied = check(f, "Add the from lines of replied-to messages", complete_replied_);
+    auto *ac_delay = new QSpinBox;
+    ac_delay->setRange(0, 5000);
+    ac_delay->setValue(complete_delay_);
+    ac_delay->setSuffix(" ms");
+    auto *ac_max = new QSpinBox;
+    ac_max->setRange(1, 100000);
+    ac_max->setValue(history_max_);
+    f->addRow("Time to wait before the list:", ac_delay);
+    f->addRow("Maximum entries kept in history:", ac_max);
+
+    f = page("Date Display", "How the Date column shows a message's date.");
+    auto *d_sender = new QRadioButton("Sender\u2019s timezone");
+    auto *d_local = new QRadioButton("Local timezone");
+    (date_display.local ? d_local : d_sender)->setChecked(true);
+    auto *zones = new QButtonGroup(&dialog);
+    zones->addButton(d_sender);
+    zones->addButton(d_local);
+    f->addRow("Display dates using:", d_sender);
+    f->addRow("", d_local);
+    auto *d_fixed = new QRadioButton("Fixed");
+    auto *d_aged = new QRadioButton("Age-sensitive");
+    (date_display.aged ? d_aged : d_fixed)->setChecked(true);
+    auto *kinds = new QButtonGroup(&dialog);
+    kinds->addButton(d_fixed);
+    kinds->addButton(d_aged);
+    auto *d_fixed_text = new QLineEdit(date_display.fixed);
+    auto *d_recent = new QLineEdit(date_display.recent);
+    auto *d_old = new QLineEdit(date_display.old);
+    auto *d_ancient = new QLineEdit(date_display.ancient);
+    auto *d_hours_old = new QSpinBox;
+    d_hours_old->setRange(1, 100000);
+    d_hours_old->setValue(date_display.hours_old);
+    auto *d_hours_ancient = new QSpinBox;
+    d_hours_ancient->setRange(1, 1000000);
+    d_hours_ancient->setValue(date_display.hours_ancient);
+    f->addRow(d_fixed, d_fixed_text);
+    f->addRow(d_aged, new QLabel);
+    f->addRow("RECENT format:", d_recent);
+    f->addRow("Hours to be OLD:", d_hours_old);
+    f->addRow("OLD format:", d_old);
+    f->addRow("Hours to be ANCIENT:", d_hours_ancient);
+    f->addRow("ANCIENT format:", d_ancient);
+    f->addRow(new QLabel("%1 Time   %2 Date   %3 Day of the week   %4 Time zone, if not here"));
 
     f = page("Labels", "Click a number to change its colour.");
     QList<QLineEdit *> names;
@@ -1445,6 +1599,31 @@ class Interface {
     keep("box/fumlub", b_fumlub, fumlub_);
     keep("box/dragtransfer", b_drag, drag_transfer_);
     keep("box/dragselect", b_select, drag_select_);
+    uuencode_ = a_method->currentIndex() == 1;
+    o.setValue("attach/uuencode", uuencode_);
+    attach_dir_ = a_dir->text();
+    o.setValue("attach/dir", attach_dir_);
+    keep("attach/textbody", a_body, text_in_body_);
+    keep("attach/deletesaved", a_delete, delete_saved_);
+    keep("complete/history", ac_history, complete_history_);
+    keep("complete/book", ac_book, complete_book_);
+    keep("complete/listonly", ac_list, list_only_);
+    keep("complete/dropdown", ac_drop, complete_dropdown_);
+    keep("complete/alpha", ac_alpha, complete_alpha_);
+    keep("complete/replied", ac_replied, complete_replied_);
+    complete_delay_ = ac_delay->value();
+    o.setValue("complete/delay", complete_delay_);
+    history_max_ = ac_max->value();
+    o.setValue("complete/max", history_max_);
+    o.setValue("date/local", d_local->isChecked());
+    o.setValue("date/aged", d_aged->isChecked());
+    o.setValue("date/fixed", d_fixed_text->text());
+    o.setValue("date/recent", d_recent->text());
+    o.setValue("date/old", d_old->text());
+    o.setValue("date/ancient", d_ancient->text());
+    o.setValue("date/hoursold", d_hours_old->value());
+    o.setValue("date/hoursancient", d_hours_ancient->value());
+    loadDateDisplay();
     // Only a font the user chose: the box may not be able to show the default.
     if (family->currentFont().family() != shown_family || size->value() != shown_size) {
       QFont font = family->currentFont();
@@ -1467,6 +1646,7 @@ class Interface {
     applyReplyKeys();
     for (auto &entry : views_) {
       applyMailbox(entry.second);
+      entry.second.model->forgetDates();
       entry.second.table->viewport()->update();
     }
     logf("options saved");
@@ -1956,6 +2136,7 @@ class Interface {
                               "Remove every message in Trash for good?") !=
             QMessageBox::Yes)
       return;
+    if (delete_saved_) forgetSavedAttachments(trash);
     const int removed = cb_.empty(trash);
     refresh(trash);
     window_.statusBar()->showMessage(
@@ -4300,7 +4481,7 @@ class Interface {
     header->setHighlightSections(false);
     header->setMinimumSectionSize(16);
     header->setStretchLastSection(true);
-    const int widths[Columns - 1] = {22, 22, 22, 56, 180, 140, 44};
+    const int widths[Columns - 1] = {22, 22, 22, 56, 180, 175, 44};
     for (int column = 0; column < Columns - 1; ++column)
       header->resizeSection(column, widths[column]);
     header->setSortIndicator(Date, Qt::AscendingOrder);
@@ -4459,6 +4640,7 @@ class Interface {
                        &window_, [this, folder, id] {
                          addKeyFrom(folder, id, false);
                        });
+    if (content.contains("\nAttachment: ")) attachmentButton(bar, folder, id);
     if (content.startsWith("PGP: Encrypted"))
       QObject::connect(barButton(bar, "Decrypt"), &QToolButton::clicked,
                        &window_, [this] { decryptCurrent(); });
@@ -4715,6 +4897,7 @@ class Interface {
   }
 
   void replyOne(int folder, int id, bool all, const QString &extra) {
+    if (complete_replied_) remember("From: " + header(folder, id, "from") + "\n\n", true);
     const ReplyParts r = replyParts(folder, id, all);
     compose(r.to, withPrefix("Re:", header(folder, id, "subject")), r.content + extra,
             1, folder, id, -1, "", r.cc,
@@ -4787,6 +4970,7 @@ class Interface {
     QToolButton *sign;
     QComboBox *signature;
     QComboBox *priority;
+    QComboBox *encoding;
   };
 
   Composer *activeComposer() {
@@ -4837,10 +5021,13 @@ class Interface {
                        folders[c->origin_folder].depth > 0) &&
                      folders[c->origin_folder].depth > 0;
     const QByteArray sheet =
-        (QString("X-GrumpyDove-Options: priority=%1; qp=%2; fcc=%3\n")
+        (QString("X-GrumpyDove-Options: priority=%1; qp=%2; fcc=%3; enc=%4; "
+                 "textbody=%5\n")
              .arg(c->priority->currentIndex() + 1)
              .arg(use_qp_ ? 1 : 0)
-             .arg(fcc ? 1 : 0) +
+             .arg(fcc ? 1 : 0)
+             .arg(c->encoding->currentIndex() == 1 ? "uu" : "mime")
+             .arg(text_in_body_ ? 1 : 0) +
          text)
             .toUtf8();
     char status[2048];
@@ -4861,6 +5048,7 @@ class Interface {
          queue ? "queued" : "saved", result, int(c->encrypt->isChecked()),
          int(c->sign->isChecked()));
     if (queue) {
+      remember(text);
       say("Queued in Out");
       sub->close();
       if (now) sendNow(result);
@@ -4881,6 +5069,282 @@ class Interface {
     }
     logf("send immediately: message %d", id);
     sendQueued({}, {id});
+  }
+
+  // ------- Options > Auto-Completion: a history of addresses, and the books
+
+  QString historyPath() const { return dataPath("history"); }
+
+  QHash<QString, int> loadHistory() const {
+    QHash<QString, int> uses;
+    for (const QString &line : fileText(historyPath()).split('\n')) {
+      const int tab = line.indexOf('\t');
+      if (tab > 0) uses[line.mid(tab + 1)] = line.left(tab).toInt();
+    }
+    return uses;
+  }
+
+  // The addresses of a sheet's To, Cc and Bcc lines go in the history, and
+  // its From line's when it is the original of a reply.
+  void remember(const QString &sheet, bool from = false) {
+    QHash<QString, int> uses = loadHistory();
+    for (const QString &line : sheet.section("\n\n", 0, 0).split('\n')) {
+      const QString name = line.section(':', 0, 0).trimmed().toLower();
+      if (name != "to" && name != "cc" && name != "bcc" && !(from && name == "from"))
+        continue;
+      for (const QString &item : line.section(':', 1).split(',')) {
+        const QString one = item.trimmed();
+        if (one.contains('@')) uses[one] += 1;
+      }
+    }
+    QList<QPair<int, QString>> order;
+    for (auto it = uses.cbegin(); it != uses.cend(); ++it)
+      order << qMakePair(it.value(), it.key());
+    std::sort(order.begin(), order.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    QString text;
+    for (int i = 0; i < order.size() && i < history_max_; ++i)
+      text += QString::number(order[i].first) + '\t' + order[i].second + '\n';
+    writeFile(historyPath(), text);
+  }
+
+  QStringList candidates() {
+    QStringList found;
+    QHash<QString, int> uses;
+    if (complete_history_) {
+      uses = loadHistory();
+      found = uses.keys();
+    }
+    if (complete_book_) {
+      loadBook();
+      loadRemote();
+      for (const Contact &c : contacts_)
+        found << (c.name.isEmpty() ? c.address : c.name + " <" + c.address + ">");
+      for (const RemoteContact &c : remote_)
+        found << (c.name.isEmpty() ? c.address : c.name + " <" + c.address + ">");
+    }
+    found.removeDuplicates();
+    if (complete_alpha_)
+      found.sort(Qt::CaseInsensitive);
+    else
+      std::stable_sort(found.begin(), found.end(), [&uses](const QString &a, const QString &b) {
+        return uses.value(a) > uses.value(b);
+      });
+    return found;
+  }
+
+  // The word being typed on a To, Cc or Bcc line, and where it starts.
+  static bool addressToken(QPlainTextEdit *text, QString *token, int *start) {
+    const QTextCursor cursor = text->textCursor();
+    const QTextBlock block = cursor.block();
+    for (QTextBlock b = text->document()->begin(); b.isValid() && b != block; b = b.next())
+      if (b.text().trimmed().isEmpty()) return false;  // the body
+    const QString line = block.text();
+    const QString name = line.section(':', 0, 0).trimmed().toLower();
+    if (name != "to" && name != "cc" && name != "bcc") return false;
+    const int at = cursor.positionInBlock();
+    const int from = qMax(line.lastIndexOf(',', at - 1), line.indexOf(':')) + 1;
+    const QString word = line.mid(from, at - from);
+    int lead = 0;
+    while (lead < word.size() && word[lead].isSpace()) ++lead;
+    *token = word.mid(lead).trimmed();
+    *start = block.position() + from + lead;
+    return !token->isEmpty();
+  }
+
+  void addCompletion(QPlainTextEdit *text) {
+    auto *completer = new QCompleter(text);
+    completer->setCaseSensitivity(Qt::CaseInsensitive);
+    completer->setFilterMode(Qt::MatchContains);
+    completer->setModelSorting(QCompleter::UnsortedModel);
+    completer->setWidget(text);
+    auto *model = new QStringListModel(completer);
+    completer->setModel(model);
+    auto *timer = new QTimer(text);
+    timer->setSingleShot(true);
+    auto busy = std::make_shared<bool>(false);
+    QObject::connect(completer, QOverload<const QString &>::of(&QCompleter::activated),
+                     text, [text, busy](const QString &chosen) {
+      QString token;
+      int start = 0;
+      if (!addressToken(text, &token, &start)) return;
+      *busy = true;
+      // From the token's start to past what was filled in, if anything.
+      const QTextCursor now = text->textCursor();
+      QTextCursor cursor = now;
+      cursor.setPosition(start);
+      cursor.setPosition(qMax(now.position(), now.anchor()), QTextCursor::KeepAnchor);
+      cursor.insertText(chosen);
+      text->setTextCursor(cursor);
+      *busy = false;
+    });
+    QObject::connect(timer, &QTimer::timeout, text, [this, text, completer, model, busy] {
+      QString token;
+      int start = 0;
+      if (!addressToken(text, &token, &start)) return;
+      model->setStringList(candidates());
+      completer->setCompletionPrefix(token);
+      if (completer->completionCount() == 0) return;
+      // Not "just list": the first match that begins so is filled in, the
+      // rest selected, so that typing on replaces it.
+      if (!list_only_) {
+        const QString first = completer->currentCompletion();
+        if (first.startsWith(token, Qt::CaseInsensitive) && first.size() > token.size()) {
+          *busy = true;
+          // The match as written in the book, its rest selected.
+          QTextCursor cursor = text->textCursor();
+          const int at = cursor.position();
+          cursor.setPosition(start);
+          cursor.setPosition(at, QTextCursor::KeepAnchor);
+          cursor.insertText(first);
+          cursor.setPosition(start + int(first.size()));
+          cursor.setPosition(start + int(token.size()), QTextCursor::KeepAnchor);
+          text->setTextCursor(cursor);
+          *busy = false;
+        }
+      }
+      if (complete_dropdown_) {
+        QRect place = text->cursorRect();
+        place.setWidth(qMax(320, text->width() / 2));
+        completer->complete(place);
+      }
+    });
+    QObject::connect(text, &QPlainTextEdit::textChanged, text, [this, text, timer, busy] {
+      if (*busy) return;
+      if (!complete_history_ && !complete_book_) return;
+      QString token;
+      int start = 0;
+      if (!addressToken(text, &token, &start)) {
+        timer->stop();
+        return;
+      }
+      timer->start(qMax(0, complete_delay_));
+    });
+  }
+
+  // ------- Options > Attachments: saving the ones received
+
+  // A name of the sender's as a plain file name: no directory, no leading
+  // dot, no control character.
+  static QString safeName(const QString &given) {
+    QString name = given.section('/', -1).section('\\', -1);
+    QString clean;
+    for (const QChar ch : name)
+      if (ch.unicode() >= 32 && ch.unicode() != 127) clean += ch;
+    while (clean.startsWith('.')) clean.remove(0, 1);
+    clean = clean.trimmed().left(200);
+    return clean.isEmpty() ? QString("attachment") : clean;
+  }
+
+  QList<QPair<QString, QByteArray>> attachmentsOf(int folder, int id) {
+    QByteArray blob(80 << 20, Qt::Uninitialized);
+    blob.truncate(qMax(0, cb_.attachments(folder, id, blob.data(), blob.size())));
+    QList<QPair<QString, QByteArray>> found;
+    qsizetype at = 0;
+    while (at < blob.size()) {
+      const qsizetype a = blob.indexOf('\0', at);
+      const qsizetype b = a < 0 ? -1 : blob.indexOf('\0', a + 1);
+      if (b < 0) break;
+      bool ok = false;
+      const qsizetype length = blob.mid(a + 1, b - a - 1).toLongLong(&ok);
+      if (!ok || length < 0 || b + 1 + length > blob.size()) break;
+      found << qMakePair(QString::fromUtf8(blob.mid(at, a - at)), blob.mid(b + 1, length));
+      at = b + 1 + length;
+    }
+    return found;
+  }
+
+  // Saved files are listed by the Message-ID they came with, for Empty Trash.
+  bool saveAttachment(int folder, int id, const QString &path, const QByteArray &bytes) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+        file.write(bytes) != bytes.size()) {
+      logf("ERR attachment: cannot write %s", qPrintable(path));
+      return false;
+    }
+    file.close();
+    const QString key = header(folder, id, "message-id").trimmed();
+    if (!key.isEmpty()) {
+      QFile list(dataPath("saved-attachments"));
+      QDir().mkpath(QFileInfo(list).path());
+      if (list.open(QIODevice::Append)) list.write((key + '\t' + path + '\n').toUtf8());
+    }
+    return true;
+  }
+
+  QString freePath(const QString &dir, const QString &name) const {
+    QString path = dir + "/" + name;
+    const QFileInfo info(name);
+    for (int n = 2; QFileInfo::exists(path); ++n)
+      path = dir + "/" + info.completeBaseName() + QString(" (%1)").arg(n) +
+             (info.suffix().isEmpty() ? QString() : "." + info.suffix());
+    return path;
+  }
+
+  QToolButton *attachmentButton(QHBoxLayout *bar, int folder, int id) {
+    QToolButton *button = barButton(bar, "Attachments");
+    auto *menu = new QMenu(button);
+    button->setMenu(menu);
+    button->setPopupMode(QToolButton::InstantPopup);
+    QObject::connect(menu, &QMenu::aboutToShow, button, [this, menu, folder, id] {
+      menu->clear();
+      const auto files = attachmentsOf(folder, id);
+      if (files.isEmpty()) {
+        menu->addAction("(none)")->setEnabled(false);
+        return;
+      }
+      QObject::connect(menu->addAction("Save All in " + attach_dir_), &QAction::triggered,
+                       &window_, [this, folder, id] {
+        QDir().mkpath(attach_dir_);
+        int saved = 0;
+        const auto all = attachmentsOf(folder, id);
+        for (const auto &f : all)
+          saved += saveAttachment(folder, id, freePath(attach_dir_, safeName(f.first)),
+                                  f.second);
+        logf("attachments: %d of %d saved", saved, int(all.size()));
+        say(QString("Saved %1 of %2 attachments in %3").arg(saved).arg(all.size())
+                .arg(attach_dir_));
+      });
+      menu->addSeparator();
+      for (int i = 0; i < files.size(); ++i) {
+        const QString name = safeName(files[i].first);
+        QObject::connect(menu->addAction(menuLabel(name) + "..."), &QAction::triggered,
+                         &window_, [this, folder, id, i, name] {
+          QDir().mkpath(attach_dir_);
+          const QString path = QFileDialog::getSaveFileName(
+              &window_, "Save Attachment", freePath(attach_dir_, name));
+          if (path.isEmpty()) return;
+          QFile::remove(path);  // the dialog asked already
+          const auto all = attachmentsOf(folder, id);
+          if (i < all.size() && saveAttachment(folder, id, path, all[i].second))
+            say("Saved " + path);
+        });
+      }
+    });
+    return button;
+  }
+
+  // Options > Attachments, "Delete attachments when emptying Trash".
+  void forgetSavedAttachments(int trash) {
+    long total_k = 0;
+    const int rows = cb_.open(trash, &total_k);
+    QSet<QString> going;
+    for (int row = 0; row < rows; ++row)
+      going << header(trash, cb_.id_of(trash, row), "message-id").trimmed();
+    going.remove(QString());
+    if (going.isEmpty()) return;
+    QString kept;
+    int removed = 0;
+    for (const QString &line : fileText(dataPath("saved-attachments")).split('\n')) {
+      if (line.isEmpty()) continue;
+      if (going.contains(line.section('\t', 0, 0))) {
+        if (QFile::remove(line.section('\t', 1))) ++removed;
+      } else {
+        kept += line + '\n';
+      }
+    }
+    writeFile(dataPath("saved-attachments"), kept);
+    logf("empty trash: %d saved attachments removed", removed);
   }
 
   QString signatureText(const QString &choice) const {
@@ -5015,7 +5479,8 @@ class Interface {
     priority_box->setCurrentIndex(qBound(1, priority, 5) - 1);
     QComboBox *signature = choice({"Standard", "None", "Alternate"});
     signature->setCurrentText(kind == 1 && !reply_sig_ ? QString("None") : default_sig_);
-    choice({"MIME", "Uuencode"});
+    QComboBox *encoding = choice({"MIME", "Uuencode"});
+    encoding->setCurrentIndex(uuencode_ ? 1 : 0);
     auto toggle = [this, bar](const QString &label) {
       QToolButton *button = barButton(bar, label);
       button->setCheckable(true);  // off by default, as agreed
@@ -5052,8 +5517,9 @@ class Interface {
         child(page, subject.isEmpty() ? "No Recipient, No Subject" : subject,
               text);
     sub->resize(windowSize());
+    addCompletion(text);
     composers_[sub] = Composer{kind, origin_folder, origin_id, draft,
-                               text, encrypt, sign, signature, priority_box};
+                               text, encrypt, sign, signature, priority_box, encoding};
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { composers_.remove(sub); });
     QObject::connect(queue, &QToolButton::clicked, &window_, [this] {
@@ -5130,6 +5596,11 @@ class Interface {
   bool grid_ = false, count_selected_ = false, close_with_box_ = false,
        fumlub_ = false, drag_transfer_ = true, drag_select_ = true;
   QAction *reply_action_ = nullptr, *reply_all_action_ = nullptr;
+  bool uuencode_ = false, text_in_body_ = false, delete_saved_ = false;
+  QString attach_dir_;
+  bool complete_history_ = true, complete_book_ = true, list_only_ = false,
+       complete_dropdown_ = true, complete_alpha_ = false, complete_replied_ = true;
+  int complete_delay_ = 300, history_max_ = 200;
   qint64 grace_ = 0;
   QLabel *offline_label_ = nullptr;
   QAction *offline_action_ = nullptr;
@@ -5229,7 +5700,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_can_hold_fn forget, gd_can_hold_fn has_box, gd_place_fn place,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
-           gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images) {
+           gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
+           gd_text_fn attachments) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -5261,7 +5733,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images});
+                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

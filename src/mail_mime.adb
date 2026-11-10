@@ -204,6 +204,75 @@ package body Mail_Mime is
       end if;
    end Collect;
 
+   --  Every attached file: name, its content decoded.
+   procedure Gather
+     (Part : String; Depth : Natural; Result : in out Unbounded_String;
+      Count : in out Natural)
+   is
+      use Ada.Strings.Fixed;
+      use Mail_Header;
+      NUL      : constant Character := Character'Val (0);
+      Kind_Raw : constant String := Field (Part, "content-type");
+      Kind     : constant String := To_Lower (Kind_Raw);
+      Place    : constant String := Field (Part, "content-disposition");
+      File     : constant String :=
+        Decode_Words
+          ((if Param (Place, "filename") /= "" then Param (Place, "filename")
+            else Param (Kind_Raw, "name")));
+      Start    : constant Positive := Body_Start (Part);
+      Content  : constant String := Part (Start .. Part'Last);
+   begin
+      if Count >= 200 then
+         return;
+      elsif Depth < Max_Depth and then Index (Kind, "multipart/") = Kind'First
+      then
+         declare
+            Mark   : constant String := "--" & Param (Kind_Raw, "boundary");
+            Pos    : Positive := Content'First;
+            Opened : Natural := 0;
+            First, Next : Positive;
+            Found, Closing : Boolean;
+         begin
+            if Mark'Length = 2 or else Mark'Length > 200 then
+               return;
+            end if;
+            loop
+               Mail_Text.Next_Mark
+                 (Content, Mark, Pos, First, Next, Found, Closing);
+               exit when not Found;
+               if Opened /= 0 then
+                  Gather (Content (Opened .. First - 1), Depth + 1, Result, Count);
+               end if;
+               exit when Closing or else Next > Content'Last;
+               Opened := Next;
+               Pos := Next;
+            end loop;
+         end;
+      elsif File /= "" or else Index (To_Lower (Place), "attachment") /= 0
+        or else Index (Kind, "application/pgp-keys") = Kind'First
+      then
+         declare
+            Name : constant String := To_UTF_8 (File);
+            Data : constant String := Decoded_Content
+              (Content, To_Lower (Field (Part, "content-transfer-encoding")));
+         begin
+            Count := Count + 1;
+            Append (Result, (if Name = "" then "attachment" & Natural'Image (Count)
+                             else Name)
+                    & NUL & Trim (Natural'Image (Data'Length), Ada.Strings.Left)
+                    & NUL & Data);
+         end;
+      end if;
+   end Gather;
+
+   function Attachments (Raw : String) return String is
+      Result : Unbounded_String;
+      Count  : Natural := 0;
+   begin
+      Gather (Raw, 0, Result, Count);
+      return To_String (Result);
+   end Attachments;
+
    function Inline_Images (Raw : String) return String is
       Result : Unbounded_String;
       Count  : Natural := 0;
