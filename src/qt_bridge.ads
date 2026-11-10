@@ -169,7 +169,8 @@ package Qt_Bridge is
       Queue_Sent  : Queue_Sent_Fn;
       Html        : Text_Fn;
       Images      : Text_Fn;
-      Attachments : Text_Fn) return int
+      Attachments : Text_Fn;
+      Path        : Text_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

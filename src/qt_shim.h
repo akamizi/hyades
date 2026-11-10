@@ -71,7 +71,7 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_place_fn place, gd_find_start_fn imap_create,
            gd_find_start_fn book_start, gd_find_poll_fn book_poll,
            gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html,
-           gd_text_fn images, gd_text_fn attachments);
+           gd_text_fn images, gd_text_fn attachments, gd_text_fn path);
 
 #ifdef __cplusplus
 }

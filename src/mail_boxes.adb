@@ -702,6 +702,17 @@ package body Mail_Boxes is
       return int
    is (With_Whole (Folder, Id, Buf, Cap, Mail_Mime.Attachments'Access));
 
+   function Path_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   is
+   begin
+      return Put (To_String (Boxes (Folder).Messages (Positive (Id)).Path), Buf, Cap);
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Path_Of;
+
    function Images_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
    is (With_Whole (Folder, Id, Buf, Cap, Mail_Mime.Inline_Images'Access));

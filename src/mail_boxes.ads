@@ -56,6 +56,11 @@ package Mail_Boxes is
    with Convention => C;
 
    --  The images the HTML names with cid:, as Mail_Mime.Inline_Images.
+   --  The message's file, for a copy of it as it arrived.
+   function Path_Of (Folder, Id : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
    function Images_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
    with Convention => C;

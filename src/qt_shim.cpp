@@ -112,6 +112,7 @@ struct Callbacks {
   gd_text_fn html;
   gd_text_fn images;
   gd_text_fn attachments;
+  gd_text_fn path;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -990,6 +991,117 @@ class Interface {
     if (dialog.exec() == QDialog::Accepted) text->print(&printer);
   }
 
+  // A message's file as it arrived, or nothing if it cannot be read.
+  QByteArray rawMessage(int folder, int id) {
+    char where[4096];
+    const int n = cb_.path(folder, id, where, sizeof where);
+    QFile file(QString::fromUtf8(where, qMax(0, n)));
+    if (n <= 0 || !file.open(QIODevice::ReadOnly)) {
+      logf("ERR save as: cannot read message %d of mailbox %d", id, folder);
+      return {};
+    }
+    return file.readAll();
+  }
+
+  // File > Save As: the open message, or those selected in a mailbox, in a
+  // file of the user's: as text, Date, From, To, Subject and what the
+  // message window shows, or as it arrived, one as .eml, several as an mbox.
+  // An encrypted message goes as it arrived either way, never decrypted.
+  void saveAs() {
+    QList<QPair<int, int>> chosen;
+    int folder = 0, id = 0;
+    if (messages_.contains(mdi_.activeSubWindow())) {
+      if (currentMessage(&folder, &id)) chosen << qMakePair(folder, id);
+    } else if (view_ && mdi_.activeSubWindow() == view_->sub) {
+      for (int row : selectedRows()) chosen << qMakePair(view_->model->folder(), view_->model->id(row));
+    }
+    if (chosen.isEmpty()) {
+      say("Open a message, or select messages in a mailbox, first");
+      return;
+    }
+    const QString as_text = "Text (*.txt)";
+    const QString as_mail = chosen.size() == 1 ? "Message as it arrived (*.eml)"
+                                               : "Messages as they arrived (*.mbox)";
+    const QString mail_suffix = chosen.size() == 1 ? "eml" : "mbox";
+    QString name = safeName(header(chosen[0].first, chosen[0].second, "subject").trimmed());
+    if (name == "attachment") name = "message";
+    // The name's ending follows the kind chosen.
+    QFileDialog dialog(&window_, "Save As", QDir::homePath());
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setNameFilters({as_text, as_mail});
+    dialog.setDefaultSuffix("txt");
+    dialog.selectFile(name + ".txt");
+    QObject::connect(&dialog, &QFileDialog::filterSelected, &dialog,
+                     [&dialog, as_mail, mail_suffix](const QString &chosen_filter) {
+      const QString suffix = chosen_filter == as_mail ? mail_suffix : QString("txt");
+      dialog.setDefaultSuffix(suffix);
+      const QStringList now = dialog.selectedFiles();
+      if (now.isEmpty()) return;
+      const QFileInfo info(now[0]);
+      if (info.fileName().isEmpty()) return;
+      const QString was = info.suffix().toLower();
+      if (was == "txt" || was == "eml" || was == "mbox")
+        dialog.selectFile(info.completeBaseName() + "." + suffix);
+    });
+    if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
+    const QString path = dialog.selectedFiles()[0];
+    const bool raw = dialog.selectedNameFilter() == as_mail;
+    QByteArray out;
+    int written = 0;
+    for (const auto &one : chosen) {
+      const QByteArray file = rawMessage(one.first, one.second);
+      if (file.isEmpty()) continue;
+      if (raw && chosen.size() == 1) {
+        out = file;
+      } else if (raw) {
+        // mboxrd: a "From " line before each, and a ">" more before any
+        // line of the message that would look like one.
+        char sender[1024];
+        const int n = cb_.sender(one.first, one.second, sender, sizeof sender);
+        QString address = QString::fromUtf8(sender, qMax(0, n)).section('\t', 1).trimmed();
+        if (address.isEmpty() || address.contains(' ')) address = "MAILER-DAEMON";
+        QDateTime when = QDateTime::fromString(
+            header(one.first, one.second, "date").trimmed(), Qt::RFC2822Date);
+        if (!when.isValid()) when = QDateTime::currentDateTimeUtc();
+        const QDateTime utc = when.toUTC();
+        out += "From " + address.toUtf8() + ' ' +
+               QLocale::c().toString(utc, "ddd MMM ").toUtf8() +
+               QByteArray::number(utc.date().day()).rightJustified(2, ' ') +
+               QLocale::c().toString(utc, " hh:mm:ss yyyy").toUtf8() + '\n';
+        for (const QByteArray &line : file.split('\n')) {
+          QByteArray rest = line;
+          while (rest.startsWith('>')) rest.remove(0, 1);
+          out += (rest.startsWith("From ") ? ">" : "") + line + '\n';
+        }
+        if (!out.endsWith("\n\n")) out += '\n';
+      } else {
+        if (written > 0) out += '\n' + QByteArray(76, '-') + "\n\n";
+        QByteArray text(1 << 24, Qt::Uninitialized);
+        const int row = cb_.row_of(one.first, one.second);
+        text.truncate(qMax(0, cb_.body(one.first, row, text.data(), text.size())));
+        const bool sealed =
+            text.startsWith("PGP: Encrypted") ||
+            header(one.first, one.second, "content-type").toLower().startsWith("multipart/encrypted");
+        out += sealed ? file : text;
+        if (!out.endsWith('\n')) out += '\n';
+      }
+      ++written;
+    }
+    if (written == 0) {
+      say("Nothing saved: see the log");
+      return;
+    }
+    QSaveFile target(path);
+    if (!target.open(QIODevice::WriteOnly) || target.write(out) != out.size() ||
+        !target.commit()) {
+      logf("ERR save as: cannot write %s", qPrintable(path));
+      QMessageBox::warning(&window_, "Save As", "Cannot write " + path);
+      return;
+    }
+    logf("save as: %d messages in %s", written, qPrintable(path));
+    say(QString("Saved %1 of %2 messages in %3").arg(written).arg(chosen.size()).arg(path));
+  }
+
   // File > Print Preview: what Print would print, page by page.
   void previewActive() {
     QPlainTextEdit *text = activeText();
@@ -1332,6 +1444,7 @@ class Interface {
     offline_action_->setChecked(offline_);
     file->addSeparator();
     add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
+    add(file, "Save &As...", {}, [this] { saveAs(); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
     add(file, "&Import...", {}, [this] { importDialog(); });
     add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
@@ -7300,7 +7413,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
-           gd_text_fn attachments) {
+           gd_text_fn attachments, gd_text_fn path) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -7332,7 +7445,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments});
+                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });
