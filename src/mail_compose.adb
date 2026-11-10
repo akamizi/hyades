@@ -352,7 +352,7 @@ package body Mail_Compose is
    end Simple;
 
    type Parsed_Sheet is record
-      To, From, Subject, Cc, Bcc, Attached, Text : Unbounded_String;
+      To, From, Subject, Cc, Bcc, Attached, Text, Options : Unbounded_String;
    end record;
 
    function Parse (Sheet : String) return Parsed_Sheet is
@@ -395,6 +395,8 @@ package body Mail_Compose is
                         R.Bcc := To_Unbounded_String (Value);
                      elsif Name = "attached" then
                         R.Attached := To_Unbounded_String (Value);
+                     elsif Name = "x-grumpydove-options" then
+                        R.Options := To_Unbounded_String (Value);
                      end if;
                   end;
                end if;
@@ -423,26 +425,64 @@ package body Mail_Compose is
       return Result;
    end Split_Paths;
 
-   function Text_Part (Text : String) return String is
-     (if Plain_Encoding_Needed (Text)
+   --  A line SMTP cannot carry as it is: over 998 octets.
+   function Overlong (S : String) return Boolean is
+      Col : Natural := 0;
+   begin
+      for C of S loop
+         Col := (if C = LF then 0 else Col + 1);
+         if Col > 998 then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Overlong;
+
+   --  QP: quoted-printable may be used (Options > Composing Mail); without
+   --  it, text that needs more than 7 bits goes as 8bit, unless a line is too
+   --  long for that.
+   function Text_Part (Text : String; QP : Boolean) return String is
+     (if Plain_Encoding_Needed (Text) and then (QP or else Overlong (Text))
       then "Content-Type: text/plain; charset=utf-8" & LF
            & "Content-Transfer-Encoding: quoted-printable" & LF & LF
            & Quoted_Printable (Text)
+      elsif Plain_Encoding_Needed (Text)
+      then "Content-Type: text/plain; charset=utf-8" & LF
+           & "Content-Transfer-Encoding: 8bit" & LF & LF & Text
       else "Content-Type: text/plain; charset=utf-8" & LF
            & "Content-Transfer-Encoding: 7bit" & LF & LF & Text);
 
+   --  The value of Key in the sheet's private options, "key=value; ...".
+   function Option (Options, Key : String) return String is
+      At_Key : constant Natural := Index (Options, Key & "=");
+   begin
+      if At_Key = 0
+        or else (At_Key > Options'First
+                 and then Options (At_Key - 1) not in ' ' | ';')
+      then
+         return "";
+      end if;
+      declare
+         First : constant Positive := At_Key + Key'Length + 1;
+         Stop  : constant Natural := Index (Options (First .. Options'Last), ";");
+      begin
+         return Trim (Options (First .. (if Stop = 0 then Options'Last else Stop - 1)));
+      end;
+   end Option;
+
    function Entity
-     (Text, Attached : String; Error : in out Unbounded_String) return String
+     (Text, Attached : String; QP : Boolean; Error : in out Unbounded_String)
+      return String
    is
       Paths : constant String_Vectors.Vector := Split_Paths (Attached);
       Mark  : constant String := "=_gd_" & Unique;
       Whole : Unbounded_String;
    begin
       if Paths.Is_Empty then
-         return Text_Part (Text);
+         return Text_Part (Text, QP);
       end if;
       Append (Whole, "Content-Type: multipart/mixed; boundary=""" & Mark & """"
-              & LF & LF & "--" & Mark & LF & Text_Part (Text) & LF);
+              & LF & LF & "--" & Mark & LF & Text_Part (Text, QP) & LF);
       for Path of Paths loop
          declare
             Bytes : constant String := Read_File (Path, Error);
@@ -612,6 +652,14 @@ package body Mail_Compose is
             end if;
          end;
       end if;
+      declare
+         Priority : constant String := Option (To_String (R.Options), "priority");
+      begin
+         if Priority'Length = 1 and then Priority (Priority'First) in '1' | '2' | '4' | '5'
+         then
+            Append (Message, "X-Priority: " & Priority & LF);
+         end if;
+      end;
       Append (Message, "MIME-Version: 1.0" & LF);
       Append (Message, "User-Agent: GrumpyDove" & LF);
       if not Queue and then Length (R.Attached) > 0 then
@@ -620,7 +668,8 @@ package body Mail_Compose is
 
       declare
          Inner : constant String :=
-           Entity (To_String (R.Text), To_String (R.Attached), Error);
+           Entity (To_String (R.Text), To_String (R.Attached),
+                   Option (To_String (R.Options), "qp") /= "0", Error);
       begin
          if Length (Error) > 0 then
             Message := Null_Unbounded_String;
@@ -644,6 +693,9 @@ package body Mail_Compose is
          end if;
       end;
    end Build;
+
+   function Wants_Fcc (Sheet : String) return Boolean is
+     (Option (To_String (Parse (Sheet).Options), "fcc") = "1");
 
    function Sheet_Of (Raw : String) return String is
       use Mail_Header;

@@ -10,4 +10,7 @@ package Mail_Pending is
    --  Was is where a message's file stood; Goal is the Maildir it is in now.
    procedure Note_Move (Was, Goal : String);
 
+   --  File was written in Goal by us: the server gets it at the next check.
+   procedure Note_Copy (Goal, File : String);
+
 end Mail_Pending;

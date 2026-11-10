@@ -14,6 +14,11 @@ package Mail_Compose is
       Encrypt : Boolean; Sign : Boolean;
       Message : out Unbounded_String; Error : out Unbounded_String);
 
+   --  The sheet's private options line, X-GrumpyDove-Options: key=value; ...
+   --  (priority 1-5, qp 0/1, fcc 0/1), asks for a copy of the reply in its
+   --  original's mailbox once sent.
+   function Wants_Fcc (Sheet : String) return Boolean;
+
    --  The sheet of a saved draft or queued message.
    function Sheet_Of (Raw : String) return String;
 

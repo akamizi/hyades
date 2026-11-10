@@ -1186,6 +1186,12 @@ package body Mail_Boxes is
                 (if Origin = null then "" else Origin.all),
                 Encrypt /= 0, Sign /= 0, Content, Failure);
          Free_Text (Origin);
+         if Length (Failure) = 0 and then Queue /= 0 and then Which = Reply
+           and then Wants_Fcc (Text) and then Mail_Folders.Path_Of (Origin_Folder) /= ""
+         then
+            Content := "X-GrumpyDove-Fcc: " & Mail_Folders.Path_Of (Origin_Folder)
+              & ASCII.LF & Content;
+         end if;
          if Length (Failure) > 0 then
             declare
                N : constant int := Put (To_String (Failure), Status, Cap);
@@ -1562,6 +1568,44 @@ package body Mail_Boxes is
          return int (Used);
    end Claim_Queued;
 
+   --  A reply asked for a copy in its original's mailbox (Options > Replying,
+   --  Fcc): it goes there read, without the private line that named it.
+   procedure Copy_Sent (Path : String) is
+      Data : Text_Access := Read_All (Path);
+   begin
+      if Data = null then
+         return;
+      end if;
+      declare
+         Goal : constant String := Mail_Header.Field (Data.all, "x-grumpydove-fcc");
+         Root : constant String := Mail_Folders.Root & "/";
+         File : constant String := Fresh_Name & ":2,S";
+      begin
+         if Goal /= "" then
+            if Goal'Length <= Root'Length
+              or else Goal (Goal'First .. Goal'First + Root'Length - 1) /= Root
+              or else Ada.Strings.Fixed.Index (Goal, "..") /= 0
+              or else not Dirs.Exists (Goal & "/cur")
+            then
+               Report ("ERR fcc: no mailbox " & Goal);
+            elsif Stored (Goal, File, Data.all) then
+               if not Rewritten (Goal & "/cur/" & File, "x-grumpydove-fcc", "") then
+                  Report ("ERR fcc: the copy keeps its private line: " & File);
+               end if;
+               Mail_Pending.Note_Copy (Goal, File);
+               Mail_Log.Write ("fcc " & Goal & "/cur/" & File);
+            else
+               Report ("ERR fcc: cannot write in " & Goal);
+            end if;
+         end if;
+      end;
+      Free_Text (Data);
+   exception
+      when Error : others =>
+         Free_Text (Data);
+         Report ("ERR fcc: " & Ada.Exceptions.Exception_Message (Error));
+   end Copy_Sent;
+
    procedure Send_Done (Folder, Id, Sent : int) is
       Now : constant String :=
         Reflagged (Boxes (Folder), Positive (Id), 'z',
@@ -1573,6 +1617,9 @@ package body Mail_Boxes is
       else
          Mail_Log.Write ((if Sent /= 0 then "sent " else "back in the queue ")
                          & Now);
+         if Sent /= 0 then
+            Copy_Sent (Now);
+         end if;
       end if;
    exception
       when Error : others =>

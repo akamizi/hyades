@@ -110,4 +110,14 @@ package body Mail_Pending is
          Mail_Log.Write ("ERR pending: " & Ada.Exceptions.Exception_Message (Error));
    end Note_Move;
 
+   procedure Note_Copy (Goal, File : String) is
+   begin
+      if In_Account (Goal) then
+         Write (Goal, File & ".append", File);
+      end if;
+   exception
+      when Error : others =>
+         Mail_Log.Write ("ERR pending: " & Ada.Exceptions.Exception_Message (Error));
+   end Note_Copy;
+
 end Mail_Pending;

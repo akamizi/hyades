@@ -345,6 +345,7 @@ class MailModel : public QAbstractTableModel {
   }
 
   int folder() const { return folder_; }
+  int rowOf(int id) const { return cb_.row_of(folder_, id); }
   long totalK() const { return total_k_; }
   int id(int row) const { return cb_.id_of(folder_, row); }
 
@@ -500,6 +501,37 @@ struct View {
   QTableView *table;
   MailModel *model;
   QToolButton *counter;
+  QPlainTextEdit *preview;  // Options > Viewing Mail: the preview pane
+  QTimer *read_timer;       // marks the previewed message read
+};
+
+// Options > Mailboxes, "Allow drag-select of messages": off, a drag that
+// starts on an unselected summary selects nothing more.
+class DragSelectGuard : public QObject {
+ public:
+  DragSelectGuard(QAbstractItemView *view, std::function<bool()> allowed)
+      : QObject(view), view_(view), allowed_(std::move(allowed)) {}
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::MouseButtonPress) {
+      const auto *mouse = static_cast<QMouseEvent *>(event);
+      const QModelIndex at = view_->indexAt(mouse->position().toPoint());
+      started_on_unselected_ =
+          !at.isValid() || !view_->selectionModel()->isSelected(at);
+    } else if (event->type() == QEvent::MouseMove) {
+      const auto *mouse = static_cast<QMouseEvent *>(event);
+      if ((mouse->buttons() & Qt::LeftButton) && started_on_unselected_ &&
+          !allowed_())
+        return true;
+    }
+    return QObject::eventFilter(object, event);
+  }
+
+ private:
+  QAbstractItemView *view_;
+  std::function<bool()> allowed_;
+  bool started_on_unselected_ = false;
 };
 
 // Asks before the main window closes, as Extra Warnings want.
@@ -805,9 +837,10 @@ class Interface {
 
     QMenu *message = bar->addMenu("Messa&ge");
     add(message, "&New Message", Qt::CTRL | Qt::Key_N,
-        [this] { compose("", "", ""); });
-    add(message, "&Reply", Qt::CTRL | Qt::Key_R, [this] { reply(false); });
-    add(message, "Reply to &All", {}, [this] { reply(true); });
+        [this] { newMessage(); });
+    reply_action_ = add(message, "&Reply", {}, [this] { reply(false); });
+    reply_all_action_ = add(message, "Reply to &All", {}, [this] { reply(true); });
+    applyReplyKeys();
     add(message, "&Forward", {}, [this] { forward(); });
     add(message, "Re&direct", {}, [this] { redirect(); });
     add(message, "Send A&gain", {}, [this] { sendAgain(); });
@@ -940,7 +973,7 @@ class Interface {
            checkMail();
          }},
         {-1, "", {}},
-        {ToolNew, "New Message (Ctrl+N)", [this] { compose("", "", ""); }},
+        {ToolNew, "New Message (Ctrl+N)", [this] { newMessage(); }},
         {ToolReply, "Reply (Ctrl+R)", [this] { reply(false); }},
         {ToolReplyAll, "Reply to All", [this] { reply(true); }},
         {ToolForward, "Forward", [this] { forward(); }},
@@ -1034,6 +1067,35 @@ class Interface {
     warn_trash_ = o.value("warn/trash", true).toBool();
     warn_subject_ = o.value("warn/subject", true).toBool();
     warn_quit_ = o.value("warn/quit", true).toBool();
+    wrap_ = o.value("compose/wrap", true).toBool();
+    keep_copies_ = o.value("compose/keepcopies", true).toBool();
+    use_qp_ = o.value("compose/qp", true).toBool();
+    tabs_ = o.value("compose/tabs", true).toBool();
+    show_sig_ = o.value("compose/showsignature", false).toBool();
+    default_stationery_ = o.value("compose/stationery", "").toString();
+    default_sig_ = o.value("compose/signature", "Standard").toString();
+    ctrl_r_all_ = o.value("reply/ctrlrall", false).toBool();
+    copy_priority_ = o.value("reply/priority", false).toBool();
+    fcc_ = o.value("reply/fcc", false).toBool();
+    reply_sig_ = o.value("reply/signature", true).toBool();
+    quote_selected_ = o.value("reply/selected", false).toBool();
+    multi_reply_ = o.value("reply/multiple", false).toBool();
+    include_self_ = o.value("reply/self", false).toBool();
+    to_into_cc_ = o.value("reply/tocc", false).toBool();
+    win_width_ = o.value("view/width", 80).toInt();
+    win_height_ = o.value("view/height", 20).toInt();
+    preview_ = o.value("view/preview", false).toBool();
+    preview_secs_ = o.value("view/previewread", 2).toInt();
+    open_next_ = o.value("view/opennext", false).toBool();
+    zoom_ = o.value("view/zoom", false).toBool();
+    for (int column = 0; column < Columns; ++column)
+      column_shown_[column] = o.value(QString("box/column%1").arg(column), true).toBool();
+    grid_ = o.value("box/lines", false).toBool();
+    count_selected_ = o.value("box/countselected", false).toBool();
+    close_with_box_ = o.value("box/closemessages", false).toBool();
+    fumlub_ = o.value("box/fumlub", false).toBool();
+    drag_transfer_ = o.value("box/dragtransfer", true).toBool();
+    drag_select_ = o.value("box/dragselect", true).toBool();
     loadLabels();
   }
 
@@ -1182,11 +1244,33 @@ class Interface {
     const SmtpRows smtp = smtpRows(f, a);
     QCheckBox *immediate = check(f, "Immediate send", immediate_);
 
-    f = page("Display", "What the windows show.");
-    QCheckBox *toolbar = check(f, "Show toolbar", show_toolbar_);
-    QCheckBox *status = check(f, "Show status bar", show_status_);
-    QCheckBox *large = check(f, "Show large buttons", large_buttons_);
-    QCheckBox *graphics = check(f, "Automatically download HTML graphics", auto_images_);
+    f = page("Composing Mail", "What new messages start with, and how they go out.");
+    auto *stationery = new QComboBox;
+    stationery->addItem("<No Default>");
+    stationery->addItems(QDir(dataPath("stationery")).entryList(QDir::Files, QDir::Name));
+    if (!default_stationery_.isEmpty()) stationery->setCurrentText(default_stationery_);
+    auto *default_sig = new QComboBox;
+    default_sig->addItems({"Standard", "Alternate", "None"});
+    default_sig->setCurrentText(default_sig_);
+    f->addRow("Default Stationery:", stationery);
+    f->addRow("Default signature:", default_sig);
+    QCheckBox *c_wrap = check(f, "Word wrap", wrap_);
+    QCheckBox *c_keep = check(f, "Keep copies", keep_copies_);
+    QCheckBox *c_qp = check(f, "May use quoted-printable", use_qp_);
+    QCheckBox *c_tabs = check(f, "Tabs in body of message", tabs_);
+    QCheckBox *c_sig = check(f, "Show signature while composing", show_sig_);
+
+    f = page("Replying", "How replies are made.");
+    QCheckBox *r_ctrl = check(f, "Map Ctrl+R to \u201cReply to All\u201d", ctrl_r_all_);
+    QCheckBox *r_prio = check(f, "Copy original\u2019s priority to reply", copy_priority_);
+    QCheckBox *r_fcc = check(f, "Automatically Fcc to original mailbox", fcc_);
+    QCheckBox *r_sig = check(f, "Include signature on reply", reply_sig_);
+    QCheckBox *r_sel = check(f, "Quote only the selected text", quote_selected_);
+    QCheckBox *r_multi =
+        check(f, "Generate multiple messages on Reply to multiple messages", multi_reply_);
+    f->addRow(new QLabel("When replying to all:"));
+    QCheckBox *r_self = check(f, "Include yourself", include_self_);
+    QCheckBox *r_cc = check(f, "Put original To: recipients in Cc: field", to_into_cc_);
 
     f = page("Fonts", "The font of messages, read and written; for windows opened next.");
     auto *family = new QFontComboBox;
@@ -1199,6 +1283,49 @@ class Interface {
     const int shown_size = size->value();
     f->addRow("Message font:", family);
     f->addRow("Size:", size);
+
+    f = page("Display", "What the windows show.");
+    QCheckBox *toolbar = check(f, "Show toolbar", show_toolbar_);
+    QCheckBox *status = check(f, "Show status bar", show_status_);
+    QCheckBox *large = check(f, "Show large buttons", large_buttons_);
+    QCheckBox *graphics = check(f, "Automatically download HTML graphics", auto_images_);
+
+    f = page("Viewing Mail", "Message windows and the preview pane.");
+    auto *v_width = new QSpinBox;
+    v_width->setRange(30, 300);
+    v_width->setValue(win_width_);
+    v_width->setSuffix(" characters");
+    auto *v_height = new QSpinBox;
+    v_height->setRange(5, 200);
+    v_height->setValue(win_height_);
+    v_height->setSuffix(" lines");
+    f->addRow("Message window width:", v_width);
+    f->addRow("Message window height:", v_height);
+    QCheckBox *v_preview = check(f, "Show message preview pane", preview_);
+    auto *v_read = new QSpinBox;
+    v_read->setRange(0, 3600);
+    v_read->setValue(preview_secs_);
+    v_read->setSpecialValueText("Never");
+    v_read->setSuffix(" seconds");
+    f->addRow("Mark previewed messages as read after:", v_read);
+    QCheckBox *v_next = check(f, "Automatically open next message", open_next_);
+    QCheckBox *v_zoom = check(f, "Zoom windows when opening", zoom_);
+
+    f = page("Mailboxes", "Mailbox windows.");
+    f->addRow(new QLabel("Show Mailbox Columns:"));
+    static const char *const column_names[Columns] = {
+        "Status", "Priority", "Attachment", "Label", "Sender", "Date", "Size", "Subject"};
+    QList<QCheckBox *> columns;
+    for (int column = 0; column < Columns; ++column)
+      columns << check(f, column_names[column], column_shown_[column]);
+    QCheckBox *b_lines = check(f, "Show mailbox lines", grid_);
+    QCheckBox *b_count =
+        check(f, "Show count of selected messages in Size box", count_selected_);
+    QCheckBox *b_close = check(f, "Close messages with mailbox", close_with_box_);
+    QCheckBox *b_fumlub = check(f, "Select newly inserted messages (FUMLUB)", fumlub_);
+    f->addRow(new QLabel("When dragging in a mailbox:"));
+    QCheckBox *b_drag = check(f, "Allow drag and drop transfers", drag_transfer_);
+    QCheckBox *b_select = check(f, "Allow drag-select of messages", drag_select_);
 
     f = page("Labels", "Click a number to change its colour.");
     QList<QLineEdit *> names;
@@ -1283,6 +1410,41 @@ class Interface {
     keep("warn/trash", w_trash, warn_trash_);
     keep("warn/subject", w_subject, warn_subject_);
     keep("warn/quit", w_quit, warn_quit_);
+    keep("compose/wrap", c_wrap, wrap_);
+    keep("compose/keepcopies", c_keep, keep_copies_);
+    keep("compose/qp", c_qp, use_qp_);
+    keep("compose/tabs", c_tabs, tabs_);
+    keep("compose/showsignature", c_sig, show_sig_);
+    default_stationery_ = stationery->currentIndex() == 0 ? QString() : stationery->currentText();
+    o.setValue("compose/stationery", default_stationery_);
+    default_sig_ = default_sig->currentText();
+    o.setValue("compose/signature", default_sig_);
+    keep("reply/ctrlrall", r_ctrl, ctrl_r_all_);
+    keep("reply/priority", r_prio, copy_priority_);
+    keep("reply/fcc", r_fcc, fcc_);
+    keep("reply/signature", r_sig, reply_sig_);
+    keep("reply/selected", r_sel, quote_selected_);
+    keep("reply/multiple", r_multi, multi_reply_);
+    keep("reply/self", r_self, include_self_);
+    keep("reply/tocc", r_cc, to_into_cc_);
+    win_width_ = v_width->value();
+    o.setValue("view/width", win_width_);
+    win_height_ = v_height->value();
+    o.setValue("view/height", win_height_);
+    keep("view/preview", v_preview, preview_);
+    preview_secs_ = v_read->value();
+    o.setValue("view/previewread", preview_secs_);
+    keep("view/opennext", v_next, open_next_);
+    keep("view/zoom", v_zoom, zoom_);
+    for (int column = 0; column < Columns; ++column)
+      keep(qPrintable(QString("box/column%1").arg(column)), columns[column],
+           column_shown_[column]);
+    keep("box/lines", b_lines, grid_);
+    keep("box/countselected", b_count, count_selected_);
+    keep("box/closemessages", b_close, close_with_box_);
+    keep("box/fumlub", b_fumlub, fumlub_);
+    keep("box/dragtransfer", b_drag, drag_transfer_);
+    keep("box/dragselect", b_select, drag_select_);
     // Only a font the user chose: the box may not be able to show the default.
     if (family->currentFont().family() != shown_family || size->value() != shown_size) {
       QFont font = family->currentFont();
@@ -1302,7 +1464,11 @@ class Interface {
       label_actions_[i]->setText(menuLabel(label_names[i]));
     applyDisplay();
     applySendKeys();
-    for (auto &entry : views_) entry.second.table->viewport()->update();
+    applyReplyKeys();
+    for (auto &entry : views_) {
+      applyMailbox(entry.second);
+      entry.second.table->viewport()->update();
+    }
     logf("options saved");
     say("Options saved");
   }
@@ -1638,9 +1804,43 @@ class Interface {
     QHeaderView *header = view.table->horizontalHeader();
     view.table->sortByColumn(header->sortIndicatorSection(),
                              header->sortIndicatorOrder());
-    view.counter->setText(QString("%1/%2K/0K")
-                              .arg(view.model->rowCount({}))
-                              .arg(view.model->totalK()));
+    view.counter->setText(counterText(view));
+  }
+
+  // The size box: messages/K/0K, with the selected ones first if asked.
+  QString counterText(const View &view) const {
+    const QString base = QString("%1/%2K/0K")
+                             .arg(view.model->rowCount({}))
+                             .arg(view.model->totalK());
+    if (!count_selected_) return base;
+    return QString("%1/").arg(view.table->selectionModel()
+                                  ? view.table->selectionModel()->selectedRows().size()
+                                  : 0) +
+           base;
+  }
+
+  bool unreadAt(const View &view, int row) const {
+    return view.model->text(row, Status) == QString::fromUtf8("\u2022");
+  }
+
+  // The First Unread Message of the Last Unread Block (FUMLUB).
+  void selectFumlub(View &view) {
+    int row = view.model->rowCount({}) - 1;
+    while (row >= 0 && !unreadAt(view, row)) --row;
+    if (row < 0) return;
+    while (row > 0 && unreadAt(view, row - 1)) --row;
+    view.table->selectRow(row);
+    view.table->scrollTo(view.model->index(row, Status));
+  }
+
+  void applyMailbox(View &view) {
+    QHeaderView *header = view.table->horizontalHeader();
+    for (int column = 0; column < Columns; ++column)
+      header->setSectionHidden(column, !column_shown_[column]);
+    view.table->setShowGrid(grid_);
+    view.table->setDragEnabled(drag_transfer_);
+    view.counter->setText(counterText(view));
+    if (view.preview) view.preview->setVisible(preview_);
   }
 
   QList<int> selectedRows() const {
@@ -1654,6 +1854,8 @@ class Interface {
   }
 
   void moveSelected(int target) {
+    QMdiSubWindow *reading =
+        messages_.contains(mdi_.activeSubWindow()) ? mdi_.activeSubWindow() : nullptr;
     const QList<int> rows = selectedRows();
     const int folder = folderOf(view_);
     if (rows.isEmpty() || folder < 0 || target < 0) return;
@@ -1678,6 +1880,12 @@ class Interface {
         4000);
     logf("moved %d of %d from %s to %s", moved, int(ids.size()),
          qPrintable(folders[folder].name), qPrintable(folders[target].name));
+    // Options > Viewing Mail: the next message opens, if it is unread.
+    if (open_next_ && reading && moved > 0) {
+      reading->close();
+      const int row = currentRow();
+      if (row >= 0 && unreadAt(*view_, row)) openMessage(view_->model, row);
+    }
   }
 
   void deleteSelected() {
@@ -3403,8 +3611,11 @@ class Interface {
     rereadFolders(server_op_);
     server_op_ = false;
     deliverArrived();
-    for (const auto &entry : views_)
-      if (cb_.absorb(entry.first) > 0) refresh(entry.first);
+    for (auto &entry : views_)
+      if (cb_.absorb(entry.first) > 0) {
+        refresh(entry.first);
+        if (fumlub_) selectFumlub(entry.second);
+      }
     QString state = QString("%1 new messages").arg(check_new_);
     if (check_errors_ > 0) {
       state += QString(", %1 problems: see Task Status").arg(check_errors_);
@@ -3567,6 +3778,11 @@ class Interface {
       }
       cb_.send_done(send_folder_, id, sent ? 1 : 0);
       if (!sent) logf("ERR send: message %d: %s", id, qPrintable(state));
+      // Options > Composing Mail, "Keep copies": off, the sent one goes to Trash.
+      if (sent && !keep_copies_) {
+        const int trash = folderNamed("Trash");
+        if (trash >= 0 && cb_.move(send_folder_, id, trash)) refresh(trash);
+      }
       for (Task &task : tasks_)
         if (task.id == id) task.state = sent ? state : "Failed: " + state;
     }
@@ -3589,6 +3805,9 @@ class Interface {
     refreshTasks();
     refresh(send_folder_);
     say(QString("Sent %1 of %2").arg(sent).arg(tasks_.size()));
+    for (auto &entry : views_)  // the copies Fcc put in other mailboxes
+      if (entry.first != send_folder_ && cb_.absorb(entry.first) > 0)
+        refresh(entry.first);
     if (send_any_) {
       send_any_ = false;
       checkMail({}, true);  // carries the copies to the server's Sent
@@ -4088,7 +4307,19 @@ class Interface {
     table->setSortingEnabled(true);
     table->setDragEnabled(true);
     table->setDragDropMode(QAbstractItemView::DragOnly);
-    outer->addWidget(table);
+    table->viewport()->installEventFilter(
+        new DragSelectGuard(table, [this] { return drag_select_; }));
+    auto *preview = new QPlainTextEdit;
+    preview->setReadOnly(true);
+    preview->setFont(sheetFont());
+    auto *split = new QSplitter(Qt::Vertical);
+    split->addWidget(table);
+    split->addWidget(preview);
+    split->setStretchFactor(0, 3);
+    split->setStretchFactor(1, 2);
+    outer->addWidget(split);
+    auto *read_timer = new QTimer(table);
+    read_timer->setSingleShot(true);
 
     QObject::connect(table, &QTableView::activated, &window_,
                      [this, model](const QModelIndex &index) {
@@ -4099,6 +4330,12 @@ class Interface {
     // addSubWindow makes it delete itself on close: forget it then, and the
     // next opening builds a new one.
     QObject::connect(sub, &QObject::destroyed, &window_, [this, folder] {
+      if (close_with_box_) {
+        QList<QMdiSubWindow *> open;
+        for (auto m = messages_.cbegin(); m != messages_.cend(); ++m)
+          if (m->folder == folder) open << m.key();
+        for (QMdiSubWindow *w : open) w->close();
+      }
       const auto gone = views_.find(folder);
       if (gone == views_.end()) return;
       if (view_ == &gone->second) view_ = nullptr;
@@ -4107,7 +4344,36 @@ class Interface {
     sub->setWindowTitle(folders[folder].name);
     sub->resize(820, 520);
     View &view = views_[folder];
-    view = View{sub, table, model, counter};
+    view = View{sub, table, model, counter, preview, read_timer};
+    QObject::connect(table->selectionModel(), &QItemSelectionModel::selectionChanged,
+                     &window_, [this, folder] {
+      const auto found = views_.find(folder);
+      if (found == views_.end()) return;
+      View &v = found->second;
+      v.counter->setText(counterText(v));
+      if (!preview_ || !v.preview) return;
+      const QModelIndexList picked = v.table->selectionModel()->selectedRows();
+      if (picked.size() != 1) {
+        v.preview->clear();
+        v.read_timer->stop();
+        return;
+      }
+      const int row = picked.first().row();
+      v.preview->setPlainText(v.model->body(row));
+      v.read_timer->stop();
+      if (preview_secs_ > 0 && unreadAt(v, row)) {
+        const int id = v.model->id(row);
+        QObject::disconnect(v.read_timer, nullptr, nullptr, nullptr);
+        QObject::connect(v.read_timer, &QTimer::timeout, &window_, [this, folder, id] {
+          const auto still = views_.find(folder);
+          if (still == views_.end()) return;
+          const int now = still->second.model->rowOf(id);
+          if (now >= 0) still->second.model->setRead(now, true);
+        });
+        v.read_timer->start(preview_secs_ * 1000);
+      }
+    });
+    applyMailbox(view);
     view_ = &view;
     sub->show();
 
@@ -4229,6 +4495,13 @@ class Interface {
     }
 
     QMdiSubWindow *sub = child(page, who + ", " + subject, text);
+    QSize size = windowSize();
+    if (zoom_) {
+      const QFontMetrics metrics(sheetFont());
+      const int lines = int(content.count('\n')) + 4;
+      size.setHeight(qMin(metrics.lineSpacing() * lines + 70, mdi_.height() - 30));
+    }
+    sub->resize(size);
     messages_[sub] = OpenMessage{folder, id, text};
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { messages_.remove(sub); });
@@ -4367,26 +4640,85 @@ class Interface {
                     : from.mid(open + 1).section('>', 0, 0).trimmed();
   }
 
-  void reply(bool all, const QString &extra = "") {
-    int folder = 0, id = 0;
-    if (!currentMessage(&folder, &id)) return;
+  // The priority of a message, 1 to 5, from its X-Priority.
+  int priorityOf(int folder, int id) {
+    const QString value = header(folder, id, "x-priority").trimmed();
+    const int n = value.isEmpty() ? 3 : value.left(1).toInt();
+    return n >= 1 && n <= 5 ? n : 3;
+  }
+
+  // Options > Replying, "Quote only the selected text".
+  QString replyText(int folder, int id) {
+    if (quote_selected_) {
+      const auto open = messages_.constFind(mdi_.activeSubWindow());
+      if (open != messages_.constEnd() && open->folder == folder && open->id == id) {
+        const QString picked = open->text->textCursor().selectedText();
+        if (!picked.isEmpty()) return QString(picked).replace(QChar(0x2029), '\n');
+      }
+    }
+    return messageText(folder, id);
+  }
+
+  struct ReplyParts {
+    QString to, cc, content;
+  };
+
+  ReplyParts replyParts(int folder, int id, bool all) {
+    ReplyParts r;
     const QString reply_to = header(folder, id, "reply-to");
-    QString to = reply_to.isEmpty() ? header(folder, id, "from") : reply_to;
-    QString cc;
+    r.to = reply_to.isEmpty() ? header(folder, id, "from") : reply_to;
     if (all) {
+      QString others;
       for (const char *name : {"to", "cc"})
         for (const QString &item : header(folder, id, name).split(',')) {
           const QString one = item.trimmed();
-          if (!one.isEmpty() && !one.contains(selfAddress(), Qt::CaseInsensitive))
-            cc += (cc.isEmpty() ? "" : ", ") + one;
+          if (one.isEmpty()) continue;
+          if (!include_self_ && one.contains(selfAddress(), Qt::CaseInsensitive))
+            continue;
+          others += (others.isEmpty() ? "" : ", ") + one;
         }
+      if (to_into_cc_) r.cc = others;
+      else if (!others.isEmpty()) r.to += ", " + others;
     }
-    const QString who = header(folder, id, "from");
-    const QString content = "At " + header(folder, id, "date") + ", " + who +
-                            " wrote:\n\n" + quoted(messageText(folder, id)) +
-                            extra;
-    compose(to, withPrefix("Re:", header(folder, id, "subject")), content, 1,
-            folder, id, -1, "", cc);
+    r.content = "At " + header(folder, id, "date") + ", " + header(folder, id, "from") +
+                " wrote:\n\n" + quoted(replyText(folder, id));
+    return r;
+  }
+
+  void reply(bool all, const QString &extra = "") {
+    const bool reading = messages_.contains(mdi_.activeSubWindow());
+    const QList<int> rows = reading ? QList<int>() : selectedRows();
+    if (rows.size() > 1 && view_) {
+      const int folder = view_->model->folder();
+      QList<int> ids;
+      for (int row : rows) ids << view_->model->id(row);
+      if (multi_reply_) {
+        for (int id : ids) replyOne(folder, id, all, extra);
+        return;
+      }
+      // One message to every sender, quoting each.
+      ReplyParts joined;
+      for (int id : ids) {
+        const ReplyParts r = replyParts(folder, id, all);
+        joined.to += (joined.to.isEmpty() ? "" : ", ") + r.to;
+        if (!r.cc.isEmpty()) joined.cc += (joined.cc.isEmpty() ? "" : ", ") + r.cc;
+        joined.content += r.content + "\n";
+      }
+      compose(joined.to, withPrefix("Re:", header(folder, ids.first(), "subject")),
+              joined.content + extra, 1, folder, ids.first(), -1, "", joined.cc,
+              copy_priority_ ? priorityOf(folder, ids.first()) : 3);
+      return;
+    }
+    int folder = 0, id = 0;
+    if (!currentMessage(&folder, &id)) return;
+    replyOne(folder, id, all, extra);
+  }
+
+  void replyOne(int folder, int id, bool all, const QString &extra) {
+    const ReplyParts r = replyParts(folder, id, all);
+    compose(r.to, withPrefix("Re:", header(folder, id, "subject")), r.content + extra,
+            1, folder, id, -1, "", r.cc,
+            copy_priority_ ? priorityOf(folder, id) : 3);
   }
 
   void forward() {
@@ -4454,6 +4786,7 @@ class Interface {
     QToolButton *encrypt;
     QToolButton *sign;
     QComboBox *signature;
+    QComboBox *priority;
   };
 
   Composer *activeComposer() {
@@ -4489,13 +4822,27 @@ class Interface {
         return;
     }
     if (queue && c->kind != 3) {
-      const QString choice = c->signature->currentText().toLower();
-      const QString signature =
-          choice == "none" ? "" : fileText(dataPath("signature-" + choice));
-      if (!signature.isEmpty() && !text.trimmed().endsWith(signature.trimmed()))
+      const QString signature = signatureText(c->signature->currentText());
+      // Already on the sheet (Show signature while composing), wherever the
+      // user went on writing: not twice.
+      if (!signature.isEmpty() && !text.trimmed().endsWith(signature.trimmed()) &&
+          !text.contains("\n-- \n" + signature.trimmed()))
         text += "\n-- \n" + signature;
     }
-    const QByteArray sheet = text.toUtf8();
+    if (queue && wrap_ && c->kind != 3) text = wrapped(text);
+    // Private to Mail_Compose, never sent: the priority, quoted-printable,
+    // and whether a reply wants its copy in the original's mailbox.
+    const bool fcc = fcc_ && c->kind == 1 && c->origin_folder >= 0 &&
+                     !(folders[c->origin_folder].name == "In" &&
+                       folders[c->origin_folder].depth > 0) &&
+                     folders[c->origin_folder].depth > 0;
+    const QByteArray sheet =
+        (QString("X-GrumpyDove-Options: priority=%1; qp=%2; fcc=%3\n")
+             .arg(c->priority->currentIndex() + 1)
+             .arg(use_qp_ ? 1 : 0)
+             .arg(fcc ? 1 : 0) +
+         text)
+            .toUtf8();
     char status[2048];
     const int result = cb_.compose(
         out, sheet.constData(), sheet.size(), queue ? 1 : 0,
@@ -4534,6 +4881,58 @@ class Interface {
     }
     logf("send immediately: message %d", id);
     sendQueued({}, {id});
+  }
+
+  QString signatureText(const QString &choice) const {
+    const QString name = choice.toLower();
+    return name == "none" ? QString() : fileText(dataPath("signature-" + name));
+  }
+
+  // Options > Composing Mail, "Word wrap": lines of the body over 76
+  // characters break at a space; quoted lines stay as they are.
+  static QString wrapped(const QString &sheet) {
+    const int split = sheet.indexOf("\n\n");
+    if (split < 0) return sheet;
+    QStringList out;
+    for (QString line : sheet.mid(split + 2).split('\n')) {
+      while (line.size() > 76 && !line.startsWith('>')) {
+        const int cut = line.lastIndexOf(' ', 76);
+        if (cut <= 0) break;
+        out << line.left(cut);
+        line = line.mid(cut + 1);
+      }
+      out << line;
+    }
+    return sheet.left(split + 2) + out.join('\n');
+  }
+
+  // The window size of Options > Viewing Mail, in characters and lines.
+  QSize windowSize() const {
+    const QFontMetrics metrics(sheetFont());
+    const int w = metrics.averageCharWidth() * win_width_ + 48;
+    const int h = metrics.lineSpacing() * win_height_ + 80;
+    return QSize(qMin(w, qMax(320, mdi_.width() - 30)),
+                 qMin(h, qMax(240, mdi_.height() - 30)));
+  }
+
+  // Options > Composing Mail, "Default Stationery".
+  void newMessage() {
+    if (!default_stationery_.isEmpty()) {
+      const QString sheet = fileText(dataPath("stationery/" + default_stationery_));
+      if (!sheet.isEmpty()) {
+        compose("", "", "", 0, -1, -1, -1, sheet);
+        return;
+      }
+    }
+    compose("", "", "");
+  }
+
+  void applyReplyKeys() {
+    if (!reply_action_ || !reply_all_action_) return;
+    reply_action_->setShortcut(ctrl_r_all_ ? QKeySequence()
+                                           : QKeySequence(Qt::CTRL | Qt::Key_R));
+    reply_all_action_->setShortcut(ctrl_r_all_ ? QKeySequence(Qt::CTRL | Qt::Key_R)
+                                               : QKeySequence());
   }
 
   void attachFile() {
@@ -4600,7 +4999,7 @@ class Interface {
   void compose(const QString &to, const QString &subject, const QString &content,
                int kind = 0, int origin_folder = -1, int origin_id = -1,
                int draft = -1, const QString &whole = "",
-               const QString &cc = "") {
+               const QString &cc = "", int priority = 3) {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
@@ -4612,8 +5011,10 @@ class Interface {
       bar->addWidget(box);
       return box;
     };
-    choice({"Normal", "High", "Low"});
+    QComboBox *priority_box = choice({"Highest", "High", "Normal", "Low", "Lowest"});
+    priority_box->setCurrentIndex(qBound(1, priority, 5) - 1);
     QComboBox *signature = choice({"Standard", "None", "Alternate"});
+    signature->setCurrentText(kind == 1 && !reply_sig_ ? QString("None") : default_sig_);
     choice({"MIME", "Uuencode"});
     auto toggle = [this, bar](const QString &label) {
       QToolButton *button = barButton(bar, label);
@@ -4630,11 +5031,17 @@ class Interface {
 
     auto *text = new QPlainTextEdit;
     text->setFont(sheetFont());
-    text->setTabChangesFocus(false);
+    text->setTabChangesFocus(!tabs_);
+    QString body = content;
+    // Options > Composing Mail: the signature on the sheet from the start.
+    if (show_sig_ && whole.isEmpty() && kind != 3) {
+      const QString sig = signatureText(signature->currentText());
+      if (!sig.isEmpty()) body += "\n-- \n" + sig;
+    }
     text->setPlainText(whole.isEmpty()
                            ? "To: " + to + "\nFrom: " + fromLine() +
                                  "\nSubject: " + subject + "\nCc: " + cc +
-                                 "\nBcc: \nAttached: \n\n" + content
+                                 "\nBcc: \nAttached: \n\n" + body
                            : whole);
     QTextCursor cursor = text->textCursor();
     cursor.setPosition(4 + to.size());
@@ -4644,8 +5051,9 @@ class Interface {
     QMdiSubWindow *sub =
         child(page, subject.isEmpty() ? "No Recipient, No Subject" : subject,
               text);
+    sub->resize(windowSize());
     composers_[sub] = Composer{kind, origin_folder, origin_id, draft,
-                               text, encrypt, sign, signature};
+                               text, encrypt, sign, signature, priority_box};
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { composers_.remove(sub); });
     QObject::connect(queue, &QToolButton::clicked, &window_, [this] {
@@ -4710,6 +5118,18 @@ class Interface {
   QAction *send_now_action_ = nullptr, *queue_action_ = nullptr;
   QList<QAction *> label_actions_;
   CloseGuard *close_guard_ = nullptr;
+  bool wrap_ = true, keep_copies_ = true, use_qp_ = true, tabs_ = true,
+       show_sig_ = false;
+  QString default_stationery_, default_sig_ = "Standard";
+  bool ctrl_r_all_ = false, copy_priority_ = false, fcc_ = false, reply_sig_ = true,
+       quote_selected_ = false, multi_reply_ = false, include_self_ = false,
+       to_into_cc_ = false;
+  int win_width_ = 80, win_height_ = 20, preview_secs_ = 2;
+  bool preview_ = false, open_next_ = false, zoom_ = false;
+  bool column_shown_[Columns] = {true, true, true, true, true, true, true, true};
+  bool grid_ = false, count_selected_ = false, close_with_box_ = false,
+       fumlub_ = false, drag_transfer_ = true, drag_select_ = true;
+  QAction *reply_action_ = nullptr, *reply_all_action_ = nullptr;
   qint64 grace_ = 0;
   QLabel *offline_label_ = nullptr;
   QAction *offline_action_ = nullptr;
