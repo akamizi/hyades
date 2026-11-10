@@ -1022,33 +1022,211 @@ class Interface {
     dialog.exec();
   }
 
-  // The sender of the current message, with no key: Special > Add Sender's Key
-  // is the way to record one.
+  // Special > Make Address Book Entry, as in Eudora: from Address Book
+  // entries selected, a group of their nicknames; from messages, their
+  // senders, or every recipient of a message sent.
   void makeBookEntry() {
-    int folder = 0, id = 0;
-    if (!currentMessage(&folder, &id)) return;
-    char sender[2048];
-    const int n = cb_.sender(folder, id, sender, sizeof sender);
-    const QStringList who = QString::fromUtf8(sender, n).split('\t');
-    if (who.size() != 2 || who[1].isEmpty()) {
-      say("This message has no sender's address");
+    loadBook();
+    loadRemote();
+    QStringList items;
+    if (book_sub_ && mdi_.activeSubWindow() == book_sub_ && book_table_) {
+      QList<int> rows;
+      for (const QModelIndex &index : book_table_->selectionModel()->selectedRows())
+        rows << index.row();
+      std::sort(rows.begin(), rows.end());
+      for (int row : rows)
+        if (row < contacts_.size()) {
+          items << entryText(contacts_[row]);
+        } else if (row - contacts_.size() < remote_.size()) {
+          const RemoteContact &r = remote_[row - contacts_.size()];
+          items << (r.name.isEmpty() ? r.address : r.name + " <" + r.address + ">");
+        }
+    } else {
+      QList<QPair<int, int>> chosen;
+      int folder = 0, id = 0;
+      if (messages_.contains(mdi_.activeSubWindow())) {
+        if (currentMessage(&folder, &id)) chosen << qMakePair(folder, id);
+      } else if (view_) {
+        for (int row : selectedRows()) chosen << qMakePair(view_->model->folder(), view_->model->id(row));
+      }
+      QSet<QString> have;
+      for (const auto &one : chosen) {
+        const QString box = folders[one.first].name;
+        const bool sent = box == "Out" || box == "Sent";
+        QStringList found;
+        for (const char *name : sent ? QList<const char *>{"to", "cc", "bcc"}
+                                     : QList<const char *>{"from"})
+          found << listItems(header(one.first, one.second, name));
+        for (const QString &item : found) {
+          const QString key =
+              (item.contains('<') ? item.section('<', 1).section('>', 0, 0) : item)
+                  .trimmed()
+                  .toLower();
+          if (key.isEmpty() || have.contains(key)) continue;
+          have << key;
+          items << item;
+        }
+      }
+    }
+    if (items.isEmpty()) {
+      say("Select messages, or entries in the Address Book, first");
       return;
     }
-    bool ok = false;
-    const QString name = QInputDialog::getText(
-        &window_, "Make Address Book Entry", "Name for " + who[1] + ":",
-        QLineEdit::Normal, who[0], &ok).trimmed();
-    if (!ok) return;
-    loadBook();
-    for (const Contact &c : contacts_)
-      if (c.address.compare(who[1], Qt::CaseInsensitive) == 0) {
-        say("Already in the Address Book: " + who[1]);
+    Contact c;
+    c.address = items.join(", ");
+    if (items.size() == 1 && items[0].contains('@')) {
+      // One person: the name apart, the nickname from it.
+      const QString item = items[0];
+      const QString address =
+          item.contains('<') ? item.section('<', 1).section('>', 0, 0).trimmed() : item;
+      QString name = item.contains('<') ? item.section('<', 0, 0).trimmed() : QString();
+      if (name.startsWith('"') && name.endsWith('"') && name.size() > 1)
+        name = name.mid(1, name.size() - 2);
+      c.name = name;
+      c.address = address;
+      c.nickname = name.isEmpty() ? address.section('@', 0, 0) : name;
+    }
+    QString book = "Local";
+    if (!contactDialog(&c, &book, true, "Make Address Book Entry", -1, true)) return;
+    if (book != "Local") {
+      const Account *b = bookNamed(book);
+      if (b) runBooks(bookLine("P", *b, "", c.name, c.address));
+      return;
+    }
+    const bool group = c.address.contains(',') || !c.address.contains('@');
+    int at = nicknamed(c.nickname);
+    if (at >= 0) {
+      QMessageBox ask(QMessageBox::Question, "Make Address Book Entry",
+                      "The nickname " + c.nickname + " is taken. Add these addresses "
+                      "to it, or replace its addresses?",
+                      QMessageBox::Cancel, &window_);
+      QPushButton *add_to = ask.addButton("Add", QMessageBox::AcceptRole);
+      QPushButton *replace = ask.addButton("Replace", QMessageBox::DestructiveRole);
+      ask.exec();
+      Contact &old = contacts_[at];
+      if (ask.clickedButton() == add_to) {
+        QStringList merged = listItems(old.address);
+        for (const QString &item : listItems(c.address))
+          if (!merged.contains(item, Qt::CaseInsensitive)) merged << item;
+        old.address = merged.join(", ");
+        old.recipient = old.recipient || c.recipient;
+      } else if (ask.clickedButton() == replace) {
+        const bool same = old.address.compare(c.address, Qt::CaseInsensitive) == 0;
+        old.name = c.name;
+        old.address = c.address;
+        old.recipient = c.recipient;
+        if (!same) {
+          old.fingerprint.clear();
+          old.verified = false;
+        }
+      } else {
         return;
       }
-    contacts_ << Contact{name, who[1], "", false};
+      if (old.address.contains(',')) {
+        old.fingerprint.clear();
+        old.verified = false;
+      }
+    } else {
+      // One address already in the book, with its key: that entry gets the
+      // nickname, not a twin.
+      at = -1;
+      for (int i = 0; i < contacts_.size() && !group; ++i)
+        if (contacts_[i].nickname.isEmpty() &&
+            contacts_[i].address.compare(c.address, Qt::CaseInsensitive) == 0)
+          at = i;
+      if (at >= 0) {
+        contacts_[at].nickname = c.nickname;
+        if (!c.name.isEmpty()) contacts_[at].name = c.name;
+        contacts_[at].recipient = c.recipient;
+      } else {
+        contacts_ << c;
+      }
+    }
     saveBook();
     refreshBook();
-    say("Added to the Address Book: " + who[1]);
+    logf("address book: entry %s", qPrintable(entryLabel(c)));
+    say("In the Address Book: " + entryLabel(c));
+  }
+
+  // A Recipient List submenu, filled each time it opens.
+  void recipientMenu(QMenu *menu, std::function<void(int)> chosen) {
+    QObject::connect(menu, &QMenu::aboutToShow, &window_, [this, menu, chosen] {
+      menu->clear();
+      loadBook();
+      for (int i = 0; i < contacts_.size(); ++i)
+        if (contacts_[i].recipient)
+          add(menu, menuLabel(entryLabel(contacts_[i])), {}, [chosen, i] { chosen(i); });
+      if (menu->isEmpty())
+        menu->addAction("(none: Address Book, Add to Recipient List)")->setEnabled(false);
+    });
+  }
+
+  // Edit > Insert Recipient: at the cursor of the message being written,
+  // with a comma where one is needed; with Shift, the addresses themselves.
+  void insertRecipient(int entry) {
+    Composer *c = activeComposer();
+    if (!c || entry < 0 || entry >= contacts_.size()) {
+      say("Insert Recipient works in a message being written");
+      return;
+    }
+    QString what = entryText(contacts_[entry]);
+    if (QApplication::keyboardModifiers().testFlag(Qt::ShiftModifier)) {
+      QStringList found;
+      QString unknown;
+      QSet<QString> seen;
+      if (expandList(what, &found, &unknown, &seen)) what = found.join(", ");
+    }
+    QTextCursor cursor = c->text->textCursor();
+    const QString before = cursor.block().text().left(cursor.positionInBlock()).trimmed();
+    bool header = true;
+    for (QTextBlock b = c->text->document()->begin(); b.isValid() && b != cursor.block();
+         b = b.next())
+      if (b.text().trimmed().isEmpty()) header = false;
+    if (header && !before.isEmpty() && !before.endsWith(':') && !before.endsWith(','))
+      what = ", " + what;
+    cursor.insertText(what);
+    c->text->setTextCursor(cursor);
+  }
+
+  // Special > Add as Recipient: the selected address or nickname.
+  void addAsRecipient() {
+    QString picked;
+    QWidget *focus = QApplication::focusWidget();
+    if (auto *plain = qobject_cast<QPlainTextEdit *>(focus))
+      picked = plain->textCursor().selectedText();
+    else if (auto *rich = qobject_cast<QTextEdit *>(focus))
+      picked = rich->textCursor().selectedText();
+    else if (auto *line = qobject_cast<QLineEdit *>(focus))
+      picked = line->selectedText();
+    picked = picked.trimmed();
+    if (picked.isEmpty()) {
+      say("Select an address or a nickname first");
+      return;
+    }
+    loadBook();
+    int at = nicknamed(picked);
+    if (at < 0 && !picked.contains('@')) {
+      say("\"" + picked + "\" is not an address, nor a nickname");
+      return;
+    }
+    if (at < 0) {
+      const QString address = picked.contains('<')
+                                  ? picked.section('<', 1).section('>', 0, 0).trimmed()
+                                  : picked;
+      QString name = picked.contains('<') ? picked.section('<', 0, 0).trimmed() : QString();
+      if (name.startsWith('"') && name.endsWith('"') && name.size() > 1)
+        name = name.mid(1, name.size() - 2);
+      for (int i = 0; i < contacts_.size() && at < 0; ++i)
+        if (contacts_[i].address.compare(address, Qt::CaseInsensitive) == 0) at = i;
+      if (at < 0) {
+        contacts_ << Contact{name, address, "", false};
+        at = contacts_.size() - 1;
+      }
+    }
+    contacts_[at].recipient = true;
+    saveBook();
+    refreshBook();
+    say("On the Recipient List: " + entryLabel(contacts_[at]));
   }
 
   void buildMenus() {
@@ -1085,6 +1263,8 @@ class Interface {
         [this] { openFind(); });
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
+    recipientMenu(edit->addMenu("Insert &Recipient"),
+                  [this](int i) { insertRecipient(i); });
     add(edit, "Check Spe&lling", Qt::CTRL | Qt::Key_6, [this] { checkSpelling(); });
     QMenu *sort = edit->addMenu("S&ort");
     const QList<QPair<QString, int>> sorts = {
@@ -1114,6 +1294,13 @@ class Interface {
     add(message, "&Forward", {}, [this] { forward(); });
     add(message, "Re&direct", {}, [this] { redirect(); });
     add(message, "Send A&gain", {}, [this] { sendAgain(); });
+    recipientMenu(message->addMenu("New Message T&o"), [this](int i) {
+      compose(entryText(contacts_[i]), "", "");
+    });
+    recipientMenu(message->addMenu("Forward To"),
+                  [this](int i) { forward(entryText(contacts_[i])); });
+    recipientMenu(message->addMenu("Redirect To"),
+                  [this](int i) { redirect(entryText(contacts_[i])); });
     QMenu *new_with = message->addMenu("New Message &With");
     QMenu *reply_with = message->addMenu("Reply W&ith");
     QObject::connect(new_with, &QMenu::aboutToShow, &window_, [this, new_with] {
@@ -1158,6 +1345,10 @@ class Interface {
         [this] { addSendersKey(true); });
     add(special, "Make Address Book &Entry...", Qt::CTRL | Qt::Key_K,
         [this] { makeBookEntry(); });
+    add(special, "Add as &Recipient", {}, [this] { addAsRecipient(); });
+    recipientMenu(special->addMenu("Remove Rec&ipient"), [this](int i) {
+      setRecipients({i}, false);
+    });
     special->addSeparator();
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
 
@@ -2518,7 +2709,8 @@ class Interface {
     loadBook();
     loadRemote();
     QSet<QString> known;
-    for (const Contact &c : contacts_) known << c.address.trimmed().toLower();
+    for (const Contact &c : contacts_)
+      for (const QString &a : listItems(c.address)) known << a.toLower();
     for (const RemoteContact &c : remote_) known << c.address.trimmed().toLower();
     return known;
   }
@@ -2669,9 +2861,13 @@ class Interface {
 
   // ------- PGP and the Address Book -------
 
+  // A person, or a group when the address holds several addresses or
+  // nicknames, comma-separated; only a single address carries a key.
   struct Contact {
     QString name, address, fingerprint;
     bool verified = false;
+    QString nickname;        // what can be written in To, Cc and Bcc instead
+    bool recipient = false;  // on the Recipient List
   };
 
   QString bookPath() const {
@@ -2685,10 +2881,12 @@ class Interface {
     if (!file.open(QIODevice::ReadOnly)) return;
     for (const QByteArray &line : file.readAll().split('\n')) {
       const QList<QByteArray> cells = line.split('\t');
-      if (cells.size() != 4) continue;
+      if (cells.size() != 4 && cells.size() != 6) continue;  // 4: before nicknames
       contacts_ << Contact{QString::fromUtf8(cells[0]),
                            QString::fromUtf8(cells[1]),
-                           QString::fromUtf8(cells[2]), cells[3] == "verified"};
+                           QString::fromUtf8(cells[2]), cells[3] == "verified",
+                           cells.size() == 6 ? QString::fromUtf8(cells[4]) : QString(),
+                           cells.size() == 6 && cells[5] == "recipient"};
     }
   }
 
@@ -2698,11 +2896,101 @@ class Interface {
     if (file.open(QIODevice::WriteOnly)) {
       for (const Contact &c : contacts_)
         file.write((c.name + '\t' + c.address + '\t' + c.fingerprint + '\t' +
-                    (c.verified ? "verified" : "unverified") + '\n')
+                    (c.verified ? "verified" : "unverified") + '\t' + c.nickname +
+                    '\t' + (c.recipient ? "recipient" : "") + '\n')
                        .toUtf8());
       if (file.commit()) return;
     }
     logf("ERR address book: cannot write %s", qPrintable(bookPath()));
+  }
+
+  // ------- Nicknames and the Recipient List
+
+  // The items of an address list: commas or line ends between them.
+  static QStringList listItems(const QString &text) {
+    QStringList items;
+    for (const QString &line : text.split('\n'))
+      for (const QString &item : line.split(','))
+        if (!item.trimmed().isEmpty()) items << item.trimmed();
+    return items;
+  }
+
+  // The local entry with this nickname, any case, or -1.
+  int nicknamed(const QString &nick) const {
+    if (nick.isEmpty()) return -1;
+    for (int i = 0; i < contacts_.size(); ++i)
+      if (contacts_[i].nickname.compare(nick, Qt::CaseInsensitive) == 0) return i;
+    return -1;
+  }
+
+  // What an entry puts on a line: its nickname, else its name and address.
+  static QString entryText(const Contact &c) {
+    if (!c.nickname.isEmpty()) return c.nickname;
+    return c.name.isEmpty() || c.address.contains(',') ? c.address
+                                                      : c.name + " <" + c.address + ">";
+  }
+
+  // The name an entry is shown by in the Recipient List menus.
+  static QString entryLabel(const Contact &c) {
+    return !c.nickname.isEmpty() ? c.nickname : !c.name.isEmpty() ? c.name : c.address;
+  }
+
+  // An address list with every nickname replaced by its addresses, nested
+  // groups too; a nickname met twice goes once. False with the first item that
+  // is neither an address nor a nickname in *unknown.
+  bool expandList(const QString &text, QStringList *out, QString *unknown,
+                  QSet<QString> *seen) const {
+    for (const QString &item : listItems(text)) {
+      if (item.contains('@')) {
+        *out << item;
+        continue;
+      }
+      const int at = nicknamed(item);
+      if (at < 0) {
+        *unknown = item;
+        return false;
+      }
+      if (seen->contains(item.toLower())) continue;
+      *seen << item.toLower();
+      const Contact &c = contacts_[at];
+      const QStringList inner = listItems(c.address);
+      if (inner.size() == 1 && inner[0].contains('@') && !inner[0].contains('<') &&
+          !c.name.isEmpty())
+        *out << c.name + " <" + inner[0] + ">";
+      else if (!expandList(c.address, out, unknown, seen))
+        return false;
+    }
+    return true;
+  }
+
+  // The sheet with the nicknames of its To, Cc and Bcc lines expanded, each
+  // address once. False, with *unknown, when an item is no address and no
+  // nickname.
+  bool expandSheet(QString *text, QString *unknown) {
+    loadBook();
+    QStringList lines = text->split('\n');
+    for (QString &line : lines) {
+      if (line.trimmed().isEmpty()) break;  // the body begins
+      const QString name = line.section(':', 0, 0).trimmed().toLower();
+      if (name != "to" && name != "cc" && name != "bcc") continue;
+      QStringList found;
+      QSet<QString> seen;
+      if (!expandList(line.section(':', 1), &found, unknown, &seen)) return false;
+      QStringList once;
+      QSet<QString> have;
+      for (const QString &item : found) {
+        const QString key =
+            (item.contains('<') ? item.section('<', 1).section('>', 0, 0) : item)
+                .trimmed()
+                .toLower();
+        if (have.contains(key)) continue;
+        have << key;
+        once << item;
+      }
+      line = line.section(':', 0, 0) + ": " + once.join(", ");
+    }
+    *text = lines.join('\n');
+    return true;
   }
 
   QHash<QString, PgpKey> keyring() const {
@@ -2941,7 +3229,8 @@ class Interface {
         lines << QString::fromUtf8(raw);
     }
     QSet<QString> known;
-    for (const Contact &c : contacts_) known << c.address.toLower();
+    for (const Contact &c : contacts_)
+      for (const QString &a : listItems(c.address)) known << a.toLower();
     int added = 0;
     QString name;
     QStringList addresses;
@@ -2979,15 +3268,22 @@ class Interface {
       const Contact &c = contacts_[i];
       const auto key = keys.constFind(c.fingerprint);
       const bool have = key != keys.constEnd();
+      const bool group = c.address.contains(',') || !c.address.contains('@');
       fill(book_table_, i,
-           {"Local", c.name, c.address, c.fingerprint,
-            c.verified ? "verified" : "unverified",
-            have ? QString::fromStdString(key->validity) : "not in keyring",
+           {"Local", c.nickname, c.name, c.address, c.recipient ? "yes" : "",
+            c.fingerprint, group ? "" : c.verified ? "verified" : "unverified",
+            group ? "" : have ? QString::fromStdString(key->validity) : "not in keyring",
             have ? QString::fromStdString(key->expires) : ""});
+      // Bold, as in Eudora: on the Recipient List.
+      for (int column = 0; column < book_table_->columnCount() && c.recipient; ++column) {
+        QFont font = book_table_->item(i, column)->font();
+        font.setBold(true);
+        book_table_->item(i, column)->setFont(font);
+      }
     }
     for (int i = 0; i < remote_.size(); ++i)
       fill(book_table_, contacts_.size() + i,
-           {remote_[i].book, remote_[i].name, remote_[i].address, "", "", "", ""});
+           {remote_[i].book, "", remote_[i].name, remote_[i].address, "", "", "", "", ""});
   }
 
   void loadRemote() {
@@ -3179,53 +3475,179 @@ class Interface {
   }
 
   // New and Edit: row < 0 is new. A remote row is written to its server.
-  void editContact(int row) {
-    const bool is_new = row < 0;
-    const bool is_remote = row >= contacts_.size();
+  // Eudora's entry: nickname, full name, addresses or nicknames, the
+  // Recipient List. A CardDAV book takes a name and one address only.
+  // Self: the entry's own row, whose nickname it may keep; taken: a nickname
+  // already in use is the caller's to settle.
+  bool contactDialog(Contact *c, QString *book, bool is_new, const QString &title,
+                     int self, bool taken = false) {
     QDialog dialog(&window_);
-    dialog.setWindowTitle(is_new ? "New Contact" : "Edit Contact");
+    dialog.setWindowTitle(title);
     auto *form = new QFormLayout(&dialog);
-    auto *name = new QLineEdit(is_new ? QString()
-                               : is_remote ? remote_[row - contacts_.size()].name
-                                           : contacts_[row].name);
-    auto *address = new QLineEdit(is_new ? QString()
-                                  : is_remote ? remote_[row - contacts_.size()].address
-                                              : contacts_[row].address);
+    auto *nick = new QLineEdit(c->nickname);
+    auto *name = new QLineEdit(c->name);
+    auto *addresses = new QPlainTextEdit(listItems(c->address).join('\n'));
+    addresses->setTabChangesFocus(true);
+    addresses->setMinimumHeight(addresses->fontMetrics().height() * 5);
+    auto *recipient = new QCheckBox("Put it on the Recipient List");
+    recipient->setChecked(c->recipient);
     auto *where = new QComboBox;
     where->addItem("Local");
     for (const Account &b : books_) where->addItem(b.name);
-    if (!is_new) {
-      where->setCurrentText(is_remote ? remote_[row - contacts_.size()].book : "Local");
-      where->setEnabled(false);
-    }
-    form->addRow("Name:", name);
-    form->addRow("Address:", address);
+    where->setCurrentText(*book);
+    where->setEnabled(is_new);
+    form->addRow("Nickname:", nick);
+    form->addRow("Full Name:", name);
+    form->addRow("Addresses or nicknames,\none per line:", addresses);
+    form->addRow(recipient);
     form->addRow("Address Book:", where);
-    auto *buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    const auto local = [nick, recipient, where] {
+      const bool on = where->currentText() == "Local";
+      nick->setEnabled(on);
+      recipient->setEnabled(on);
+    };
+    QObject::connect(where, &QComboBox::currentTextChanged, &dialog, local);
+    local();
+    auto *buttons =
+        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted) return;
-    const QString n = name->text().trimmed(), a = address->text().trimmed();
-    if (a.indexOf('@') < 1) {
-      say("That is not an email address");
-      return;
+    while (dialog.exec() == QDialog::Accepted) {
+      const QStringList items = listItems(addresses->toPlainText());
+      const QString n = nick->text().trimmed();
+      const bool on_server = where->currentText() != "Local";
+      QString wrong;
+      if (items.isEmpty())
+        wrong = "Write at least one address.";
+      else if (on_server && (items.size() != 1 || !items[0].contains('@')))
+        wrong = "A server's address book takes one address.";
+      else if (!on_server && (n.contains(',') || n.contains('@')))
+        wrong = "A nickname has no comma and no @.";
+      else if (!on_server && !taken && nicknamed(n) >= 0 && nicknamed(n) != self)
+        wrong = "The nickname " + n + " is taken.";
+      for (const QString &item : items)
+        if (wrong.isEmpty() && !item.contains('@') &&
+            (nicknamed(item) < 0 || nicknamed(item) == self))
+          wrong = "\"" + item + "\" is not an address, nor another entry's nickname.";
+      if (!wrong.isEmpty()) {
+        QMessageBox::warning(&dialog, title, wrong);
+        continue;
+      }
+      c->nickname = on_server ? QString() : n;
+      c->name = name->text().trimmed();
+      c->address = items.join(", ");
+      c->recipient = !on_server && recipient->isChecked();
+      *book = where->currentText();
+      return true;
     }
-    if (where->currentText() != "Local") {
-      const Account *b = bookNamed(where->currentText());
+    return false;
+  }
+
+  void editContact(int row) {
+    const bool is_new = row < 0;
+    const bool is_remote = row >= contacts_.size();
+    Contact c;
+    QString book = "Local";
+    if (is_remote) {
+      const RemoteContact &r = remote_[row - contacts_.size()];
+      c.name = r.name;
+      c.address = r.address;
+      book = r.book;
+    } else if (!is_new) {
+      c = contacts_[row];
+    }
+    if (!contactDialog(&c, &book, is_new, is_new ? "New Entry" : "Edit Entry",
+                       is_new || is_remote ? -1 : row))
+      return;
+    if (book != "Local") {
+      const Account *b = bookNamed(book);
       if (b) runBooks(bookLine(
-          "P", *b, is_new ? "" : remote_[row - contacts_.size()].resource, n,
-          is_new ? a : a + QChar(31) + remote_[row - contacts_.size()].address));
+          "P", *b, is_new ? "" : remote_[row - contacts_.size()].resource, c.name,
+          is_new ? c.address : c.address + QChar(31) + remote_[row - contacts_.size()].address));
       return;
     }
-    if (is_new) contacts_ << Contact{n, a, "", false};
-    else {
-      contacts_[row].name = n;
-      contacts_[row].address = a;
+    if (c.address.contains(',') || !c.address.contains('@')) {  // a group: no key
+      c.fingerprint.clear();
+      c.verified = false;
     }
+    if (is_new) contacts_ << c;
+    else contacts_[row] = c;
     saveBook();
     refreshBook();
+  }
+
+  // The composition window used last, if one is open.
+  QMdiSubWindow *lastComposerWindow() {
+    const QList<QMdiSubWindow *> order =
+        mdi_.subWindowList(QMdiArea::ActivationHistoryOrder);
+    for (int i = order.size() - 1; i >= 0; --i)
+      if (composers_.contains(order[i])) return order[i];
+    return nullptr;
+  }
+
+  // Appends to the To, Cc or Bcc line of a sheet.
+  static void addToHeader(QPlainTextEdit *text, const QString &field,
+                          const QStringList &items) {
+    QTextDocument *doc = text->document();
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+      const QString line = b.text();
+      if (line.trimmed().isEmpty()) break;
+      if (line.section(':', 0, 0).trimmed().compare(field, Qt::CaseInsensitive) != 0)
+        continue;
+      QTextCursor cursor(b);
+      cursor.movePosition(QTextCursor::EndOfBlock);
+      const bool empty = line.section(':', 1).trimmed().isEmpty();
+      cursor.insertText((empty ? (line.endsWith(' ') ? "" : " ") : ", ") + items.join(", "));
+      return;
+    }
+    QTextCursor cursor(doc->begin());
+    cursor.movePosition(QTextCursor::EndOfBlock);
+    cursor.insertText("\n" + field + ": " + items.join(", "));
+  }
+
+  // The Address Book's To:, Cc: and Bcc: buttons: the selected entries on
+  // that line of the message being written, or of a new one.
+  void addressSelected(const QString &field) {
+    if (!book_table_) return;
+    QStringList items;
+    QList<int> rows;
+    for (const QModelIndex &index : book_table_->selectionModel()->selectedRows())
+      rows << index.row();
+    std::sort(rows.begin(), rows.end());
+    for (int row : rows) {
+      if (row < contacts_.size()) {
+        items << entryText(contacts_[row]);
+      } else if (row - contacts_.size() < remote_.size()) {
+        const RemoteContact &r = remote_[row - contacts_.size()];
+        items << (r.name.isEmpty() ? r.address : r.name + " <" + r.address + ">");
+      }
+    }
+    if (items.isEmpty()) {
+      say("Select the entries first");
+      return;
+    }
+    QMdiSubWindow *sub = lastComposerWindow();
+    if (!sub) {
+      compose("", "", "");
+      sub = lastComposerWindow();
+      if (!sub) return;
+    }
+    addToHeader(composers_[sub].text, field, items);
+    mdi_.setActiveSubWindow(sub);
+  }
+
+  void setRecipients(const QList<int> &rows, bool on) {
+    int changed = 0;
+    for (int row : rows)
+      if (row >= 0 && row < contacts_.size() && contacts_[row].recipient != on) {
+        contacts_[row].recipient = on;
+        ++changed;
+      }
+    if (changed == 0) return;
+    saveBook();
+    refreshBook();
+    say(QString("%1 %2 the Recipient List").arg(changed).arg(on ? "added to" : "removed from"));
   }
 
   void openBook() {
@@ -3244,13 +3666,41 @@ class Interface {
     QToolButton *unmark = barButton(bar, "Mark Unverified");
     QToolButton *remove = barButton(bar, "Remove");
     bar->addStretch();
-    book_table_ = table(
-        {"Book", "Name", "Address", "Fingerprint", "Status", "Validity", "Expires"});
-    book_table_->setColumnWidth(0, 90);
-    book_table_->setColumnWidth(1, 150);
-    book_table_->setColumnWidth(2, 190);
-    book_table_->setColumnWidth(3, 310);
+    book_table_ = table({"Book", "Nickname", "Name", "Address", "Recipient List",
+                         "Fingerprint", "Status", "Validity", "Expires"});
+    book_table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    book_table_->setColumnWidth(0, 70);
+    book_table_->setColumnWidth(1, 100);
+    book_table_->setColumnWidth(2, 150);
+    book_table_->setColumnWidth(3, 220);
+    book_table_->setColumnWidth(4, book_table_->fontMetrics().horizontalAdvance("Recipient List") + 24);
+    book_table_->setColumnWidth(5, 310);
     outer->addWidget(book_table_);
+    auto *address_bar = new QHBoxLayout;
+    for (const QString &field : {QString("To"), QString("Cc"), QString("Bcc")}) {
+      auto *button = new QPushButton(field + ":");
+      QObject::connect(button, &QPushButton::clicked, &window_,
+                       [this, field] { addressSelected(field); });
+      address_bar->addWidget(button);
+    }
+    address_bar->addStretch();
+    outer->addLayout(address_bar);
+    QObject::connect(book_table_, &QTableWidget::cellDoubleClicked, &window_,
+                     [this](int, int) { addressSelected("To"); });
+    book_table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(book_table_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) {
+                       QList<int> rows;
+                       for (const QModelIndex &index :
+                            book_table_->selectionModel()->selectedRows())
+                         rows << index.row();
+                       QMenu menu;
+                       menu.addAction("Add to Recipient List",
+                                      [this, rows] { setRecipients(rows, true); });
+                       menu.addAction("Remove from Recipient List",
+                                      [this, rows] { setRecipients(rows, false); });
+                       menu.exec(book_table_->viewport()->mapToGlobal(at));
+                     });
     auto setVerified = [this](bool verified) {
       const int row = book_table_->currentRow();
       if (row < 0 || row >= contacts_.size()) return;
@@ -5753,19 +6203,19 @@ class Interface {
             copy_priority_ ? priorityOf(folder, id) : 3);
   }
 
-  void forward() {
+  void forward(const QString &to = "") {
     int folder = 0, id = 0;
     if (!currentMessage(&folder, &id)) return;
-    compose("", withPrefix("Fwd:", header(folder, id, "subject")),
+    compose(to, withPrefix("Fwd:", header(folder, id, "subject")),
             "Forwarded message from " + header(folder, id, "from") + ":\n\n" +
                 quoted(messageText(folder, id)),
             2, folder, id);
   }
 
-  void redirect() {
+  void redirect(const QString &to = "") {
     int folder = 0, id = 0;
     if (!currentMessage(&folder, &id)) return;
-    compose("", header(folder, id, "subject"),
+    compose(to, header(folder, id, "subject"),
             "(The original message goes unchanged to the To line.)", 3, folder,
             id);
   }
@@ -5842,6 +6292,16 @@ class Interface {
       return;
     }
     QString text = c->text->toPlainText();
+    // Nicknames become addresses in what leaves; the window keeps them.
+    if (queue) {
+      QString unknown;
+      if (!expandSheet(&text, &unknown)) {
+        QMessageBox::warning(&window_, "Not queued",
+                             "\"" + unknown + "\" is not an address, nor a nickname "
+                             "in the Address Book.");
+        return;
+      }
+    }
     if (queue && warn_subject_) {
       bool none = false;
       for (const QString &line : text.split('\n')) {
@@ -5980,8 +6440,11 @@ class Interface {
     if (complete_book_) {
       loadBook();
       loadRemote();
-      for (const Contact &c : contacts_)
+      for (const Contact &c : contacts_) {
+        if (!c.nickname.isEmpty()) found << c.nickname;
+        if (c.address.contains(',') || !c.address.contains('@')) continue;  // a group
         found << (c.name.isEmpty() ? c.address : c.name + " <" + c.address + ">");
+      }
       for (const RemoteContact &c : remote_)
         found << (c.name.isEmpty() ? c.address : c.name + " <" + c.address + ">");
     }
@@ -6081,6 +6544,10 @@ class Interface {
     QObject::connect(text->document(), &QTextDocument::contentsChange, text,
                      [this, text, timer, busy](int, int removed, int added) {
       if (*busy) return;
+      if (added <= removed) {
+        timer->stop();
+        return;
+      }
       if (!complete_history_ && !complete_book_) return;
       QString token;
       int start = 0;
@@ -6510,10 +6977,6 @@ class Interface {
     int id;
     QPlainTextEdit *text;
   };
-      if (added <= removed) {
-        timer->stop();
-        return;
-      }
 
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;

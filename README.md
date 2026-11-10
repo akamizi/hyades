@@ -69,6 +69,11 @@ server. It learns from that mailbox and from the messages read in In, and
 from Message > Junk and Not Junk; its word list is in
 `~/.local/share/GrumpyDove/bogofilter`.
 
+The Address Book takes nicknames and groups, as Eudora's did: a nickname
+written in To, Cc or Bcc becomes its addresses when the message is
+queued, and the entries on the Recipient List are at hand in Message >
+New Message To, Forward To, Redirect To and Edit > Insert Recipient.
+
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
 file); spelling needs a Hunspell dictionary, such as `hunspell-it` or
