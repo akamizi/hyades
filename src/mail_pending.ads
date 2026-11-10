@@ -1,6 +1,8 @@
 --  What the user did to a server's message, waiting for the next check. One
 --  file per message and action in the mailbox's .grumpydove-pending, named
---  <uid>.seen, .unseen or .move: no other state.
+--  <uid>.seen, .unseen or .move: no other state. A .move holds the goal and,
+--  on a second line, the file's name without flags, and stays in the mailbox
+--  where the server has the message, however often it moves here meanwhile.
 
 package Mail_Pending is
 

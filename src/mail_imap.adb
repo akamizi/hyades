@@ -368,7 +368,13 @@ package body Mail_Imap is
             end;
          elsif Kind = "move" then
             declare
-               Goal   : constant String := Read_File (Path);
+               Record_Text : constant String := Read_File (Path);
+               Cut    : constant Natural :=
+                 Ada.Strings.Fixed.Index (Record_Text, [1 => LF]);
+               --  The goal, then the file's name, which older notes lack.
+               Goal   : constant String :=
+                 (if Cut = 0 then Record_Text
+                  else Record_Text (Record_Text'First .. Cut - 1));
                Inside : constant Boolean := Starts (Goal, Base & "/");
                Local_Trash : constant String := Mail_Folders.Root & "/Local/Trash";
                Target : constant String :=
