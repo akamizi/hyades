@@ -215,12 +215,12 @@ const char *const drag_format = "application/x-grumpydove-messages";
 
 QByteArray dragToken() { return QByteArray::number(QCoreApplication::applicationPid()); }
 
-// Options > Date Display, as Eudora's: %1 time, %2 date, %3 day of the
-// week, %4 the zone when it is not this computer's.
+// Options > Date Display, as Eudora's: %1 time HH:mm, %2 date yyyy/MM/dd,
+// %3 day of the week, %4 the zone, +hhmm: one width for every message.
 struct DateDisplay {
   bool local = false;   // the sender's time zone, or this computer's
   bool aged = false;    // Fixed, or Age-sensitive
-  QString fixed = "%1 %2 %4", recent = "%1", old = "%3", ancient = "%2";
+  QString fixed = "%2 %1 %4", recent = "%1", old = "%3", ancient = "%2";
   int hours_old = 24, hours_ancient = 168;
 };
 DateDisplay date_display;
@@ -229,7 +229,8 @@ void loadDateDisplay() {
   const QSettings o("GrumpyDove", "GrumpyDove");
   date_display.local = o.value("date/local", false).toBool();
   date_display.aged = o.value("date/aged", false).toBool();
-  date_display.fixed = o.value("date/fixed", "%1 %2 %4").toString();
+  date_display.fixed = o.value("date/fixed", "%2 %1 %4").toString();
+  if (date_display.fixed == "%1 %2 %4") date_display.fixed = "%2 %1 %4";  // the old default
   date_display.recent = o.value("date/recent", "%1").toString();
   date_display.old = o.value("date/old", "%3").toString();
   date_display.ancient = o.value("date/ancient", "%2").toString();
@@ -239,11 +240,21 @@ void loadDateDisplay() {
 
 // A Date header as the options want it, or "" when Qt cannot read it.
 QString shownDate(const QString &header) {
-  QDateTime when = QDateTime::fromString(header.simplified(), Qt::RFC2822Date);
+  // RFC 5322 allows comments, "+0000 (UTC)", which Qt does not read.
+  QString bare;
+  int depth = 0;
+  for (const QChar c : header) {
+    if (c == '(') ++depth;
+    else if (c == ')' && depth > 0) --depth;
+    else if (depth == 0) bare += c;
+  }
+  // The day of the week is optional, and Qt refuses one that is wrong.
+  bare = bare.simplified();
+  const int comma = bare.indexOf(',');
+  if (comma >= 0 && comma <= 9) bare = bare.mid(comma + 1).simplified();
+  QDateTime when = QDateTime::fromString(bare, Qt::RFC2822Date);
   if (!when.isValid()) return QString();
-  const QDateTime here = when.toLocalTime();
-  const bool foreign = here.offsetFromUtc() != when.offsetFromUtc();
-  if (date_display.local) when = here;
+  if (date_display.local) when = when.toLocalTime();
   QString format = date_display.fixed;
   if (date_display.aged) {
     const qint64 hours = when.secsTo(QDateTime::currentDateTime()) / 3600;
@@ -252,17 +263,14 @@ QString shownDate(const QString &header) {
                                                   : date_display.ancient;
   }
   const QLocale locale;
-  QString zone;
-  if (foreign && !date_display.local) {
-    const int off = when.offsetFromUtc() / 60;
-    zone = QString("%1%2%3")
-               .arg(off < 0 ? '-' : '+')
-               .arg(qAbs(off) / 60, 2, 10, QChar('0'))
-               .arg(qAbs(off) % 60, 2, 10, QChar('0'));
-  }
+  const int off = when.offsetFromUtc() / 60;
+  const QString zone = QString("%1%2%3")
+                           .arg(off < 0 ? '-' : '+')
+                           .arg(qAbs(off) / 60, 2, 10, QChar('0'))
+                           .arg(qAbs(off) % 60, 2, 10, QChar('0'));
   QString out = format;
-  out.replace("%1", locale.toString(when.time(), QLocale::ShortFormat));
-  out.replace("%2", locale.toString(when.date(), QLocale::ShortFormat));
+  out.replace("%1", when.time().toString("HH:mm"));
+  out.replace("%2", when.date().toString("yyyy/MM/dd"));
   out.replace("%3", locale.dayName(when.date().dayOfWeek(), QLocale::ShortFormat));
   out.replace("%4", zone);
   return out.simplified();
@@ -1691,7 +1699,7 @@ class Interface {
     f->addRow("OLD format:", d_old);
     f->addRow("Hours to be ANCIENT:", d_hours_ancient);
     f->addRow("ANCIENT format:", d_ancient);
-    f->addRow(new QLabel("%1 Time   %2 Date   %3 Day of the week   %4 Time zone, if not here"));
+    f->addRow(new QLabel("%1 Time (HH:mm)   %2 Date (yyyy/MM/dd)   %3 Day of the week   %4 Time zone"));
 
     f = page("PGP", "Signing and encrypting: OpenPGP, or S/MIME with X.509 certificates.");
     auto *pg_openpgp = new QRadioButton("OpenPGP");
@@ -4753,9 +4761,29 @@ class Interface {
     header->setHighlightSections(false);
     header->setMinimumSectionSize(16);
     header->setStretchLastSection(true);
-    const int widths[Columns - 1] = {22, 22, 22, 56, 180, 175, 44};
-    for (int column = 0; column < Columns - 1; ++column)
-      header->resizeSection(column, widths[column]);
+    // The widths the user dragged last, in any mailbox; else ones that fit,
+    // the date with a zone and the sort arrow.
+    const int date_width =
+        table->fontMetrics().horizontalAdvance(
+            shownDate("29 Dec 2026 22:59:59 -0800")) +
+        28;
+    const int widths[Columns - 1] = {22, 22, 22, 56, 180, qMax(175, date_width), 44};
+    {
+      const QSettings o("GrumpyDove", "GrumpyDove");
+      for (int column = 0; column < Columns - 1; ++column)
+        header->resizeSection(
+            column, qMax(16, o.value(QString("box/width%1").arg(column), widths[column])
+                                 .toInt()));
+    }
+    QObject::connect(header, &QHeaderView::sectionResized, header,
+                     [header](int column, int, int size) {
+                       // Only the user's drags, not hiding nor stretching.
+                       if (column >= Columns - 1 || size <= 0 || !header->isVisible() ||
+                           !(QGuiApplication::mouseButtons() & Qt::LeftButton))
+                         return;
+                       QSettings("GrumpyDove", "GrumpyDove")
+                           .setValue(QString("box/width%1").arg(column), size);
+                     });
     header->setSortIndicator(Date, Qt::AscendingOrder);
     table->setSortingEnabled(true);
     table->setDragEnabled(true);
