@@ -834,6 +834,8 @@ class Interface {
     offline_label_ = new QLabel("Offline");
     window_.statusBar()->addPermanentWidget(offline_label_);
     offline_label_->setVisible(offline_);
+    // Attachments opened last time: their programs are done with them.
+    QDir(openedPath()).removeRecursively();
     buildMailboxes();
     buildMenus();
     buildToolBar();
@@ -1447,6 +1449,7 @@ class Interface {
     add(file, "Save &As...", {}, [this] { saveAs(); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
     add(file, "&Import...", {}, [this] { importDialog(); });
+    add(file, "Open Attac&hment...", {}, [this] { openAttachmentOfCurrent(); });
     add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
     add(file, "Print Pre&view", {}, [this] { previewActive(); });
     file->addSeparator();
@@ -6878,6 +6881,85 @@ class Interface {
     return path;
   }
 
+  // Where opened attachments are written, emptied at every start.
+  static QString openedPath() {
+    return QString::fromLocal8Bit(qgetenv("HOME")) + "/.cache/GrumpyDove/attachments";
+  }
+
+  // A program or a script, by its name or by its first bytes: these are
+  // never opened from a message, only saved.
+  static bool runnable(const QString &name, const QByteArray &bytes) {
+    static const QStringList endings = {
+        "exe", "com", "bat", "cmd", "msi", "scr", "pif", "cpl", "msc", "hta",
+        "vbs", "vbe", "js", "jse", "wsf", "wsh", "ps1", "psm1", "reg", "lnk",
+        "sh", "bash", "zsh", "csh", "ksh", "fish", "run", "bin", "out",
+        "appimage", "desktop", "jar", "py", "pyc", "pl", "rb", "php", "lua",
+        "deb", "rpm", "apk", "snap", "flatpakref", "flatpak", "command", "app",
+        "dmg", "pkg", "elf", "so", "ko", "service", "action", "workflow"};
+    if (endings.contains(QFileInfo(name).suffix().toLower())) return true;
+    return bytes.startsWith("\x7f" "ELF") || bytes.startsWith("#!") ||
+           bytes.startsWith("MZ");
+  }
+
+  // Opens an attachment with the desktop's program for it, from a private
+  // copy under ~/.cache; programs and scripts are refused.
+  void openAttachment(int folder, int id, int index) {
+    const auto all = attachmentsOf(folder, id);
+    if (index < 0 || index >= all.size()) return;
+    const QString name = safeName(all[index].first);
+    if (runnable(name, all[index].second)) {
+      logf("attachment not opened, a program: %s", qPrintable(name));
+      QMessageBox::warning(&window_, "Open Attachment",
+                           name + " is a program or a script: it is not opened "
+                                  "from a message. Save it, if you trust it.");
+      return;
+    }
+    QDir().mkpath(openedPath());
+    QFile::setPermissions(openedPath(), QFile::ReadOwner | QFile::WriteOwner |
+                                            QFile::ExeOwner);
+    // A directory of its own, so that the name stays the sender's.
+    QTemporaryDir place(openedPath() + "/XXXXXX");
+    place.setAutoRemove(false);
+    const QString path = place.path() + "/" + name;
+    QFile file(path);
+    if (!place.isValid() || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+        file.write(all[index].second) != all[index].second.size()) {
+      logf("ERR attachment: cannot write %s", qPrintable(path));
+      say("Cannot write " + path);
+      return;
+    }
+    file.close();
+    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    logf("attachment opened: %s", qPrintable(name));
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+      say("No program opens " + name);
+  }
+
+  // File > Open Attachment: the open message's one, or one chosen.
+  void openAttachmentOfCurrent() {
+    int folder = 0, id = 0;
+    if (!messages_.contains(mdi_.activeSubWindow()) || !currentMessage(&folder, &id)) {
+      say("Open a message first");
+      return;
+    }
+    const auto all = attachmentsOf(folder, id);
+    if (all.isEmpty()) {
+      say("This message has no attachment");
+      return;
+    }
+    int index = 0;
+    if (all.size() > 1) {
+      QStringList names;
+      for (const auto &f : all) names << safeName(f.first);
+      bool ok = false;
+      const QString chosen = QInputDialog::getItem(&window_, "Open Attachment",
+                                                   "Attachment:", names, 0, false, &ok);
+      if (!ok) return;
+      index = int(names.indexOf(chosen));
+    }
+    openAttachment(folder, id, index);
+  }
+
   QToolButton *attachmentButton(QHBoxLayout *bar, int folder, int id) {
     QToolButton *button = barButton(bar, "Attachments");
     auto *menu = new QMenu(button);
@@ -6905,7 +6987,15 @@ class Interface {
       menu->addSeparator();
       for (int i = 0; i < files.size(); ++i) {
         const QString name = safeName(files[i].first);
-        QObject::connect(menu->addAction(menuLabel(name) + "..."), &QAction::triggered,
+        QMenu *one = menu->addMenu(menuLabel(name));
+        QAction *open = one->addAction("Open");
+        if (runnable(name, files[i].second)) {
+          open->setText("Open (a program: save it only)");
+          open->setEnabled(false);
+        }
+        QObject::connect(open, &QAction::triggered, &window_,
+                         [this, folder, id, i] { openAttachment(folder, id, i); });
+        QObject::connect(one->addAction("Save As..."), &QAction::triggered,
                          &window_, [this, folder, id, i, name] {
           QDir().mkpath(attach_dir_);
           const QString path = QFileDialog::getSaveFileName(
