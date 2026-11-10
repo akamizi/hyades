@@ -928,8 +928,15 @@ class Interface {
   void fillTree() {
     mail_tree_->clear();
     QList<QTreeWidgetItem *> parents;
+    int hiding = -1;  // the depth of an unsubscribed mailbox left out, with all it holds
     for (int i : shown) {
       const QString name = folders[i].name;
+      if (hiding >= 0 && folders[i].depth > hiding) continue;
+      hiding = -1;
+      if (!show_unsubscribed_ && name.endsWith(" (unsubscribed)")) {
+        hiding = folders[i].depth;
+        continue;
+      }
       parents.resize(qMin(folders[i].depth, int(parents.size())));
       auto *item = new QTreeWidgetItem(QStringList{name});
       item->setData(0, Qt::UserRole, i);
@@ -1351,6 +1358,7 @@ class Interface {
     fumlub_ = o.value("box/fumlub", false).toBool();
     drag_transfer_ = o.value("box/dragtransfer", true).toBool();
     drag_select_ = o.value("box/dragselect", true).toBool();
+    show_unsubscribed_ = o.value("box/unsubscribed", true).toBool();
     uuencode_ = o.value("attach/uuencode", false).toBool();
     attach_dir_ = o.value("attach/dir", QDir::homePath() + "/Downloads/GrumpyDove").toString();
     text_in_body_ = o.value("attach/textbody", false).toBool();
@@ -1625,6 +1633,7 @@ class Interface {
     f->addRow(new QLabel("When dragging in a mailbox:"));
     QCheckBox *b_drag = check(f, "Allow drag and drop transfers", drag_transfer_);
     QCheckBox *b_select = check(f, "Allow drag-select of messages", drag_select_);
+    QCheckBox *b_unsub = check(f, "Show unsubscribed IMAP mailboxes", show_unsubscribed_);
 
     f = page("Spell Checking", "Hunspell, with the dictionaries installed on this system.");
     auto *sp_dict = new QComboBox;
@@ -1849,6 +1858,8 @@ class Interface {
     keep("box/fumlub", b_fumlub, fumlub_);
     keep("box/dragtransfer", b_drag, drag_transfer_);
     keep("box/dragselect", b_select, drag_select_);
+    keep("box/unsubscribed", b_unsub, show_unsubscribed_);
+    fillTree();
     uuencode_ = a_method->currentIndex() == 1;
     o.setValue("attach/uuencode", uuencode_);
     attach_dir_ = a_dir->text();
@@ -2111,7 +2122,7 @@ class Interface {
       filter = menu.addAction("Filter Messages");
     }
     QAction *rename = nullptr, *remove = nullptr, *sub = nullptr, *resync = nullptr,
-            *refresh_list = nullptr;
+            *refresh_list = nullptr, *show_off = nullptr;
     if (item && cb_.can_change(folder)) {
       if (!menu.isEmpty()) menu.addSeparator();
       rename = menu.addAction("Rename...");
@@ -2124,6 +2135,11 @@ class Interface {
         sub = menu.addAction(off ? "Subscribe" : "Unsubscribe");
       resync = menu.addAction("Resynchronize Mailbox");
       refresh_list = menu.addAction("Refresh Mailbox List");
+      if (folders[folder].depth == 0) {
+        show_off = menu.addAction("Show Unsubscribed");
+        show_off->setCheckable(true);
+        show_off->setChecked(show_unsubscribed_);
+      }
     }
     if (menu.isEmpty()) return;
     if (folder == folderNamed("Trash")) {
@@ -2132,7 +2148,11 @@ class Interface {
     }
     QAction *chosen = menu.exec(mail_tree_->viewport()->mapToGlobal(at));
     if (!chosen) return;
-    if (chosen == sub) {
+    if (chosen == show_off) {
+      show_unsubscribed_ = !show_unsubscribed_;
+      QSettings("GrumpyDove", "GrumpyDove").setValue("box/unsubscribed", show_unsubscribed_);
+      fillTree();
+    } else if (chosen == sub) {
       serverOp(folder, off ? "SUBSCRIBE" : "UNSUBSCRIBE", "");
     } else if (chosen == resync || chosen == refresh_list) {
       unlock([this, folder](bool ok) {
@@ -6009,7 +6029,8 @@ class Interface {
   bool preview_ = false, open_next_ = false, zoom_ = false;
   bool column_shown_[Columns] = {true, true, true, true, true, true, true, true};
   bool grid_ = false, count_selected_ = false, close_with_box_ = false,
-       fumlub_ = false, drag_transfer_ = true, drag_select_ = true;
+       fumlub_ = false, drag_transfer_ = true, drag_select_ = true,
+       show_unsubscribed_ = true;
   QAction *reply_action_ = nullptr, *reply_all_action_ = nullptr;
   bool uuencode_ = false, text_in_body_ = false, delete_saved_ = false;
   QString attach_dir_;
