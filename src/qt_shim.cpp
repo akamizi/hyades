@@ -1356,6 +1356,11 @@ class Interface {
     complete_delay_ = o.value("complete/delay", 300).toInt();
     history_max_ = o.value("complete/max", 200).toInt();
     loadDateDisplay();
+    smime_ = o.value("pgp/smime", false).toBool();
+    encrypt_default_ = o.value("pgp/encrypt", false).toBool();
+    sign_default_ = o.value("pgp/sign", false).toBool();
+    encrypt_self_ = o.value("pgp/self", true).toBool();
+    signer_ = o.value("pgp/signer", "").toString();
     spelling.dictionary = o.value("spell/dictionary", "").toString();
     spelling.capitalized = o.value("spell/capitalized", false).toBool();
     spelling.all_caps = o.value("spell/allcaps", true).toBool();
@@ -1688,6 +1693,36 @@ class Interface {
     f->addRow("ANCIENT format:", d_ancient);
     f->addRow(new QLabel("%1 Time   %2 Date   %3 Day of the week   %4 Time zone, if not here"));
 
+    f = page("PGP", "Signing and encrypting: OpenPGP, or S/MIME with X.509 certificates.");
+    auto *pg_openpgp = new QRadioButton("OpenPGP");
+    auto *pg_smime = new QRadioButton("S/MIME (gpgsm)");
+    (smime_ ? pg_smime : pg_openpgp)->setChecked(true);
+    auto *pg_kind = new QButtonGroup(&dialog);
+    pg_kind->addButton(pg_openpgp);
+    pg_kind->addButton(pg_smime);
+    f->addRow("Sign and encrypt with:", pg_openpgp);
+    f->addRow("", pg_smime);
+    QCheckBox *pg_enc = check(f, "Encrypt new messages", encrypt_default_);
+    QCheckBox *pg_sign = check(f, "Sign new messages", sign_default_);
+    QCheckBox *pg_self = check(f, "Encrypt to myself too, to read what I sent", encrypt_self_);
+    auto *pg_signer = new QComboBox;
+    pg_signer->addItem("The key or certificate of my address", QString());
+    {
+      std::string error;
+      for (const PgpKey &k : pgp_keys(&error))
+        if (k.secret)
+          pg_signer->addItem(QString("%1 %2 <%3> %4")
+                                 .arg(k.x509 ? "[X.509]" : "[OpenPGP]")
+                                 .arg(QString::fromStdString(k.name))
+                                 .arg(QString::fromStdString(k.email))
+                                 .arg(QString::fromStdString(k.fingerprint).right(16)),
+                             QString::fromStdString(k.fingerprint));
+      const int at = pg_signer->findData(signer_);
+      if (at > 0) pg_signer->setCurrentIndex(at);
+    }
+    f->addRow("Sign as:", pg_signer);
+    f->addRow(new QLabel("Received S/MIME messages are read either way, if gpgsm is installed."));
+
     f = page("Labels", "Click a number to change its colour.");
     QList<QLineEdit *> names;
     QList<QColor> colors = label_colors;
@@ -1831,6 +1866,13 @@ class Interface {
     o.setValue("date/hoursold", d_hours_old->value());
     o.setValue("date/hoursancient", d_hours_ancient->value());
     loadDateDisplay();
+    smime_ = pg_smime->isChecked();
+    o.setValue("pgp/smime", smime_);
+    keep("pgp/encrypt", pg_enc, encrypt_default_);
+    keep("pgp/sign", pg_sign, sign_default_);
+    keep("pgp/self", pg_self, encrypt_self_);
+    signer_ = pg_signer->currentData().toString();
+    o.setValue("pgp/signer", signer_);
     o.setValue("spell/dictionary", sp_dict->currentIndex() == 0 ? QString() : sp_dict->currentText());
     o.setValue("spell/capitalized", sp_cap->isChecked());
     o.setValue("spell/allcaps", sp_caps->isChecked());
@@ -2778,7 +2820,8 @@ class Interface {
             QString::fromStdString(keys[i].fingerprint),
             QString::fromStdString(keys[i].validity),
             QString::fromStdString(keys[i].expires),
-            keys[i].secret ? "yes" : ""});
+            keys[i].secret ? "yes" : "",
+            keys[i].x509 ? "X.509" : "OpenPGP"});
     keys_table_->setSortingEnabled(true);
   }
 
@@ -2868,7 +2911,7 @@ class Interface {
                      [this] { removeSelectedKey(); });
     bar->addStretch();
     keys_table_ =
-        table({"Name", "Address", "Fingerprint", "Validity", "Expires", "Secret"});
+        table({"Name", "Address", "Fingerprint", "Validity", "Expires", "Secret", "Type"});
     keys_table_->setColumnWidth(0, 150);
     keys_table_->setColumnWidth(1, 190);
     keys_table_->setColumnWidth(2, 310);
@@ -4870,7 +4913,7 @@ class Interface {
                          addKeyFrom(folder, id, false);
                        });
     if (content.contains("\nAttachment: ")) attachmentButton(bar, folder, id);
-    if (content.startsWith("PGP: Encrypted"))
+    if (content.startsWith("PGP: Encrypted") || content.startsWith("PGP: Signed inside"))
       QObject::connect(barButton(bar, "Decrypt"), &QToolButton::clicked,
                        &window_, [this] { decryptCurrent(); });
     auto *text = new QPlainTextEdit(content);
@@ -5261,12 +5304,15 @@ class Interface {
                      folders[c->origin_folder].depth > 0;
     const QByteArray sheet =
         (QString("X-GrumpyDove-Options: priority=%1; qp=%2; fcc=%3; enc=%4; "
-                 "textbody=%5\n")
+                 "textbody=%5; smime=%6; self=%7%8\n")
              .arg(c->priority->currentIndex() + 1)
              .arg(use_qp_ ? 1 : 0)
              .arg(fcc ? 1 : 0)
              .arg(c->encoding->currentIndex() == 1 ? "uu" : "mime")
-             .arg(text_in_body_ ? 1 : 0) +
+             .arg(text_in_body_ ? 1 : 0)
+             .arg(smime_ ? 1 : 0)
+             .arg(encrypt_self_ ? 1 : 0)
+             .arg(signer_.isEmpty() ? QString() : "; signer=" + signer_) +
          text)
             .toUtf8();
     char status[2048];
@@ -5823,6 +5869,11 @@ class Interface {
     };
     QToolButton *encrypt = toggle("Encrypt");
     QToolButton *sign = toggle("Sign");
+    // Options > PGP: on from the start if asked; never for a redirection.
+    encrypt->setChecked(encrypt_default_ && kind != 3);
+    sign->setChecked(sign_default_ && kind != 3);
+    encrypt->setToolTip(smime_ ? "Encrypt with S/MIME" : "Encrypt with OpenPGP");
+    sign->setToolTip(smime_ ? "Sign with S/MIME" : "Sign with OpenPGP");
     bar->addStretch();
     QToolButton *save = barButton(bar, "Save");
     QToolButton *queue = barButton(bar, immediate_ ? "Send" : "Queue");
@@ -5937,6 +5988,9 @@ class Interface {
   bool complete_history_ = true, complete_book_ = true, list_only_ = false,
        complete_dropdown_ = true, complete_alpha_ = false, complete_replied_ = true;
   int complete_delay_ = 300, history_max_ = 200;
+  bool smime_ = false, encrypt_default_ = false, sign_default_ = false,
+       encrypt_self_ = true;
+  QString signer_;  // a fingerprint, or empty for the key of one's address
   qint64 grace_ = 0;
   QLabel *offline_label_ = nullptr;
   QAction *offline_action_ = nullptr;

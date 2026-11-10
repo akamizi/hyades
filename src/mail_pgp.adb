@@ -1,3 +1,4 @@
+with Ada.Unchecked_Conversion;
 with Ada.Characters.Handling; use Ada.Characters.Handling;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
@@ -10,6 +11,19 @@ with Mail_Mime;
 with Mail_Text;
 
 package body Mail_Pgp is
+
+   --  The Len bytes at a C pointer, NUL bytes and all: Interfaces.C.Strings.Value
+   --  stops at the first NUL, which DER and decrypted data may hold.
+   function Bytes_At (P : Interfaces.C.Strings.chars_ptr; Len : Interfaces.C.int)
+      return String
+   is
+      function Address_Of is new Ada.Unchecked_Conversion
+        (Interfaces.C.Strings.chars_ptr, System.Address);
+      Data : constant String (1 .. Natural (Len))
+      with Import, Address => Address_Of (P);
+   begin
+      return Data;
+   end Bytes_At;
 
    use Ada.Strings.Fixed;
    package CS renames Interfaces.C.Strings;
@@ -37,6 +51,21 @@ package body Mail_Pgp is
    procedure Free_Plain (Plain : CS.chars_ptr)
    with Import, Convention => C, External_Name => "gd_pgp_free";
 
+   function Smime_Verify_Detached
+     (Data : System.Address; Len : int; Sig : System.Address; Sig_Len : int;
+      Status : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_smime_verify_detached";
+
+   function Smime_Decrypt
+     (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
+      Plain_Len : out int; Status : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_smime_decrypt";
+
+   function Smime_Open_Signed
+     (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
+      Plain_Len : out int; Status : System.Address; Cap : int) return int
+   with Import, Convention => C, External_Name => "gd_smime_open_signed";
+
    Begin_Message : constant String := "-----BEGIN PGP MESSAGE-----";
    End_Message   : constant String := "-----END PGP MESSAGE-----";
    Begin_Signed  : constant String := "-----BEGIN PGP SIGNED MESSAGE-----";
@@ -50,6 +79,18 @@ package body Mail_Pgp is
    function Starts (S, Head : String) return Boolean is
      (S'Length >= Head'Length
       and then S (S'First .. S'First + Head'Length - 1) = Head);
+
+   --  S/MIME (RFC 8551): a whole message enveloped or signed inside, and
+   --  signatures made by protocol application/pkcs7-signature.
+   function Pkcs7_Mime (Kind : String) return Boolean is
+     (Starts (Kind, "application/pkcs7-mime")
+      or else Starts (Kind, "application/x-pkcs7-mime"));
+
+   function Enclosed_Signed (Kind : String) return Boolean is
+     (Pkcs7_Mime (Kind) and then Index (Kind, "signed-data") /= 0);
+
+   function Smime_Signature (Kind : String) return Boolean is
+     (Starts (Kind, "multipart/signed") and then Index (Kind, "pkcs7-signature") /= 0);
 
    --  What to look for inline: the bytes of a single part, as sent.
    function Text_Of (Raw : String) return String is
@@ -137,6 +178,10 @@ package body Mail_Pgp is
    begin
       if Starts (Kind, "multipart/encrypted") then
          return "Encrypted: use PGP > Decrypt Message";
+      elsif Enclosed_Signed (Kind) then
+         return "Signed inside (S/MIME): use PGP > Decrypt Message to open it";
+      elsif Pkcs7_Mime (Kind) then
+         return "Encrypted (S/MIME): use PGP > Decrypt Message";
       elsif Starts (Kind, "multipart/signed") then
          declare
             F1, L1, F2, L2 : Natural;
@@ -150,9 +195,14 @@ package body Mail_Pgp is
                Data   : constant String := Canonical (Raw (F1 .. L1));
                Sig    : constant String := Mail_Mime.Part_Body (Raw (F2 .. L2));
                Status : aliased String (1 .. Status_Size);
-               N : constant int := Verify_Detached
-                 (Data'Address, Data'Length, Sig'Address, Sig'Length,
-                  Status'Address, Status_Size);
+               N : constant int :=
+                 (if Smime_Signature (Kind)
+                  then Smime_Verify_Detached
+                    (Data'Address, Data'Length, Sig'Address, Sig'Length,
+                     Status'Address, Status_Size)
+                  else Verify_Detached
+                    (Data'Address, Data'Length, Sig'Address, Sig'Length,
+                     Status'Address, Status_Size));
             begin
                return Status (1 .. Natural (N));
             end;
@@ -173,7 +223,11 @@ package body Mail_Pgp is
       end;
    end Outcome;
 
-   function Run_Decrypt (Cipher : String; As_Mime : Boolean) return String is
+   type Unwrapping is (Pgp, Smime_Enveloped, Smime_Signed);
+
+   function Run_Decrypt
+     (Cipher : String; As_Mime : Boolean; How : Unwrapping := Pgp) return String
+   is
       Status : aliased String (1 .. Status_Size);
       Plain  : CS.chars_ptr;
       Size   : int;
@@ -183,16 +237,32 @@ package body Mail_Pgp is
       if Cipher = "" then
          return "Nothing to decrypt in this message";
       end if;
-      N := Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
-                    Status'Address, Status_Size);
+      N := (case How is
+              when Pgp => Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
+                                   Status'Address, Status_Size),
+              when Smime_Enveloped =>
+                Smime_Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
+                               Status'Address, Status_Size),
+              when Smime_Signed =>
+                Smime_Open_Signed (Cipher'Address, Cipher'Length, Plain, Size,
+                                   Status'Address, Status_Size));
       if Plain = CS.Null_Ptr then
          return Status (1 .. Natural (N));
       end if;
       declare
-         Bytes : constant String := To_Ada
-           (CS.Value (Plain, size_t (Size)), Trim_Nul => False);
+         Bytes : constant String := Bytes_At (Plain, Size);
       begin
          Free_Plain (Plain);
+         if How /= Pgp then
+            --  Signed before it was enveloped: that signature is told too.
+            declare
+               Inner : constant String := Outcome (Bytes);
+            begin
+               return Status (1 .. Natural (N))
+                 & (if Inner = "" then "" else LF & Inner) & LF & LF
+                 & Mail_Mime.Readable (Bytes);
+            end;
+         end if;
          return Status (1 .. Natural (N)) & LF & LF
            & (if As_Mime then Mail_Mime.Readable (Bytes)
               else Mail_Header.To_UTF_8 (Bytes));
@@ -201,6 +271,11 @@ package body Mail_Pgp is
 
    function Decrypted (Raw : String) return String is
    begin
+      if Pkcs7_Mime (Kind_Of (Raw)) then
+         return Run_Decrypt
+           (Mail_Mime.Part_Body (Raw), True,
+            (if Enclosed_Signed (Kind_Of (Raw)) then Smime_Signed else Smime_Enveloped));
+      end if;
       if Starts (Kind_Of (Raw), "multipart/encrypted") then
          declare
             F1, L1, F2, L2 : Natural;

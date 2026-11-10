@@ -3,8 +3,10 @@
 A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt 6.
 
 Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP,
-sends with SMTP, keeps CardDAV address books, signs and encrypts with PGP,
-and shows HTML mail without scripts, remote images or remote styles.
+sends with SMTP, keeps CardDAV address books, signs and encrypts with
+OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
+shows HTML mail without scripts or remote styles, remote images only when
+asked.
 
 This is a beta: version 0.9.
 
@@ -54,6 +56,11 @@ gpg --full-generate-key
 ```
 
 Mail lives in `~/Mail`, the log in `~/.local/state/GrumpyDove/grumpydove.log`.
+
+Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
+and your certificate imported through PGP > Keys > Import (a `.p12`
+file); spelling needs a Hunspell dictionary, such as `hunspell-it` or
+`hunspell-en-us`.
 
 ## Removing
 

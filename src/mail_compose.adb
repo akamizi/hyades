@@ -1,3 +1,4 @@
+with Ada.Unchecked_Conversion;
 with Ada.Calendar;
 with Ada.Calendar.Formatting;
 with Ada.Calendar.Time_Zones;
@@ -15,6 +16,19 @@ with Mail_Mime;
 with Mail_Text;
 
 package body Mail_Compose is
+
+   --  The Len bytes at a C pointer, NUL bytes and all: Interfaces.C.Strings.Value
+   --  stops at the first NUL, which DER and decrypted data may hold.
+   function Bytes_At (P : Interfaces.C.Strings.chars_ptr; Len : Interfaces.C.int)
+      return String
+   is
+      function Address_Of is new Ada.Unchecked_Conversion
+        (Interfaces.C.Strings.chars_ptr, System.Address);
+      Data : constant String (1 .. Natural (Len))
+      with Import, Address => Address_Of (P);
+   begin
+      return Data;
+   end Bytes_At;
 
    use Ada.Strings.Fixed;
    package CS renames Interfaces.C.Strings;
@@ -601,6 +615,77 @@ package body Mail_Compose is
       return To_String (Result);
    end Recipients;
 
+   --  S/MIME (RFC 8551) through gpgsm: signed, enveloped, or signed then
+   --  enveloped, as gpgsm does one at a time.
+   function Smime_Entity
+     (Inner  : String; Encrypt, Sign : Boolean; Who, Signer : String;
+      Error  : in out Unbounded_String) return String
+   is
+      function Run (Data : String; Mode : int; Hash : out Unbounded_String)
+         return String
+      is
+         Output : CS.chars_ptr;
+         Size   : int;
+         Micalg : aliased String (1 .. 64);
+         Status : aliased String (1 .. 1024);
+         N      : int;
+         use type CS.chars_ptr;
+      begin
+         N := Protect
+           (Data'Address, Data'Length, Mode + 4, To_C (Who), To_C (Signer), Output,
+            Size, Micalg'Address, Micalg'Length, Status'Address, Status'Length);
+         if Output = CS.Null_Ptr then
+            Error := To_Unbounded_String (Status (1 .. Natural (N)));
+            return "";
+         end if;
+         return Der : constant String :=
+           Bytes_At (Output, Size)
+         do
+            Free_Output (Output);
+            Hash := To_Unbounded_String (Trim (Micalg));
+         end return;
+      end Run;
+
+      Hash : Unbounded_String;
+      Mark : constant String := "=_gd_" & Unique;
+   begin
+      if Sign and then Encrypt then
+         declare
+            Signed : constant String := Smime_Entity (Inner, False, True, Who, Signer, Error);
+         begin
+            return (if Length (Error) > 0 then ""
+                    else Smime_Entity (Signed, True, False, Who, Signer, Error));
+         end;
+      elsif Encrypt then
+         declare
+            Der : constant String := Run (Canonical (Inner), 2, Hash);
+         begin
+            return (if Length (Error) > 0 then ""
+                    else "Content-Type: application/pkcs7-mime; "
+                         & "smime-type=enveloped-data; name=""smime.p7m""" & LF
+                         & "Content-Transfer-Encoding: base64" & LF
+                         & "Content-Disposition: attachment; filename=""smime.p7m"""
+                         & LF & LF & Base64 (Der, True));
+         end;
+      end if;
+      declare
+         Der : constant String :=
+           Run (Canonical (Without_Final_Break (Inner)), 1, Hash);
+      begin
+         if Length (Error) > 0 then
+            return "";
+         end if;
+         return "Content-Type: multipart/signed; micalg=" & To_String (Hash)
+           & "; protocol=""application/pkcs7-signature""; boundary=""" & Mark
+           & """" & LF & LF & "--" & Mark & LF
+           & Without_Final_Break (Inner) & LF & "--" & Mark & LF
+           & "Content-Type: application/pkcs7-signature; name=""smime.p7s""" & LF
+           & "Content-Transfer-Encoding: base64" & LF
+           & "Content-Disposition: attachment; filename=""smime.p7s""" & LF & LF
+           & Base64 (Der, True) & "--" & Mark & "--" & LF;
+      end;
+   end Smime_Entity;
+
    function Protected_Entity
      (Inner  : String; Encrypt, Sign : Boolean; Who, Signer : String;
       Error  : in out Unbounded_String) return String
@@ -625,7 +710,7 @@ package body Mail_Compose is
       end if;
       declare
          Armor : constant String :=
-           To_Ada (CS.Value (Output, size_t (Size)), Trim_Nul => False);
+           Bytes_At (Output, Size);
          Hash  : constant String := Trim (Micalg);
       begin
          Free_Output (Output);
@@ -738,10 +823,19 @@ package body Mail_Compose is
          end if;
          if Encrypt or else Sign then
             declare
-               Self : constant String := Address_Of (From) & LF;
+               Options : constant String := To_String (R.Options);
+               --  Options > PGP: a copy readable by the sender, a chosen key.
+               Self : constant String :=
+                 (if Option (Options, "self") = "0" then ""
+                  else Address_Of (From) & LF);
+               Signer : constant String :=
+                 (if Option (Options, "signer") /= "" then Option (Options, "signer")
+                  else Address_Of (From));
                Done : constant String :=
-                 Protected_Entity
-                   (Inner, Encrypt, Sign, Who & Self, Address_Of (From), Error);
+                 (if Option (Options, "smime") = "1"
+                  then Smime_Entity (Inner, Encrypt, Sign, Who & Self, Signer, Error)
+                  else Protected_Entity
+                    (Inner, Encrypt, Sign, Who & Self, Signer, Error));
             begin
                if Length (Error) > 0 then
                   Message := Null_Unbounded_String;

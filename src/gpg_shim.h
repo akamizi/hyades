@@ -9,6 +9,7 @@
 struct PgpKey {
   std::string name, email, fingerprint, validity, expires;
   bool secret = false;
+  bool x509 = false;  // an S/MIME certificate of gpgsm's
 };
 
 std::vector<PgpKey> pgp_keys(std::string *error);
@@ -39,6 +40,15 @@ int gd_pgp_protect(const char *data, int len, int mode, const char *recipients,
                    const char *signer, char **output, int *output_len,
                    char *micalg, int micalg_cap, char *status, int cap);
 void gd_pgp_free(char *plain);
+
+/* The same for S/MIME, through gpgsm: data and signatures in binary DER. */
+int gd_smime_verify_detached(const char *data, int len, const char *sig, int sig_len,
+                             char *status, int cap);
+int gd_smime_decrypt(const char *data, int len, char **plain, int *plain_len,
+                     char *status, int cap);
+/* An opaque signed-data: verified, and what it holds in *plain. */
+int gd_smime_open_signed(const char *data, int len, char **plain, int *plain_len,
+                         char *status, int cap);
 
 #ifdef __cplusplus
 }

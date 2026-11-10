@@ -11,14 +11,17 @@
 
 namespace {
 
+// OpenPGP armored, or S/MIME (CMS through gpgsm) in binary DER, which the
+// MIME layer puts in base64.
 struct Context {
   gpgme_ctx_t ctx = nullptr;
   gpgme_error_t error;
 
-  Context() {
+  explicit Context(bool cms = false) {
     gpgme_check_version(nullptr);
     error = gpgme_new(&ctx);
-    if (!error) gpgme_set_armor(ctx, 1);
+    if (!error && cms) error = gpgme_set_protocol(ctx, GPGME_PROTOCOL_CMS);
+    if (!error) gpgme_set_armor(ctx, cms ? 0 : 1);
   }
   ~Context() {
     if (ctx) gpgme_release(ctx);
@@ -42,11 +45,26 @@ int put(const std::string &text, char *status, int cap) {
   return n;
 }
 
+// An address as gpgsm gives it, "<me@x.org>", as OpenPGP does: me@x.org.
+std::string bare(const char *email) {
+  std::string e = email ? email : "";
+  if (e.size() >= 2 && e.front() == '<' && e.back() == '>') e = e.substr(1, e.size() - 2);
+  return e;
+}
+
+// Who a key is: its first user id; for a certificate, whose subject is an
+// X.500 name, the first address it carries.
 std::string name_of(gpgme_ctx_t ctx, const char *fingerprint) {
   gpgme_key_t key = nullptr;
   std::string name;
   if (!gpgme_get_key(ctx, fingerprint, &key, 0) && key) {
     if (key->uids && key->uids->uid) name = key->uids->uid;
+    if (key->protocol == GPGME_PROTOCOL_CMS)
+      for (gpgme_user_id_t uid = key->uids; uid; uid = uid->next)
+        if (uid->email && *uid->email) {
+          name = bare(uid->email);
+          break;
+        }
     gpgme_key_unref(key);
   }
   return name;
@@ -88,6 +106,9 @@ const char *validity(gpgme_validity_t value) {
 
 }  // namespace
 
+extern "C" int gd_smime_verify_detached(const char *data, int len, const char *sig,
+                                        int sig_len, char *status, int cap);
+
 extern "C" int gd_pgp_verify_detached(const char *data, int len, const char *sig,
                                       int sig_len, char *status, int cap) {
   Context c;
@@ -111,6 +132,71 @@ extern "C" int gd_pgp_verify_clear(const char *data, int len, char *status,
   if (!error) error = gpgme_op_verify(c.ctx, input.data, nullptr, output.data);
   if (error) return put("Signature not checked: " + message(error), status, cap);
   return put(describe(c.ctx, gpgme_op_verify_result(c.ctx)), status, cap);
+}
+
+namespace {
+
+int verify_detached(bool cms, const char *data, int len, const char *sig, int sig_len,
+                    char *status, int cap) {
+  Context c(cms);
+  Data signed_part, signature;
+  if (c.error) return put(message(c.error), status, cap);
+  gpgme_error_t error = gpgme_data_new_from_mem(&signed_part.data, data, len, 0);
+  if (!error) error = gpgme_data_new_from_mem(&signature.data, sig, sig_len, 0);
+  if (!error) error = gpgme_op_verify(c.ctx, signature.data, signed_part.data, nullptr);
+  if (error) return put("Signature not checked: " + message(error), status, cap);
+  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx)), status, cap);
+}
+
+// Decrypts, and verifies what was signed inside, or (signed_only) only
+// verifies an opaque S/MIME signed-data, giving back what it holds.
+int unwrap(bool cms, bool signed_only, const char *data, int len, char **plain,
+           int *plain_len, char *status, int cap) {
+  *plain = nullptr;
+  *plain_len = 0;
+  Context c(cms);
+  Data input;
+  gpgme_data_t output = nullptr;
+  if (c.error) return put(message(c.error), status, cap);
+  gpgme_error_t error = gpgme_data_new_from_mem(&input.data, data, len, 0);
+  if (!error) error = gpgme_data_new(&output);
+  if (!error)
+    error = signed_only ? gpgme_op_verify(c.ctx, input.data, nullptr, output)
+            : cms       ? gpgme_op_decrypt(c.ctx, input.data, output)
+                        : gpgme_op_decrypt_verify(c.ctx, input.data, output);
+  if (error) {
+    if (output) gpgme_data_release(output);
+    return put((signed_only ? "Signature not checked: " : "Not decrypted: ") +
+                   message(error),
+               status, cap);
+  }
+  gpgme_verify_result_t result = gpgme_op_verify_result(c.ctx);
+  const std::string outcome =
+      signed_only ? describe(c.ctx, result)
+      : result && result->signatures ? "Decrypted. " + describe(c.ctx, result)
+                                     : "Decrypted, not signed";
+  size_t size = 0;
+  char *memory = gpgme_data_release_and_get_mem(output, &size);
+  *plain = memory;
+  *plain_len = int(size);
+  return put(outcome, status, cap);
+}
+
+}  // namespace
+
+extern "C" int gd_smime_verify_detached(const char *data, int len, const char *sig,
+                                        int sig_len, char *status, int cap) {
+  return verify_detached(true, data, len, sig, sig_len, status, cap);
+}
+
+extern "C" int gd_smime_decrypt(const char *data, int len, char **plain,
+                                int *plain_len, char *status, int cap) {
+  return unwrap(true, false, data, len, plain, plain_len, status, cap);
+}
+
+extern "C" int gd_smime_open_signed(const char *data, int len, char **plain,
+                                    int *plain_len, char *status, int cap) {
+  return unwrap(true, true, data, len, plain, plain_len, status, cap);
 }
 
 extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
@@ -150,13 +236,24 @@ namespace {
 // revoked or disabled ones.
 gpgme_key_t usable_key(gpgme_ctx_t ctx, const std::string &address, bool secret,
                        bool for_signing) {
+  // A fingerprint chosen in Options > PGP: that key itself.
+  if (address.size() >= 40 && address.find('@') == std::string::npos) {
+    gpgme_key_t key = nullptr;
+    if (!gpgme_get_key(ctx, address.c_str(), &key, secret) && key) {
+      if ((for_signing ? key->can_sign : key->can_encrypt) && !key->expired &&
+          !key->revoked && !key->disabled && !key->invalid)
+        return key;
+      gpgme_key_unref(key);
+    }
+    return nullptr;
+  }
   gpgme_key_t found = nullptr;
   gpgme_key_t key = nullptr;
   gpgme_error_t error = gpgme_op_keylist_start(ctx, address.c_str(), secret);
   while (!error && !(error = gpgme_op_keylist_next(ctx, &key))) {
     bool names = false;
     for (gpgme_user_id_t uid = key->uids; uid; uid = uid->next)
-      if (uid->email && strcasecmp(uid->email, address.c_str()) == 0 &&
+      if (uid->email && strcasecmp(bare(uid->email).c_str(), address.c_str()) == 0 &&
           !uid->revoked)
         names = true;
     const bool able = for_signing ? key->can_sign : key->can_encrypt;
@@ -180,11 +277,12 @@ extern "C" int gd_pgp_protect(const char *data, int len, int mode,
   *output = nullptr;
   *output_len = 0;
   if (micalg_cap > 0) std::memset(micalg, ' ', micalg_cap);
-  Context c;
+  Context c(mode & 4);
   if (c.error) return put(message(c.error), status, cap);
 
   const bool sign = mode & 1;
   const bool encrypt = mode & 2;
+  const bool cms = mode & 4;  // S/MIME: one of sign or encrypt at a time
   std::vector<gpgme_key_t> keys;
   auto release = [&keys] {
     for (gpgme_key_t key : keys)
@@ -242,9 +340,14 @@ extern "C" int gd_pgp_protect(const char *data, int len, int mode,
     gpgme_sign_result_t result = gpgme_op_sign_result(c.ctx);
     if (result && result->signatures) {
       const char *name = gpgme_hash_algo_name(result->signatures->hash_algo);
-      std::string value = "pgp-";
-      for (const char *p = name ? name : "sha256"; *p; ++p)
+      std::string value = cms ? "" : "pgp-";
+      // S/MIME writes sha-256 where OpenPGP writes pgp-sha256 (RFC 8551).
+      bool letters = true;
+      for (const char *p = name ? name : "sha256"; *p; ++p) {
+        if (cms && letters && isdigit(static_cast<unsigned char>(*p))) value += '-';
+        letters = !isdigit(static_cast<unsigned char>(*p));
         value += char(tolower(*p));
+      }
       put(value, micalg, micalg_cap);
     }
   }
@@ -254,22 +357,28 @@ extern "C" int gd_pgp_protect(const char *data, int len, int mode,
   return 0;
 }
 
-std::vector<PgpKey> pgp_keys(std::string *error_text) {
-  std::vector<PgpKey> keys;
-  Context c;
+namespace {
+
+// OpenPGP keys, or (cms) the X.509 certificates gpgsm holds.
+void list_keys(bool cms, std::vector<PgpKey> &keys, std::string *error_text) {
+  Context c(cms);
   if (c.error) {
-    *error_text = message(c.error);
-    return keys;
+    if (!cms) *error_text = message(c.error);
+    return;
   }
+  const size_t first = keys.size();
   for (int secret = 0; secret <= 1; ++secret) {
     gpgme_error_t error = gpgme_op_keylist_start(c.ctx, nullptr, secret);
     gpgme_key_t key;
     while (!error && !(error = gpgme_op_keylist_next(c.ctx, &key))) {
       PgpKey row;
+      row.x509 = cms;
       if (key->fpr) row.fingerprint = key->fpr;
       if (key->uids) {
         if (key->uids->name) row.name = key->uids->name;
-        if (key->uids->email) row.email = key->uids->email;
+        if (cms && key->uids->uid) row.name = key->uids->uid;  // the subject's DN
+        for (gpgme_user_id_t uid = key->uids; uid && row.email.empty(); uid = uid->next)
+          if (uid->email && *uid->email) row.email = bare(uid->email);
         row.validity = validity(key->uids->validity);
       }
       if (key->revoked) row.validity = "revoked";
@@ -282,20 +391,43 @@ std::vector<PgpKey> pgp_keys(std::string *error_text) {
       }
       gpgme_key_unref(key);
       if (secret) {
-        for (PgpKey &known : keys)
-          if (known.fingerprint == row.fingerprint) known.secret = true;
+        for (size_t k = first; k < keys.size(); ++k)
+          if (keys[k].fingerprint == row.fingerprint) keys[k].secret = true;
       } else {
         keys.push_back(row);
       }
     }
-    if (gpg_err_code(error) != GPG_ERR_EOF) *error_text = message(error);
+    if (gpg_err_code(error) != GPG_ERR_EOF && !cms) *error_text = message(error);
     gpgme_op_keylist_end(c.ctx);
   }
+}
+
+}  // namespace
+
+// Both kinds: S/MIME's only where gpgsm is installed.
+std::vector<PgpKey> pgp_keys(std::string *error_text) {
+  std::vector<PgpKey> keys;
+  list_keys(false, keys, error_text);
+  list_keys(true, keys, error_text);
   return keys;
 }
 
+namespace {
+std::string import_as(bool cms, const std::string &bytes, std::string *fingerprint);
+}
+
+// OpenPGP first; what it does not take, gpgsm may: certificates in PEM or
+// DER, and PKCS#12 bundles, whose passphrase pinentry asks.
 std::string pgp_import(const std::string &bytes, std::string *fingerprint) {
-  Context c;
+  const std::string openpgp = import_as(false, bytes, fingerprint);
+  if (openpgp.empty()) return "";
+  const std::string smime = import_as(true, bytes, fingerprint);
+  return smime.empty() ? "" : openpgp;
+}
+
+namespace {
+std::string import_as(bool cms, const std::string &bytes, std::string *fingerprint) {
+  Context c(cms);
   Data data;
   if (c.error) return message(c.error);
   gpgme_error_t error =
@@ -309,22 +441,26 @@ std::string pgp_import(const std::string &bytes, std::string *fingerprint) {
   *fingerprint = result->imports->fpr;
   return "";
 }
+}  // namespace
 
 std::string pgp_export(const std::string &fingerprint, std::string *armored) {
-  Context c;
-  gpgme_data_t output = nullptr;
-  if (c.error) return message(c.error);
-  gpgme_error_t error = gpgme_data_new(&output);
-  if (!error) error = gpgme_op_export(c.ctx, fingerprint.c_str(), 0, output);
-  if (error) {
-    if (output) gpgme_data_release(output);
-    return message(error);
+  for (const bool cms : {false, true}) {
+    Context c(cms);
+    gpgme_data_t output = nullptr;
+    if (c.error) continue;
+    gpgme_set_armor(c.ctx, 1);  // a certificate as PEM
+    if (gpgme_data_new(&output)) continue;
+    if (gpgme_op_export(c.ctx, fingerprint.c_str(), 0, output)) {
+      gpgme_data_release(output);
+      continue;
+    }
+    size_t size = 0;
+    char *memory = gpgme_data_release_and_get_mem(output, &size);
+    armored->assign(memory ? memory : "", size);
+    gpgme_free(memory);
+    if (!armored->empty()) return "";
   }
-  size_t size = 0;
-  char *memory = gpgme_data_release_and_get_mem(output, &size);
-  armored->assign(memory ? memory : "", size);
-  gpgme_free(memory);
-  return armored->empty() ? "No such key" : "";
+  return "No such key";
 }
 
 std::string pgp_generate(const std::string &user_id) {
@@ -354,6 +490,14 @@ std::string pgp_delete(const std::string &fingerprint, bool allow_secret) {
   gpgme_key_t key = nullptr;
   if (c.error) return message(c.error);
   gpgme_error_t error = gpgme_get_key(c.ctx, fingerprint.c_str(), &key, 0);
+  if (error) {  // not an OpenPGP key: a certificate of gpgsm's, perhaps
+    Context x(true);
+    if (!x.error && !gpgme_get_key(x.ctx, fingerprint.c_str(), &key, 0) && key) {
+      error = gpgme_op_delete_ext(x.ctx, key, allow_secret ? GPGME_DELETE_ALLOW_SECRET : 0);
+      gpgme_key_unref(key);
+      return error ? message(error) : "";
+    }
+  }
   if (!error) {
     error = gpgme_op_delete_ext(c.ctx, key,
                                 allow_secret ? GPGME_DELETE_ALLOW_SECRET : 0);
@@ -369,7 +513,7 @@ bool pgp_key_names(const std::string &fingerprint, const std::string &email) {
     return false;
   bool found = false;
   for (gpgme_user_id_t uid = key->uids; uid; uid = uid->next)
-    if (uid->email && strcasecmp(uid->email, email.c_str()) == 0) found = true;
+    if (uid->email && strcasecmp(bare(uid->email).c_str(), email.c_str()) == 0) found = true;
   gpgme_key_unref(key);
   return found;
 }
