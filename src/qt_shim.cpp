@@ -990,6 +990,96 @@ class Interface {
     if (dialog.exec() == QDialog::Accepted) text->print(&printer);
   }
 
+  // File > Print Preview: what Print would print, page by page.
+  void previewActive() {
+    QPlainTextEdit *text = activeText();
+    if (!text) {
+      say("Open a message to see how it prints");
+      return;
+    }
+    QPrinter printer;
+    QPrintPreviewDialog dialog(&printer, &window_);
+    dialog.setWindowTitle("Print Preview");
+    QObject::connect(&dialog, &QPrintPreviewDialog::paintRequested, &window_,
+                     [text](QPrinter *p) { text->print(p); });
+    dialog.exec();
+  }
+
+  // Edit > Wrap Selection: the selected lines of the message being written
+  // made into paragraphs again, broken at 76 characters as Word wrap does;
+  // a quoted line keeps its "> " in front, a blank line parts paragraphs.
+  void wrapSelection() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Wrap Selection works in a message being written");
+      return;
+    }
+    QTextCursor cursor = c->text->textCursor();
+    if (!cursor.hasSelection()) {
+      say("Select the lines to wrap first");
+      return;
+    }
+    // Whole lines, from the first selected to the last.
+    const int a = qMin(cursor.anchor(), cursor.position());
+    int b = qMax(cursor.anchor(), cursor.position());
+    QTextCursor whole(c->text->document());
+    whole.setPosition(a);
+    whole.movePosition(QTextCursor::StartOfBlock);
+    QTextCursor last(c->text->document());
+    last.setPosition(b);
+    if (last.positionInBlock() == 0 && b > a) last.movePosition(QTextCursor::PreviousCharacter);
+    last.movePosition(QTextCursor::EndOfBlock);
+    whole.setPosition(last.position(), QTextCursor::KeepAnchor);
+    QStringList lines = whole.selectedText().split(QChar(0x2029));
+    // The quote marks in front, "> > " say, and how long they run.
+    const auto prefixOf = [](const QString &line, int *n) {
+      *n = 0;
+      while (*n < line.size() && (line[*n] == '>' || line[*n] == ' ')) ++*n;
+      QString prefix = line.left(*n);
+      if (!prefix.contains('>')) {
+        *n = 0;
+        return QString();
+      }
+      while (prefix.endsWith(' ')) prefix.chop(1);
+      return prefix + ' ';
+    };
+    QStringList out;
+    QString prefix, words;
+    const auto flush = [&out, &prefix, &words] {
+      if (words.isEmpty()) return;
+      QString line = prefix;
+      for (const QString &word : words.split(' ', Qt::SkipEmptyParts)) {
+        if (line.size() > prefix.size() && line.size() + 1 + word.size() > 76) {
+          out << line;
+          line = prefix;
+        }
+        if (line.size() > prefix.size()) line += ' ';
+        line += word;
+      }
+      out << line;
+      words.clear();
+    };
+    for (const QString &line : lines) {
+      int n = 0;
+      const QString p = prefixOf(line, &n);
+      const QString rest = line.mid(n).trimmed();
+      if (rest.isEmpty()) {
+        flush();
+        out << (p.isEmpty() ? QString() : p.trimmed());
+        prefix = p;
+        continue;
+      }
+      if (p != prefix) flush();
+      prefix = p;
+      words += (words.isEmpty() ? QString() : QString(" ")) + rest;
+    }
+    flush();
+    whole.beginEditBlock();
+    whole.insertText(out.join('\n'));
+    whole.endEditBlock();
+    c->text->setTextCursor(whole);
+  }
+
   static void listCommands(QMenu *menu, const QString &path, QStringList &lines) {
     for (QAction *action : menu->actions()) {
       QString label = action->text();
@@ -1245,11 +1335,13 @@ class Interface {
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
     add(file, "&Import...", {}, [this] { importDialog(); });
     add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
+    add(file, "Print Pre&view", {}, [this] { previewActive(); });
     file->addSeparator();
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
 
     QMenu *edit = bar->addMenu("&Edit");
     add(edit, "&Undo", Qt::CTRL | Qt::Key_Z, [] { editCommand("undo"); });
+    add(edit, "&Redo", Qt::CTRL | Qt::SHIFT | Qt::Key_Z, [] { editCommand("redo"); });
     edit->addSeparator();
     add(edit, "Cu&t", Qt::CTRL | Qt::Key_X, [] { editCommand("cut"); });
     add(edit, "&Copy", Qt::CTRL | Qt::Key_C, [] { editCommand("copy"); });
@@ -1263,6 +1355,7 @@ class Interface {
         [this] { openFind(); });
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
+    add(edit, "&Wrap Selection", {}, [this] { wrapSelection(); });
     recipientMenu(edit->addMenu("Insert &Recipient"),
                   [this](int i) { insertRecipient(i); });
     add(edit, "Check Spe&lling", Qt::CTRL | Qt::Key_6, [this] { checkSpelling(); });
