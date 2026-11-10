@@ -40,6 +40,7 @@ package body Mail_Boxes is
       Status   : Character := ' ';
       Priority : Natural range 1 .. 5 := 3;
       Label    : Natural range 0 .. 7 := 0;
+      Junk     : Integer range -1 .. 100 := -1;  -- -1: not scored
       Attached : Boolean := False;
       Gone     : Boolean := False;
    end record;
@@ -181,6 +182,8 @@ package body Mail_Boxes is
       Priority : constant String := Field (Raw, "x-priority");
       Label    : constant String := Field (Raw, "x-grumpydove-label");
       Kind     : constant String := Field (Raw, "content-type");
+      Bogosity : constant String := Field (Raw, "x-bogosity");
+      Mark     : constant Natural := Index (Bogosity, "spamicity=");
    begin
       M.Who := To_Unbounded_String (Who (Field (Raw, "from")));
       M.Subject := To_Unbounded_String (Decode_Words (Field (Raw, "subject")));
@@ -196,6 +199,23 @@ package body Mail_Boxes is
          M.Label := Character'Pos (Label (Label'First)) - Character'Pos ('0');
       end if;
       M.Attached := Index (Kind, "ultipart/mixed") /= 0;
+      if Mark > 0 then
+         declare
+            From : constant Positive := Mark + 10;
+            Stop : Natural := From;
+         begin
+            while Stop <= Bogosity'Last
+              and then Bogosity (Stop) in '0' .. '9' | '.'
+            loop
+               Stop := Stop + 1;
+            end loop;
+            M.Junk := Integer'Max (0, Integer'Min (100, Integer
+              (Float'Value (Bogosity (From .. Stop - 1)) * 100.0)));
+         exception
+            when Constraint_Error =>
+               null;  -- not a number: not scored
+         end;
+      end if;
       return M;
    end Parsed;
 
@@ -204,7 +224,8 @@ package body Mail_Boxes is
    ---------------
 
    Summary_Name : constant String := "/.grumpydove-summary";
-   Summary_Head : constant String := "grumpydove-summary 1";
+   Summary_Head : constant String := "grumpydove-summary 2";
+   Summary_Old  : constant String := "grumpydove-summary 1";  -- no junk score
    Tab          : constant Character := Character'Val (9);
 
    package Summary_Maps is new Ada.Containers.Indefinite_Hashed_Maps
@@ -234,7 +255,7 @@ package body Mail_Boxes is
       & Tab & Trimmed (M.Priority'Image) & Tab & Trimmed (M.Label'Image) & Tab
       & (if M.Attached then "1" else "0") & Tab & Clean (To_String (M.Date))
       & Tab & Clean (To_String (M.Who))
-      & Tab & Clean (To_String (M.Subject)));
+      & Tab & Clean (To_String (M.Subject)) & Tab & Trimmed (M.Junk'Image));
 
    type Text_Access is access String;
    procedure Free_Text is new Ada.Unchecked_Deallocation (String, Text_Access);
@@ -267,7 +288,7 @@ package body Mail_Boxes is
    --  One line of the summary, later lines overriding earlier ones. A line
    --  that does not parse is ignored, and its message read again.
    procedure Take_Line (Line : String; Map : in out Summary_Maps.Map) is
-      Stops : array (1 .. 8) of Natural := [others => 0];
+      Stops : array (1 .. 10) of Natural := [others => 0];
       Count : Natural := 0;
       M     : Message;
    begin
@@ -276,14 +297,15 @@ package body Mail_Boxes is
          return;
       end if;
       for I in Line'Range loop
-         if Line (I) = Tab and then Count < 8 then
+         if Line (I) = Tab and then Count < 9 then
             Count := Count + 1;
             Stops (Count) := I;
          end if;
       end loop;
-      if Count /= 8 then
+      if Count not in 8 .. 9 then  -- 8: written before the junk score
          return;
       end if;
+      Stops (Count + 1) := Line'Last + 1;
       M.Size_K := Natural'Value (Line (Stops (1) + 1 .. Stops (2) - 1));
       M.Minutes :=
         Long_Long_Integer'Value (Line (Stops (2) + 1 .. Stops (3) - 1));
@@ -292,7 +314,10 @@ package body Mail_Boxes is
       M.Attached := Line (Stops (5) + 1 .. Stops (6) - 1) = "1";
       M.Date := To_Unbounded_String (Line (Stops (6) + 1 .. Stops (7) - 1));
       M.Who := To_Unbounded_String (Line (Stops (7) + 1 .. Stops (8) - 1));
-      M.Subject := To_Unbounded_String (Line (Stops (8) + 1 .. Line'Last));
+      M.Subject := To_Unbounded_String (Line (Stops (8) + 1 .. Stops (9) - 1));
+      if Count = 9 then
+         M.Junk := Integer'Value (Line (Stops (9) + 1 .. Line'Last));
+      end if;
       Map.Include (Line (Line'First .. Stops (1) - 1), M);
    exception
       when others =>
@@ -318,7 +343,9 @@ package body Mail_Boxes is
             while J <= Data'Last and then Data (J) /= LF loop
                J := J + 1;
             end loop;
-            if Lines = 0 and then Data (I .. J - 1) /= Summary_Head then
+            if Lines = 0 and then Data (I .. J - 1) /= Summary_Head
+              and then Data (I .. J - 1) /= Summary_Old
+            then
                Mail_Log.Write ("summary of " & Dir & " has an unknown format");
                Map.Clear;
                exit;
@@ -539,6 +566,7 @@ package body Mail_Boxes is
             when 4      => To_String (M.Who),
             when 5      => To_String (M.Date),
             when 6      => Trimmed (Natural'Image (M.Size_K)),
+            when 8      => (if M.Junk < 0 then "" else Trimmed (M.Junk'Image)),
             when others => To_String (M.Subject)),
          Buf, Cap);
       end;
@@ -709,6 +737,8 @@ package body Mail_Boxes is
                      Keys (I).Number := Long_Long_Integer (M.Size_K);
                   when 7 =>
                      Keys (I).Text := M.Subject_Key;
+                  when 8 =>
+                     Keys (I).Number := Long_Long_Integer (M.Junk);
                   when others =>
                      Keys (I).Number := M.Minutes;
                end case;

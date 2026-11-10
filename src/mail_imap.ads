@@ -11,7 +11,8 @@ package Mail_Imap is
 
    --  One line per account, tab-separated:
    --  persona, host, port, security (1 STARTTLS, 2 TLS), messages to keep per
-   --  mailbox (0 all), user, password.
+   --  mailbox (0 all), user, password, and optionally the junk cutoff, 1 .. 100
+   --  (0 or none: what arrives in INBOX and the junk mailbox is not scored).
    procedure Start (Config : System.Address; Len : int)
    with Convention => C;
 

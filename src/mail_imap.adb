@@ -11,6 +11,7 @@ with GNAT.OS_Lib;
 with Interfaces.C.Strings;
 
 with Mail_Folders;
+with Mail_Junk;
 
 package body Mail_Imap is
 
@@ -427,9 +428,11 @@ package body Mail_Imap is
 
    --  Parent: the name has mailboxes under it, so a server that cannot
    --  select it holds it as their container only, which is no error.
+   --  Cutoff > 0: what arrives is scored by bogofilter, as Mail_Junk.Score.
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
-      Limit : unsigned; Parent : Boolean; Unselectable : in out Name_Sets.Set)
+      Limit : unsigned; Parent : Boolean; Unselectable : in out Name_Sets.Set;
+      Cutoff : Natural := 0)
    is
       use GNAT.OS_Lib;
 
@@ -577,7 +580,14 @@ package body Mail_Imap is
                                 = Integer (Size)
                                 and then Sync (int (Fd)) = 0;
                               Close (Fd);
-                              if Ok then
+                              if Ok and then Cutoff > 0
+                                and then Mail_Junk.Score
+                                  (Temp, Temp & ".scored", Cutoff)
+                              then
+                                 Delete_File (Temp, Ok);
+                                 Rename_File (Temp & ".scored",
+                                              Dir & "/cur/" & File, Ok);
+                              elsif Ok then
                                  Rename_File (Temp, Dir & "/cur/" & File, Ok);
                               end if;
                            end if;
@@ -1048,21 +1058,21 @@ package body Mail_Imap is
    end Prune;
 
    procedure Check_Account (Line : String) is
-      Stops : array (0 .. 7) of Natural := [others => 0];
+      Stops : array (0 .. 8) of Natural := [others => 0];
       Count : Natural := 0;
    begin
       Stops (0) := Line'First - 1;
       for I in Line'Range loop
-         if Line (I) = Tab and then Count < 6 then
+         if Line (I) = Tab and then Count < 7 then
             Count := Count + 1;
             Stops (Count) := I;
          end if;
       end loop;
-      if Count /= 6 then
+      if Count not in 6 .. 7 then
          Channel.Put ("!" & Tab & "an account of the wrong shape");
          return;
       end if;
-      Stops (7) := Line'Last + 1;
+      Stops (Count + 1) := Line'Last + 1;
 
       declare
          function Cell (K : Natural) return String is
@@ -1074,6 +1084,8 @@ package body Mail_Imap is
          C_User  : chars_ptr := New_String (Cell (5));
          C_Pass  : chars_ptr := New_String (Cell (6));
          Limit   : constant unsigned := unsigned'Value (Cell (4));
+         Cutoff  : constant Natural :=
+           (if Count = 7 then Natural'Value (Cell (7)) else 0);
          Why     : aliased char_array (1 .. Why_Size) := [others => nul];
          S       : constant System.Address :=
            C_Open (C_Host, int'Value (Cell (2)), int'Value (Cell (3)), C_User,
@@ -1113,6 +1125,10 @@ package body Mail_Imap is
                Sent : constant String := Named_Like
                  (List, "sent", "gesendet", "sent items", "sent messages",
                   "posta inviata");
+               --  The same names as junkFolder in qt_shim.cpp.
+               Junk : constant String := Named_Like
+                 (List, "junk", "spam", "spamverdacht", "junk email",
+                  "junk e-mail");
                Subscribed   : Name_Sets.Set;
                Unselectable : Name_Sets.Set;
             begin
@@ -1178,7 +1194,9 @@ package body Mail_Imap is
                              (S, Clean (Shown), Base, Name, List (I), Limit,
                               Parent => Ada.Strings.Fixed.Index
                                 (List, Tab & Name & List (I)) > 0,
-                              Unselectable => Unselectable);
+                              Unselectable => Unselectable,
+                              Cutoff => (if Name = "INBOX" or else Name = Junk
+                                         then Cutoff else 0));
                         exception
                            when Skip_Mailbox =>
                               null;

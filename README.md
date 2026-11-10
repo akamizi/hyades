@@ -62,6 +62,13 @@ files, Maildirs and Eudora folders into new mailboxes under Local >
 Imported, and vCard files into the Address Book; the originals stay as
 they are.
 
+Junk mail is filtered with bogofilter (Tools > Options > Junk Mail, off
+at first): what arrives in an account's In is scored, the score shown in
+the Junk column, and junk goes to the account's junk mailbox on the
+server. It learns from that mailbox and from the messages read in In, and
+from Message > Junk and Not Junk; its word list is in
+`~/.local/share/GrumpyDove/bogofilter`.
+
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
 file); spelling needs a Hunspell dictionary, such as `hunspell-it` or

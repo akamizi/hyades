@@ -60,7 +60,7 @@ class Application : public QApplication {
 };
 
 enum Column {
-  Status, Priority, Attachment, Label, Who, Date, Size, Subject, Columns
+  Status, Priority, Attachment, Label, Who, Date, Size, Subject, Junk, Columns
 };
 
 struct Callbacks {
@@ -504,7 +504,7 @@ class MailModel : public QAbstractTableModel {
 
   QVariant data(const QModelIndex &index, int role) const override {
     const int column = index.column();
-    if (role == Qt::TextAlignmentRole && column == Size)
+    if (role == Qt::TextAlignmentRole && (column == Size || column == Junk))
       return int(Qt::AlignRight | Qt::AlignVCenter);
     if (column == Status || column == Priority || column == Attachment) {
       if (role == Qt::DecorationRole)
@@ -551,7 +551,7 @@ class MailModel : public QAbstractTableModel {
   QVariant headerData(int section, Qt::Orientation orientation,
                       int role) const override {
     static const char *const labels[Columns] = {"",    "",     "",  "Label", "Who",
-                                                "Date", "K", "Subject"};
+                                                "Date", "KB", "Subject", "Junk"};
     if (role == Qt::DecorationRole && orientation == Qt::Horizontal &&
         section <= Attachment)
       return icons->header(section);
@@ -810,6 +810,9 @@ extern "C" void gd_fetch_free(char *p);
 extern "C" void gd_import_start(const char *config, int len);
 extern "C" int gd_import_poll(char *buf, int cap, int *running);
 extern "C" void gd_import_cancel(void);
+extern "C" int gd_junk_available(void);
+extern "C" void gd_junk_train(const char *config, int len);
+extern "C" int gd_junk_poll(char *buf, int cap, int *running);
 
 class Interface {
  public:
@@ -1089,6 +1092,7 @@ class Interface {
         {"by &Attachment", Attachment}, {"by &Label", Label},
         {"by S&ender", Who},        {"by &Date", Date},
         {"by Si&ze", Size},         {"by Su&bject", Subject},
+        {"by &Junk Score", Junk},
     };
     for (const auto &entry : sorts) {
       const int column = entry.second;
@@ -1124,6 +1128,8 @@ class Interface {
     applySendKeys();
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
+    add(message, "&Junk", Qt::CTRL | Qt::SHIFT | Qt::Key_J, [this] { junkSelected(true); });
+    add(message, "&Not Junk", {}, [this] { junkSelected(false); });
     QMenu *change = message->addMenu("&Change");
     QMenu *priority = change->addMenu("&Priority");
     const QStringList priorities = {"&Highest", "Hi&gh", "&Normal", "&Low",
@@ -1363,6 +1369,10 @@ class Interface {
     drag_transfer_ = o.value("box/dragtransfer", true).toBool();
     drag_select_ = o.value("box/dragselect", true).toBool();
     show_unsubscribed_ = o.value("box/unsubscribed", true).toBool();
+    junk_on_ = o.value("junk/on", false).toBool();
+    junk_cutoff_ = qBound(1, o.value("junk/cutoff", 99).toInt(), 100);
+    junk_book_ = o.value("junk/book", true).toBool();
+    junk_add_ = o.value("junk/add", false).toBool();
     uuencode_ = o.value("attach/uuencode", false).toBool();
     attach_dir_ = o.value("attach/dir", QDir::homePath() + "/Downloads/GrumpyDove").toString();
     text_in_body_ = o.value("attach/textbody", false).toBool();
@@ -1626,7 +1636,8 @@ class Interface {
     f = page("Mailboxes", "Mailbox windows.");
     f->addRow(new QLabel("Show Mailbox Columns:"));
     static const char *const column_names[Columns] = {
-        "Status", "Priority", "Attachment", "Label", "Sender", "Date", "Size", "Subject"};
+        "Status", "Priority", "Attachment", "Label", "Sender", "Date", "Size", "Subject",
+        "Junk"};
     QList<QCheckBox *> columns;
     for (int column = 0; column < Columns; ++column)
       columns << check(f, column_names[column], column_shown_[column]);
@@ -1639,6 +1650,23 @@ class Interface {
     QCheckBox *b_drag = check(f, "Allow drag and drop transfers", drag_transfer_);
     QCheckBox *b_select = check(f, "Allow drag-select of messages", drag_select_);
     QCheckBox *b_unsub = check(f, "Show unsubscribed IMAP mailboxes", show_unsubscribed_);
+
+    f = page("Junk Mail",
+             "bogofilter learns from each account's junk mailbox and from what you read in In.");
+    QCheckBox *j_on = check(f, "Automatically place junk in the account's junk mailbox",
+                            junk_on_);
+    auto *j_cut = new QSpinBox;
+    j_cut->setRange(1, 100);
+    j_cut->setValue(junk_cutoff_);
+    f->addRow("Junk threshold (a score this high is junk):", j_cut);
+    QCheckBox *j_book =
+        check(f, "Mail isn't junk if the sender is in an address book", junk_book_);
+    QCheckBox *j_add =
+        check(f, "Put Not Junk-ed senders in the address book", junk_add_);
+    if (!gd_junk_available()) {
+      j_on->setEnabled(false);
+      f->addRow(new QLabel("bogofilter is not installed: install the bogofilter package."));
+    }
 
     f = page("Spell Checking", "Hunspell, with the dictionaries installed on this system.");
     auto *sp_dict = new QComboBox;
@@ -1872,6 +1900,13 @@ class Interface {
     keep("box/dragtransfer", b_drag, drag_transfer_);
     keep("box/dragselect", b_select, drag_select_);
     keep("box/unsubscribed", b_unsub, show_unsubscribed_);
+    const bool junk_was_on = junk_on_;
+    if (j_on->isEnabled()) keep("junk/on", j_on, junk_on_);
+    junk_cutoff_ = j_cut->value();
+    o.setValue("junk/cutoff", junk_cutoff_);
+    keep("junk/book", j_book, junk_book_);
+    keep("junk/add", j_add, junk_add_);
+    if (junk_on_ && !junk_was_on) trainJunk();  // the first lessons, from what is here
     fillTree();
     uuencode_ = a_method->currentIndex() == 1;
     o.setValue("attach/uuencode", uuencode_);
@@ -2422,6 +2457,171 @@ class Interface {
         return;
     }
     moveSelected(trash);
+  }
+
+  // ------- Junk mail -------
+
+  bool junkActive() const { return junk_on_ && gd_junk_available(); }
+
+  // The account line above a folder in the tree: Local, or a personality's.
+  int accountOf(int folder) const {
+    int account = -1;
+    for (int i : shown) {
+      if (folders[i].depth == 0) account = i;
+      if (i == folder) return account;
+    }
+    return -1;
+  }
+
+  // The account's junk mailbox on the server, by the names Check_Account in
+  // mail_imap.adb knows it by; -1 for Local or an account without one.
+  int junkFolder(int folder) {
+    static const QStringList names{"junk", "spam", "spamverdacht", "junk email",
+                                   "junk e-mail"};
+    const int account = accountOf(folder);
+    if (account < 0 || folders[account].name == "Local") return -1;
+    bool inside = false;
+    for (int i : shown) {
+      if (i == account) {
+        inside = true;
+        continue;
+      }
+      if (!inside) continue;
+      if (folders[i].depth == 0) break;
+      if (!cb_.has_box(i)) continue;
+      char buf[1024];
+      const int n = cb_.place(i, buf, sizeof buf);
+      QString leaf = QString::fromUtf8(buf, qMax(0, n)).section('\t', 1).section('/', -1);
+      if (leaf.endsWith(".sbd")) leaf.chop(4);
+      if (names.contains(leaf.toLower())) return i;
+    }
+    return -1;
+  }
+
+  // From the X-Bogosity header bogofilter wrote on arrival; -1 if none.
+  double spamicity(int folder, int id) {
+    const QString bogosity = header(folder, id, "x-bogosity");
+    const int at = bogosity.indexOf("spamicity=");
+    if (at < 0) return -1;
+    bool ok = false;
+    const double value = bogosity.mid(at + 10).section(',', 0, 0).trimmed().toDouble(&ok);
+    return ok ? value : -1;
+  }
+
+  QString senderAddress(int folder, int id) {
+    char sender[2048];
+    const int n = cb_.sender(folder, id, sender, sizeof sender);
+    return QString::fromUtf8(sender, qMax(0, n)).section('\t', 1).trimmed().toLower();
+  }
+
+  QSet<QString> knownAddresses() {
+    loadBook();
+    loadRemote();
+    QSet<QString> known;
+    for (const Contact &c : contacts_) known << c.address.trimmed().toLower();
+    for (const RemoteContact &c : remote_) known << c.address.trimmed().toLower();
+    return known;
+  }
+
+  // Message > Junk and Not Junk. In an account, to and from its junk mailbox
+  // on the server, and bogofilter learns; under Local, between Junk and In,
+  // nothing learnt.
+  void junkSelected(bool junk) {
+    const int folder = folderOf(view_);
+    const QList<int> rows = selectedRows();
+    if (folder < 0 || rows.isEmpty()) {
+      say("Select the messages in a mailbox first");
+      return;
+    }
+    const int account = accountOf(folder);
+    const bool local = account < 0 || folders[account].name == "Local";
+    const int junk_box = local ? folderNamed("Junk") : junkFolder(folder);
+    if (junk_box < 0) {
+      say("This account has no junk mailbox on the server");
+      return;
+    }
+    if (junk && folder == junk_box) {
+      say("Already in the junk mailbox");
+      return;
+    }
+    if (!junk && folder != junk_box) {
+      say("Not Junk takes messages out of the junk mailbox");
+      return;
+    }
+    if (!junk && junk_add_) {
+      const QSet<QString> known = knownAddresses();
+      int added = 0;
+      for (int row : rows) {
+        const int id = view_->model->id(row);
+        char sender[2048];
+        const int n = cb_.sender(folder, id, sender, sizeof sender);
+        const QStringList who = QString::fromUtf8(sender, qMax(0, n)).split('\t');
+        if (who.size() != 2 || who[1].trimmed().isEmpty() ||
+            known.contains(who[1].trimmed().toLower()))
+          continue;
+        contacts_ << Contact{who[0].trimmed(), who[1].trimmed(), "", false};
+        ++added;
+      }
+      if (added > 0) {
+        saveBook();
+        refreshBook();
+        logf("not junk: %d senders added to the address book", added);
+      }
+    }
+    moveSelected(junk ? junk_box : local ? folderNamed("In") : account);
+    if (!local) trainJunk();
+  }
+
+  // bogofilter learns, in a task of its own: each account's junk mailbox as
+  // spam, its In as ham.
+  void trainJunk() {
+    if (!junkActive()) return;
+    if (junk_timer_ && junk_timer_->isActive()) {
+      junk_again_ = true;
+      return;
+    }
+    QByteArray spam, ham;
+    for (int i : shown) {
+      if (folders[i].depth != 0 || folders[i].name == "Local" || !cb_.has_box(i)) continue;
+      const int junk = junkFolder(i);
+      if (junk < 0) continue;
+      spam += "S\t" + QByteArray::number(junk) + '\n';
+      ham += "H\t" + QByteArray::number(i) + '\n';
+    }
+    if (spam.isEmpty()) return;
+    const QByteArray config = spam + ham;
+    if (!junk_timer_) {
+      junk_timer_ = new QTimer(&window_);
+      QObject::connect(junk_timer_, &QTimer::timeout, &window_, [this] { pollJunk(); });
+    }
+    junk_problems_ = 0;
+    gd_junk_train(config.constData(), config.size());
+    junk_timer_->start(500);
+  }
+
+  void pollJunk() {
+    QByteArray buffer(16 * 1024, 0);
+    int running = 0;
+    const int got = gd_junk_poll(buffer.data(), buffer.size(), &running);
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      const QList<QByteArray> cells = line.split('\t');
+      if (line.isEmpty()) continue;
+      if (line[0] == '!') {
+        ++junk_problems_;
+      } else if (line[0] == '+' && cells.size() > 2) {
+        const int spam = cells[1].toInt(), ham = cells[2].toInt();
+        if (spam + ham > 0)
+          say(QString("Junk mail: learnt %1 junk and %2 good messages").arg(spam).arg(ham));
+      }
+    }
+    if (running) return;
+    junk_timer_->stop();
+    if (junk_problems_ > 0)
+      say(QString("Junk mail: %1 problems in the log").arg(junk_problems_));
+    if (junk_again_) {
+      junk_again_ = false;
+      trainJunk();
+    }
   }
 
   void sortBy(int column) {
@@ -4216,7 +4416,8 @@ class Interface {
                   QByteArray::number(port) + '\t' +
                   QByteArray::number(a.incoming_security) + '\t' +
                   QByteArray::number(a.last) + '\t' +
-                  a.user.toUtf8() + '\t' + a.password.toUtf8() + '\n';
+                  a.user.toUtf8() + '\t' + a.password.toUtf8() + '\t' +
+                  QByteArray::number(junkActive() ? junk_cutoff_ : 0) + '\n';
       }
       if (config.isEmpty()) {
         say("No personality has an incoming server to check");
@@ -4248,8 +4449,11 @@ class Interface {
     loadFilters();
     const QByteArray rules = rulesText();
     QSet<int> touched;
-    int moved = 0, fresh = 0, fresh_folder = -1;
+    int moved = 0, fresh = 0, fresh_folder = -1, junked = 0;
+    long total = 0;
     QString who, about;
+    QSet<QString> known;  // the address books' addresses, read at the first need
+    bool known_read = false;
     for (const auto &entry : batch) {
       const QString persona =
           entry.persona == "<Dominant>" ? QString("Dominant") : entry.persona;
@@ -4257,12 +4461,30 @@ class Interface {
       for (int i : shown)
         if (folders[i].depth == 0 && folders[i].name == persona) folder = i;
       if (folder < 0) continue;
-      long total = 0;
       cb_.open(folder, &total);
       cb_.absorb(folder);
       const int id = cb_.id_named(folder, entry.file.constData(), entry.file.size());
       if (id < 0) continue;
       bool counted = !entry.seen;
+      // Junk first, as in Eudora: what goes to the junk mailbox is not filtered.
+      if (junkActive()) {
+        const int junk = junkFolder(folder);
+        const double score = spamicity(folder, id);
+        if (junk >= 0 && score * 100 >= junk_cutoff_) {
+          if (junk_book_ && !known_read) {
+            known = knownAddresses();
+            known_read = true;
+          }
+          if (!junk_book_ || !known.contains(senderAddress(folder, id))) {
+            cb_.open(junk, &total);
+            if (cb_.move(folder, id, junk)) {
+              ++junked;
+              touched << folder << junk;
+              continue;
+            }
+          }
+        }
+      }
       const QString from = header(folder, id, "from");
       const QString subject = header(folder, id, "subject");
       int destination = -1, read = 0, priority = 0, label = -1;
@@ -4306,8 +4528,9 @@ class Interface {
         }
       }
     }
+    for (int f : touched) refresh(f);
+    if (junked > 0) logf("junk on arrival: %d of %d new to junk", junked, int(batch.size()));
     if (!filters_.isEmpty()) {
-      for (int f : touched) refresh(f);
       refreshReport();
       logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
     }
@@ -4383,6 +4606,7 @@ class Interface {
     rereadFolders(server_op_);
     server_op_ = false;
     deliverArrived();
+    trainJunk();
     for (auto &entry : views_)
       if (cb_.absorb(entry.first) > 0) {
         refresh(entry.first);
@@ -5078,18 +5302,22 @@ class Interface {
         table->fontMetrics().horizontalAdvance(
             shownDate("29 Dec 2026 22:59:59 -0800")) +
         28;
-    const int widths[Columns - 1] = {22, 22, 22, 56, 180, qMax(175, date_width), 44};
+    // Subject stretches to the edge: it has no width of its own.
+    const int widths[Columns] = {22, 22, 22, 56, 180, qMax(175, date_width), 52, 0, 40};
     {
       const QSettings o("GrumpyDove", "GrumpyDove");
-      for (int column = 0; column < Columns - 1; ++column)
-        header->resizeSection(
-            column, qMax(16, o.value(QString("box/width%1").arg(column), widths[column])
-                                 .toInt()));
+      for (int column = 0; column < Columns; ++column)
+        if (column != Subject)
+          header->resizeSection(
+              column,
+              qMax(16, o.value(QString("box/width%1").arg(column), widths[column]).toInt()));
     }
+    // The junk score comes after the status, as in Eudora.
+    header->moveSection(header->visualIndex(Junk), 1);
     QObject::connect(header, &QHeaderView::sectionResized, header,
                      [header](int column, int, int size) {
                        // Only the user's drags, not hiding nor stretching.
-                       if (column >= Columns - 1 || size <= 0 || !header->isVisible() ||
+                       if (column == Subject || size <= 0 || !header->isVisible() ||
                            !(QGuiApplication::mouseButtons() & Qt::LeftButton))
                          return;
                        QSettings("GrumpyDove", "GrumpyDove")
@@ -5099,6 +5327,16 @@ class Interface {
     table->setSortingEnabled(true);
     table->setDragEnabled(true);
     table->setDragDropMode(QAbstractItemView::DragOnly);
+    table->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(table, &QWidget::customContextMenuRequested, &window_,
+                     [this, table](const QPoint &at) {
+                       QMenu menu;
+                       menu.addAction("Junk", [this] { junkSelected(true); });
+                       menu.addAction("Not Junk", [this] { junkSelected(false); });
+                       menu.addSeparator();
+                       menu.addAction("Delete", [this] { deleteSelected(); });
+                       menu.exec(table->viewport()->mapToGlobal(at));
+                     });
     table->viewport()->installEventFilter(
         new DragSelectGuard(table, [this] { return drag_select_; }));
     auto *preview = new QPlainTextEdit;
@@ -6318,7 +6556,7 @@ class Interface {
        to_into_cc_ = false;
   int win_width_ = 80, win_height_ = 20, preview_secs_ = 2;
   bool preview_ = false, open_next_ = false, zoom_ = false;
-  bool column_shown_[Columns] = {true, true, true, true, true, true, true, true};
+  bool column_shown_[Columns] = {true, true, true, true, true, true, true, true, true};
   bool grid_ = false, count_selected_ = false, close_with_box_ = false,
        fumlub_ = false, drag_transfer_ = true, drag_select_ = true,
        show_unsubscribed_ = true;
@@ -6348,6 +6586,11 @@ class Interface {
   QTimer *book_timer_ = nullptr;
   QTimer *import_timer_ = nullptr;
   QSet<QString> looking_up_;  // addresses whose key is being looked up online
+  bool junk_on_ = false, junk_book_ = true, junk_add_ = false;
+  int junk_cutoff_ = 99;  // a spamicity of 0.99 and more is junk
+  QTimer *junk_timer_ = nullptr;
+  bool junk_again_ = false;  // asked while training: once more at the end
+  int junk_problems_ = 0;
   int import_count_ = 0, import_skipped_ = 0, import_problems_ = 0;
   QList<int> send_only_;
   QString as_from_;
