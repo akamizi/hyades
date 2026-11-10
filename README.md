@@ -12,14 +12,54 @@ This is a beta: version 1.0.0-beta2.
 
 ## Getting a package
 
-There are no ready-made packages: you build one on the machine that will
-use it, which takes a few minutes. A package fits the release it was built
-on, so build it on the same Debian or Fedora where you will install it.
+Ready-made packages for Debian 13, Ubuntu 24.04 and Fedora 45 are on the
+[releases page](https://git.keinpfusch.net/loweel/grumpydove/releases):
 
-`make deb` and `make rpm` install what building needs with `apt` or `dnf`,
-asking for your password through `sudo`.
+```sh
+sudo apt install ./grumpydove_*_debian13_amd64.deb    # or the ubuntu24.04 one
+sudo dnf install ./grumpydove-*.fc45.x86_64.rpm
+```
 
-### Debian (13 and later)
+For another release, build the package on the machine that will use it,
+which takes a few minutes. A package fits the release it was built on, so
+build it on the same Debian, Ubuntu or Fedora where you will install it.
+
+## Building
+
+### What building needs
+
+On Debian and Ubuntu:
+
+```sh
+sudo apt install gnat gprbuild g++ make dpkg-dev binutils qt6-base-dev \
+    libetpan-dev libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev \
+    libxml2-dev libhunspell-dev
+```
+
+On Fedora:
+
+```sh
+sudo dnf install gcc-gnat gprbuild gcc-c++ make rpm-build binutils \
+    qt6-qtbase-devel libetpan-devel gpgme-devel libcurl-devel \
+    gnutls-devel libxml2-devel hunspell-devel
+```
+
+That is: the GNAT Ada compiler with gprbuild, a C++ compiler, Qt 6 (Core, DBus,
+Gui, Widgets, PrintSupport), libetpan for IMAP, gpgme for OpenPGP and
+S/MIME, libcurl with GnuTLS for SMTP and CardDAV, GnuTLS, libxml2 and
+Hunspell. litehtml, which shows HTML mail, comes with the sources in
+`third_party`. With these installed, `make` builds `bin/grumpydove`,
+which runs from where it is.
+
+At run time it also wants `gnupg` (required), and, if you want them,
+`pinentry-qt`, `gpgsm` (S/MIME), `bogofilter` (junk mail), a Hunspell
+dictionary and, on Wayland, `qt6-wayland` (`qt6-qtwayland` on Fedora);
+the packages pull them in.
+
+`make deb` and `make rpm` install the packages above by themselves with
+`apt` or `dnf`, asking for your password through `sudo`.
+
+### Debian and Ubuntu
 
 ```sh
 sudo apt install git make

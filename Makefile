@@ -8,6 +8,7 @@ SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # obj/ and bin/ stay theirs; root without sudo, as in a container, builds as root.
 AS_USER := $(shell [ "$$(id -u)" = 0 ] && [ -n "$$SUDO_USER" ] && [ "$$SUDO_USER" != root ] \
 	&& echo sudo -u $$SUDO_USER)
+# README.md, "What building needs", lists these too: keep them alike.
 DEPS := gnat gprbuild g++ make dpkg-dev binutils qt6-base-dev libetpan-dev \
 	libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev libxml2-dev libhunspell-dev
 RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
