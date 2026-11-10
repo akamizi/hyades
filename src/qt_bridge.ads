@@ -38,6 +38,7 @@ package Qt_Bridge is
 
    type Compose_Fn is access function
      (Out_Box : int; Sheet : System.Address; Len : int;
+      Html : System.Address; Html_Len : int;
       Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
       Status  : System.Address; Cap : int) return int
    with Convention => C;

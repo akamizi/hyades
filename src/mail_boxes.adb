@@ -1197,6 +1197,7 @@ package body Mail_Boxes is
 
    function Compose
      (Out_Box : int; Sheet : System.Address; Len : int;
+      Html : System.Address; Html_Len : int;
       Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
       Status  : System.Address; Cap : int) return int
    is
@@ -1204,6 +1205,7 @@ package body Mail_Boxes is
       declare
          use Mail_Compose;
          Text    : String (1 .. Natural (Len)) with Import, Address => Sheet;
+         Styled  : String (1 .. Natural (Html_Len)) with Import, Address => Html;
          Dir     : constant String := Mail_Folders.Path_Of (Out_Box);
          Which   : constant Origin_Kind := Origin_Kind'Val (Natural (Kind));
          Origin  : Text_Access;
@@ -1227,7 +1229,7 @@ package body Mail_Boxes is
                return -Put ("Cannot read the original", Status, Cap);
             end if;
          end if;
-         Build (Text, Queue /= 0, Which,
+         Build (Text, Styled, Queue /= 0, Which,
                 (if Origin = null then "" else Origin.all),
                 Encrypt /= 0, Sign /= 0, Content, Failure);
          Free_Text (Origin);

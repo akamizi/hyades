@@ -26,7 +26,8 @@ typedef int (*gd_filter_fn)(int folder, int id, const char *rules, int len,
                             int *destination, int *read, int *priority,
                             int *label);
 typedef int (*gd_last_id_fn)(int folder);
-typedef int (*gd_compose_fn)(int out_box, const char *sheet, int len, int queue,
+typedef int (*gd_compose_fn)(int out_box, const char *sheet, int len,
+                             const char *html, int html_len, int queue,
                              int encrypt, int sign, int kind, int origin_folder,
                              int origin_id, int draft, char *status, int cap);
 typedef int (*gd_id_of_fn)(int folder, int row);

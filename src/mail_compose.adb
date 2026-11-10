@@ -522,10 +522,31 @@ package body Mail_Compose is
       return To_String (Result);
    end Uuencoded;
 
+   --  HTML goes quoted-printable: its lines may be of any length.
+   function Html_Part (Html : String) return String is
+     ("Content-Type: text/html; charset=utf-8" & LF
+      & "Content-Transfer-Encoding: quoted-printable" & LF & LF
+      & Quoted_Printable (Html));
+
+   --  The body: its text, or its text and HTML as alternatives, or the HTML
+   --  alone (Options > Styled Text).
+   function Body_Part (Text, Html : String; QP, Html_Only : Boolean) return String is
+      Mark : constant String := "=_gd_alt_" & Unique;
+   begin
+      if Html = "" then
+         return Text_Part (Text, QP);
+      elsif Html_Only then
+         return Html_Part (Html);
+      end if;
+      return "Content-Type: multipart/alternative; boundary=""" & Mark & """"
+        & LF & LF & "--" & Mark & LF & Text_Part (Text, QP) & LF
+        & "--" & Mark & LF & Html_Part (Html) & LF & "--" & Mark & "--" & LF;
+   end Body_Part;
+
    --  Options: Uu, every file uuencoded in the body; Inline, text files in
    --  the body as typed (Options > Attachments).
    function Entity
-     (Text, Attached : String; QP, Uu, Inline : Boolean;
+     (Text, Html, Attached : String; QP, Uu, Inline, Html_Only : Boolean;
       Error : in out Unbounded_String) return String
    is
       Paths : constant String_Vectors.Vector := Split_Paths (Attached);
@@ -550,11 +571,11 @@ package body Mail_Compose is
          end if;
       end loop;
       if Parts.Is_Empty then
-         return Text_Part (To_String (Body_Text), QP);
+         return Body_Part (To_String (Body_Text), Html, QP, Html_Only);
       end if;
       Append (Whole, "Content-Type: multipart/mixed; boundary=""" & Mark & """"
-              & LF & LF & "--" & Mark & LF & Text_Part (To_String (Body_Text), QP)
-              & LF);
+              & LF & LF & "--" & Mark & LF
+              & Body_Part (To_String (Body_Text), Html, QP, Html_Only) & LF);
       for Path of Parts loop
          declare
             Bytes : constant String := Read_File (Path, Error);
@@ -733,7 +754,8 @@ package body Mail_Compose is
    end Protected_Entity;
 
    procedure Build
-     (Sheet   : String; Queue : Boolean; Kind : Origin_Kind; Origin : String;
+     (Sheet   : String; Html : String; Queue : Boolean; Kind : Origin_Kind;
+      Origin  : String;
       Encrypt : Boolean; Sign : Boolean;
       Message : out Unbounded_String; Error : out Unbounded_String)
    is
@@ -811,11 +833,12 @@ package body Mail_Compose is
 
       declare
          Inner : constant String :=
-           Entity (To_String (R.Text), To_String (R.Attached),
-                   QP     => Option (To_String (R.Options), "qp") /= "0",
-                   Uu     => Option (To_String (R.Options), "enc") = "uu",
-                   Inline => Option (To_String (R.Options), "textbody") = "1",
-                   Error  => Error);
+           Entity (To_String (R.Text), Html, To_String (R.Attached),
+                   QP        => Option (To_String (R.Options), "qp") /= "0",
+                   Uu        => Option (To_String (R.Options), "enc") = "uu",
+                   Inline    => Option (To_String (R.Options), "textbody") = "1",
+                   Html_Only => Option (To_String (R.Options), "html") = "only",
+                   Error     => Error);
       begin
          if Length (Error) > 0 then
             Message := Null_Unbounded_String;

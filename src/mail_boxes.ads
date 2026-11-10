@@ -73,8 +73,10 @@ package Mail_Boxes is
    --  Kind: 0 new, 1 reply, 2 forward, 3 redirect. Origin_Folder/Id name the
    --  original when Kind /= 0; Draft is the Id it replaces, or -1. Returns
    --  the new message's Id, or minus the length of Status saying why not.
+   --  Html, if any, is the styled version of the sheet's body.
    function Compose
      (Out_Box : int; Sheet : System.Address; Len : int;
+      Html : System.Address; Html_Len : int;
       Queue, Encrypt, Sign, Kind, Origin_Folder, Origin_Id, Draft : int;
       Status  : System.Address; Cap : int) return int
    with Convention => C;

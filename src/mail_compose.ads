@@ -9,8 +9,11 @@ package Mail_Compose is
 
    --  Message is the file's content; Error is "" on success. A draft keeps
    --  the attachments' paths in a private header, and is refused encryption.
+   --  Html, unless empty, is the body styled: sent with the sheet's text as
+   --  multipart/alternative, or alone if the options say html=only.
    procedure Build
-     (Sheet   : String; Queue : Boolean; Kind : Origin_Kind; Origin : String;
+     (Sheet   : String; Html : String; Queue : Boolean; Kind : Origin_Kind;
+      Origin  : String;
       Encrypt : Boolean; Sign : Boolean;
       Message : out Unbounded_String; Error : out Unbounded_String);
 

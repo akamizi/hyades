@@ -3,6 +3,7 @@
 
 #include "gpg_shim.h"
 #include "html_view.h"
+#include "styled_edit.h"
 #include "qt_shim.h"
 
 #include <QtDBus>
@@ -984,13 +985,16 @@ class Interface {
 
   void printActive() {
     QPlainTextEdit *text = activeText();
-    if (!text) {
+    QTextEdit *sheet = activeSheet();
+    if (!text && !sheet) {
       say("Open a message to print it");
       return;
     }
     QPrinter printer;
     QPrintDialog dialog(&printer, &window_);
-    if (dialog.exec() == QDialog::Accepted) text->print(&printer);
+    if (dialog.exec() != QDialog::Accepted) return;
+    if (text) text->print(&printer);
+    else sheet->print(&printer);
   }
 
   // A message's file as it arrived, or nothing if it cannot be read.
@@ -1107,7 +1111,8 @@ class Interface {
   // File > Print Preview: what Print would print, page by page.
   void previewActive() {
     QPlainTextEdit *text = activeText();
-    if (!text) {
+    QTextEdit *sheet = activeSheet();
+    if (!text && !sheet) {
       say("Open a message to see how it prints");
       return;
     }
@@ -1115,7 +1120,10 @@ class Interface {
     QPrintPreviewDialog dialog(&printer, &window_);
     dialog.setWindowTitle("Print Preview");
     QObject::connect(&dialog, &QPrintPreviewDialog::paintRequested, &window_,
-                     [text](QPrinter *p) { text->print(p); });
+                     [text, sheet](QPrinter *p) {
+                       if (text) text->print(p);
+                       else sheet->print(p);
+                     });
     dialog.exec();
   }
 
@@ -1462,6 +1470,10 @@ class Interface {
     add(edit, "Cu&t", Qt::CTRL | Qt::Key_X, [] { editCommand("cut"); });
     add(edit, "&Copy", Qt::CTRL | Qt::Key_C, [] { editCommand("copy"); });
     add(edit, "&Paste", Qt::CTRL | Qt::Key_V, [] { editCommand("paste"); });
+    QMenu *special_paste = edit->addMenu("Paste Spec&ial");
+    add(special_paste, "&Without Formatting", Qt::CTRL | Qt::SHIFT | Qt::Key_V,
+        [this] { pasteSpecial(true); });
+    add(special_paste, "As &Styled Text (HTML)", {}, [this] { pasteSpecial(false); });
     add(edit, "Select &All", Qt::CTRL | Qt::Key_A, [] { editCommand("selectAll"); });
     edit->addSeparator();
     QMenu *find = edit->addMenu("&Find");
@@ -1472,6 +1484,29 @@ class Interface {
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
     add(edit, "&Wrap Selection", {}, [this] { wrapSelection(); });
+    QMenu *text_menu = edit->addMenu("Te&xt");
+    add(text_menu, "&Font...", {}, [this] { styleFont(); });
+    QMenu *size_menu = text_menu->addMenu("&Size");
+    for (int i = 0; i < 7; ++i)
+      add(size_menu, styled::sizes[i].name, {}, [this, i] { styleSize(i); });
+    text_menu->addSeparator();
+    add(text_menu, "&Bold", Qt::CTRL | Qt::Key_B, [this] { styleCommand(styled::Bold); });
+    add(text_menu, "&Italic", {}, [this] { styleCommand(styled::Italic); });
+    add(text_menu, "&Underline", Qt::CTRL | Qt::Key_U,
+        [this] { styleCommand(styled::Underline); });
+    add(text_menu, "&Color...", {}, [this] { styleCommand(styled::Color); });
+    add(text_menu, "&Typewriter", {}, [this] { styleCommand(styled::Typewriter); });
+    text_menu->addSeparator();
+    add(text_menu, "&Left", {}, [this] { styleCommand(styled::Left); });
+    add(text_menu, "C&enter", {}, [this] { styleCommand(styled::Center); });
+    add(text_menu, "&Right", {}, [this] { styleCommand(styled::Right); });
+    add(text_menu, "Indent I&n", {}, [this] { styleCommand(styled::IndentIn); });
+    add(text_menu, "Indent &Out", {}, [this] { styleCommand(styled::IndentOut); });
+    add(text_menu, "Bulleted Lis&t", {}, [this] { styleCommand(styled::Bullets); });
+    text_menu->addSeparator();
+    add(text_menu, "Make &Hyperlink...", {}, [this] { styleCommand(styled::Link); });
+    add(text_menu, "Horizontal Li&ne", {}, [this] { styleCommand(styled::Rule); });
+    add(text_menu, "Cle&ar Formatting", {}, [this] { styleCommand(styled::Clear); });
     recipientMenu(edit->addMenu("Insert &Recipient"),
                   [this](int i) { insertRecipient(i); });
     add(edit, "Check Spe&lling", Qt::CTRL | Qt::Key_6, [this] { checkSpelling(); });
@@ -1742,6 +1777,10 @@ class Interface {
     warn_subject_ = o.value("warn/subject", true).toBool();
     warn_quit_ = o.value("warn/quit", true).toBool();
     wrap_ = o.value("compose/wrap", true).toBool();
+    fmt_bar_ = o.value("styled/toolbar", true).toBool();
+    styled_ask_ = o.value("styled/ask", false).toBool();
+    sig_styles_ = o.value("styled/signature", true).toBool();
+    styled_send_ = qBound(0, o.value("styled/send", 0).toInt(), 2);
     keep_copies_ = o.value("compose/keepcopies", true).toBool();
     use_qp_ = o.value("compose/qp", true).toBool();
     tabs_ = o.value("compose/tabs", true).toBool();
@@ -1967,6 +2006,18 @@ class Interface {
     QCheckBox *c_qp = check(f, "May use quoted-printable", use_qp_);
     QCheckBox *c_tabs = check(f, "Tabs in body of message", tabs_);
     QCheckBox *c_sig = check(f, "Show signature while composing", show_sig_);
+
+    f = page("Styled Text", "Fonts, sizes, colours and the like in the messages you write, "
+                            "sent as HTML.");
+    QCheckBox *st_bar = check(f, "Show formatting toolbar", fmt_bar_);
+    auto *st_send = new QComboBox;
+    st_send->addItems({"Send plain and styled version in message", "Send styled text only",
+                       "Send plain text only"});
+    st_send->setCurrentIndex(styled_send_);
+    f->addRow("When sending mail with styled text:", st_send);
+    QCheckBox *st_ask = check(f, "Ask me each time", styled_ask_);
+    QCheckBox *st_sig = check(f, "When the body has no styles, but the signature has: "
+                                 "send the signature with styles", sig_styles_);
 
     f = page("Replying", "How replies are made.");
     QCheckBox *r_ctrl = check(f, "Map Ctrl+R to \u201cReply to All\u201d", ctrl_r_all_);
@@ -2271,6 +2322,11 @@ class Interface {
     keep("compose/qp", c_qp, use_qp_);
     keep("compose/tabs", c_tabs, tabs_);
     keep("compose/showsignature", c_sig, show_sig_);
+    keep("styled/toolbar", st_bar, fmt_bar_);
+    keep("styled/ask", st_ask, styled_ask_);
+    keep("styled/signature", st_sig, sig_styles_);
+    styled_send_ = st_send->currentIndex();
+    o.setValue("styled/send", styled_send_);
     default_stationery_ = stationery->currentIndex() == 0 ? QString() : stationery->currentText();
     o.setValue("compose/stationery", default_stationery_);
     default_sig_ = default_sig->currentText();
@@ -3798,7 +3854,7 @@ class Interface {
   }
 
   // Appends to the To, Cc or Bcc line of a sheet.
-  static void addToHeader(QPlainTextEdit *text, const QString &field,
+  static void addToHeader(QTextEdit *text, const QString &field,
                           const QStringList &items) {
     QTextDocument *doc = text->document();
     for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
@@ -5523,16 +5579,32 @@ class Interface {
     }
   }
 
+  // The text of the active window: a message's, or a sheet's.
   QPlainTextEdit *activeText() {
-    QMdiSubWindow *active = mdi_.activeSubWindow();
-    const auto message = messages_.constFind(active);
-    if (message != messages_.constEnd()) return message->text;
-    const auto sheet = composers_.constFind(active);
+    const auto message = messages_.constFind(mdi_.activeSubWindow());
+    return message != messages_.constEnd() ? message->text : nullptr;
+  }
+
+  QTextEdit *activeSheet() {
+    const auto sheet = composers_.constFind(mdi_.activeSubWindow());
     return sheet != composers_.constEnd() ? sheet->text : nullptr;
   }
 
+  // From the cursor on, then from the top.
+  template <class T>
+  static bool findIn(T *text, const QString &wanted) {
+    if (text->find(wanted)) return true;
+    const QTextCursor before = text->textCursor();
+    QTextCursor start = before;
+    start.movePosition(QTextCursor::Start);
+    text->setTextCursor(start);
+    if (text->find(wanted)) return true;
+    text->setTextCursor(before);
+    return false;
+  }
+
   void findText() {
-    if (!activeText()) {
+    if (!activeText() && !activeSheet()) {
       openFind();
       return;
     }
@@ -5546,15 +5618,11 @@ class Interface {
   }
 
   void findAgain() {
+    if (last_find_.isEmpty()) return;
     QPlainTextEdit *text = activeText();
-    if (!text || last_find_.isEmpty()) return;
-    if (text->find(last_find_)) return;
-    const QTextCursor before = text->textCursor();
-    QTextCursor start = before;
-    start.movePosition(QTextCursor::Start);
-    text->setTextCursor(start);
-    if (text->find(last_find_)) return;
-    text->setTextCursor(before);
+    QTextEdit *sheet = activeSheet();
+    if (!text && !sheet) return;
+    if (text ? findIn(text, last_find_) : findIn(sheet, last_find_)) return;
     say("Not found: " + last_find_);
   }
 
@@ -6171,8 +6239,8 @@ class Interface {
         QByteArray buffer(1 << 24, Qt::Uninitialized);
         const int n = cb_.sheet(model->folder(), draft, buffer.data(),
                                 buffer.size());
-        compose("", "", "", 0, -1, -1, draft,
-                QString::fromUtf8(buffer.constData(), n));
+        compose("", "", "", 0, -1, -1, draft, QString::fromUtf8(buffer.constData(), n), "",
+                3, htmlOf(model->folder(), draft));
         return;
       }
     }
@@ -6404,10 +6472,24 @@ class Interface {
   }
 
   struct ReplyParts {
-    QString to, cc, content;
+    QString to, cc, content, excerpt;
   };
 
-  ReplyParts replyParts(int folder, int id, bool all) {
+  // A styled original's HTML, for an excerpt; none when only the selected
+  // text is quoted, or for one message answering several.
+  QString excerptOf(int folder, int id) {
+    if (quote_selected_) {
+      const auto open = messages_.constFind(mdi_.activeSubWindow());
+      if (open != messages_.constEnd() && open->folder == folder && open->id == id &&
+          !open->text->textCursor().selectedText().isEmpty())
+        return {};
+    }
+    QByteArray html(1 << 24, Qt::Uninitialized);
+    html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
+    return HtmlView::usable(html) ? QString::fromUtf8(html) : QString();
+  }
+
+  ReplyParts replyParts(int folder, int id, bool all, bool excerpt = true) {
     ReplyParts r;
     const QString reply_to = header(folder, id, "reply-to");
     r.to = reply_to.isEmpty() ? header(folder, id, "from") : reply_to;
@@ -6424,8 +6506,10 @@ class Interface {
       if (to_into_cc_) r.cc = others;
       else if (!others.isEmpty()) r.to += ", " + others;
     }
-    r.content = "At " + header(folder, id, "date") + ", " + header(folder, id, "from") +
-                " wrote:\n\n" + quoted(replyText(folder, id));
+    const QString intro =
+        "At " + header(folder, id, "date") + ", " + header(folder, id, "from") + " wrote:\n";
+    if (excerpt) r.excerpt = excerptOf(folder, id);
+    r.content = r.excerpt.isEmpty() ? intro + "\n" + quoted(replyText(folder, id)) : intro;
     return r;
   }
 
@@ -6443,7 +6527,7 @@ class Interface {
       // One message to every sender, quoting each.
       ReplyParts joined;
       for (int id : ids) {
-        const ReplyParts r = replyParts(folder, id, all);
+        const ReplyParts r = replyParts(folder, id, all, false);
         joined.to += (joined.to.isEmpty() ? "" : ", ") + r.to;
         if (!r.cc.isEmpty()) joined.cc += (joined.cc.isEmpty() ? "" : ", ") + r.cc;
         joined.content += r.content + "\n";
@@ -6463,16 +6547,17 @@ class Interface {
     const ReplyParts r = replyParts(folder, id, all);
     compose(r.to, withPrefix("Re:", header(folder, id, "subject")), r.content + extra,
             1, folder, id, -1, "", r.cc,
-            copy_priority_ ? priorityOf(folder, id) : 3);
+            copy_priority_ ? priorityOf(folder, id) : 3, "", r.excerpt);
   }
 
   void forward(const QString &to = "") {
     int folder = 0, id = 0;
     if (!currentMessage(&folder, &id)) return;
+    const QString intro = "Forwarded message from " + header(folder, id, "from") + ":\n";
+    const QString excerpt = excerptOf(folder, id);
     compose(to, withPrefix("Fwd:", header(folder, id, "subject")),
-            "Forwarded message from " + header(folder, id, "from") + ":\n\n" +
-                quoted(messageText(folder, id)),
-            2, folder, id);
+            excerpt.isEmpty() ? intro + "\n" + quoted(messageText(folder, id)) : intro, 2,
+            folder, id, -1, "", "", 3, "", excerpt);
   }
 
   void redirect(const QString &to = "") {
@@ -6488,8 +6573,15 @@ class Interface {
     if (!currentMessage(&folder, &id)) return;
     QByteArray buffer(1 << 24, Qt::Uninitialized);
     const int n = cb_.sheet(folder, id, buffer.data(), buffer.size());
-    compose("", "", "", 0, -1, -1, -1,
-            QString::fromUtf8(buffer.constData(), n));
+    compose("", "", "", 0, -1, -1, -1, QString::fromUtf8(buffer.constData(), n), "", 3,
+            htmlOf(folder, id));
+  }
+
+  // A message's HTML part, if it is usable.
+  QString htmlOf(int folder, int id) {
+    QByteArray html(1 << 24, Qt::Uninitialized);
+    html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
+    return HtmlView::usable(html) ? QString::fromUtf8(html) : QString();
   }
 
   QString dataPath(const QString &name) const {
@@ -6514,9 +6606,73 @@ class Interface {
     say("Cannot write " + path);
   }
 
+  // The Alternate signature may have styles, kept beside it as HTML.
+  QString signatureHtml(const QString &choice) const {
+    return choice.toLower() == "alternate" ? fileText(dataPath("signature-alternate.html"))
+                                           : QString();
+  }
+
+  // "-- " and the signature at the end of a body: with its styles if the
+  // body has some, or if Options > Styled Text says so for a plain body
+  // without attachments, as in Eudora.
+  void appendSignature(QTextDocument *doc, const QString &choice, bool body_styled,
+                       const QString &heads) {
+    QString plain = signatureText(choice);
+    if (plain.isEmpty()) return;
+    const QString html = signatureHtml(choice);
+    bool attached = false;
+    for (const QString &line : heads.split('\n'))
+      if (line.startsWith("Attached:", Qt::CaseInsensitive) && !line.mid(9).trimmed().isEmpty())
+        attached = true;
+    const bool with_styles = !html.isEmpty() && (body_styled || (sig_styles_ && !attached));
+    QTextCursor c(doc);
+    c.movePosition(QTextCursor::End);
+    c.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    c.insertText("-- ");
+    c.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    if (with_styles) {
+      styled::insertHtml(c, html, true);
+    } else {
+      while (plain.endsWith('\n')) plain.chop(1);
+      c.insertText(plain);
+    }
+  }
+
+  // Tools > Signature: Alternate is written with styles, as Eudora's text
+  // files and signatures may be; Standard stays plain.
   void editSignature(const QString &name) {
     bool ok = false;
     const QString path = dataPath("signature-" + name);
+    if (name == "alternate") {
+      QDialog dialog(&window_);
+      dialog.setWindowTitle("Signature: Alternate");
+      dialog.resize(600, 360);
+      auto *layout = new QVBoxLayout(&dialog);
+      auto *edit = new styled::Edit(false);
+      edit->setFont(sheetFont());
+      edit->document()->setDefaultFont(sheetFont());
+      const QString html = fileText(path + ".html");
+      if (!html.isEmpty()) {
+        QTextCursor c(edit->document());
+        styled::insertHtml(c, html, true);
+      } else {
+        edit->setPlainText(fileText(path));
+      }
+      edit->document()->clearUndoRedoStacks();
+      layout->addWidget(styled::formatBar(edit, &dialog));
+      layout->addWidget(edit);
+      auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+      QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+      QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+      layout->addWidget(buttons);
+      if (dialog.exec() != QDialog::Accepted) return;
+      writeFile(path, styled::plainBody(edit->document(), false));
+      if (styled::isStyled(edit->document(), false, sheetFont()))
+        writeFile(path + ".html", styled::htmlBody(edit->document(), false, sheetFont()));
+      else
+        QFile::remove(path + ".html");
+      return;
+    }
     const QString text = QInputDialog::getMultiLineText(
         &window_, "Signature", name, fileText(path), &ok);
     if (ok) writeFile(path, text);
@@ -6527,7 +6683,7 @@ class Interface {
     int origin_folder;
     int origin_id;
     int draft;
-    QPlainTextEdit *text;
+    styled::Edit *text;
     QToolButton *encrypt;
     QToolButton *sign;
     QComboBox *signature;
@@ -6554,7 +6710,46 @@ class Interface {
       say("There is no Out mailbox");
       return;
     }
-    QString text = c->text->toPlainText();
+    // The sheet's lines as Mail_Compose reads them, the body in plain text,
+    // and its HTML if it has styles (Options > Styled Text).
+    std::unique_ptr<QTextDocument> doc(c->text->document()->clone());
+    const QFont base = c->text->document()->defaultFont();
+    QString heads;
+    for (QTextBlock b = doc->begin(); b.isValid() && !b.text().trimmed().isEmpty(); b = b.next())
+      heads += b.text() + '\n';
+    const QString unsigned_body = styled::plainBody(doc.get(), true);
+    if (queue && c->kind != 3) {
+      const QString signature = signatureText(c->signature->currentText());
+      // Already on the sheet (Show signature while composing), wherever the
+      // user went on writing: not twice.
+      if (!signature.isEmpty() && !unsigned_body.trimmed().endsWith(signature.trimmed()) &&
+          !unsigned_body.contains("\n-- \n" + signature.trimmed()))
+        appendSignature(doc.get(), c->signature->currentText(),
+                        styled::isStyled(doc.get(), true, base), heads);
+    }
+    QString text = heads + "\n" + styled::plainBody(doc.get(), true);
+    QString html;
+    bool html_only = false;
+    if (c->kind != 3 && styled::isStyled(doc.get(), true, base)) {
+      int mode = styled_send_;
+      if (queue && styled_ask_) {
+        QMessageBox ask(QMessageBox::Question, "Styled Text",
+                        "This message has text styles. Send it how?", QMessageBox::Cancel,
+                        &window_);
+        QPushButton *both = ask.addButton("Plain and Styled", QMessageBox::AcceptRole);
+        QPushButton *only = ask.addButton("Styled Only", QMessageBox::AcceptRole);
+        QPushButton *plain = ask.addButton("Plain Only", QMessageBox::AcceptRole);
+        ask.setDefaultButton(both);
+        ask.exec();
+        if (ask.clickedButton() == both) mode = 0;
+        else if (ask.clickedButton() == only) mode = 1;
+        else if (ask.clickedButton() == plain) mode = 2;
+        else return;
+      }
+      // A draft keeps its styles, whatever goes out at the end.
+      if (!queue || mode != 2) html = styled::htmlBody(doc.get(), true, base);
+      html_only = queue && mode == 1;
+    }
     // Nicknames become addresses in what leaves; the window keeps them.
     if (queue) {
       QString unknown;
@@ -6579,21 +6774,13 @@ class Interface {
     }
     if (queue && spelling.warn && c->kind != 3) {
       int wrong = 0;
-      for (const QString &line : text.section("\n\n", 1).split('\n'))
+      for (const QString &line : unsigned_body.split('\n'))
         wrong += int(misspelled(line).size());
       if (wrong > 0 &&
           QMessageBox::question(&window_, "Spelling",
                                 QString("%1 words may be misspelled. Queue it anyway?")
                                     .arg(wrong)) != QMessageBox::Yes)
         return;
-    }
-    if (queue && c->kind != 3) {
-      const QString signature = signatureText(c->signature->currentText());
-      // Already on the sheet (Show signature while composing), wherever the
-      // user went on writing: not twice.
-      if (!signature.isEmpty() && !text.trimmed().endsWith(signature.trimmed()) &&
-          !text.contains("\n-- \n" + signature.trimmed()))
-        text += "\n-- \n" + signature;
     }
     if (queue && wrap_ && c->kind != 3) text = wrapped(text);
     // Private to Mail_Compose, never sent: the priority, quoted-printable,
@@ -6604,7 +6791,7 @@ class Interface {
                      folders[c->origin_folder].depth > 0;
     const QByteArray sheet =
         (QString("X-GrumpyDove-Options: priority=%1; qp=%2; fcc=%3; enc=%4; "
-                 "textbody=%5; smime=%6; self=%7%8\n")
+                 "textbody=%5; smime=%6; self=%7%8%9\n")
              .arg(c->priority->currentIndex() + 1)
              .arg(use_qp_ ? 1 : 0)
              .arg(fcc ? 1 : 0)
@@ -6612,12 +6799,15 @@ class Interface {
              .arg(text_in_body_ ? 1 : 0)
              .arg(smime_ ? 1 : 0)
              .arg(encrypt_self_ ? 1 : 0)
-             .arg(signer_.isEmpty() ? QString() : "; signer=" + signer_) +
+             .arg(signer_.isEmpty() ? QString() : "; signer=" + signer_)
+             .arg(html_only ? "; html=only" : "") +
          text)
             .toUtf8();
+    const QByteArray styled_body = html.toUtf8();
     char status[2048];
     const int result = cb_.compose(
-        out, sheet.constData(), sheet.size(), queue ? 1 : 0,
+        out, sheet.constData(), sheet.size(), styled_body.constData(), styled_body.size(),
+        queue ? 1 : 0,
         c->encrypt->isChecked() ? 1 : 0, c->sign->isChecked() ? 1 : 0, c->kind,
         c->origin_folder, c->origin_id, c->draft, status, sizeof status);
     if (result <= 0) {
@@ -6722,7 +6912,7 @@ class Interface {
   }
 
   // The word being typed on a To, Cc or Bcc line, and where it starts.
-  static bool addressToken(QPlainTextEdit *text, QString *token, int *start) {
+  static bool addressToken(QTextEdit *text, QString *token, int *start) {
     const QTextCursor cursor = text->textCursor();
     const QTextBlock block = cursor.block();
     for (QTextBlock b = text->document()->begin(); b.isValid() && b != block; b = b.next())
@@ -6740,7 +6930,7 @@ class Interface {
     return !token->isEmpty();
   }
 
-  void addCompletion(QPlainTextEdit *text) {
+  void addCompletion(QTextEdit *text) {
     auto *completer = new QCompleter(text);
     completer->setCaseSensitivity(Qt::CaseInsensitive);
     completer->setFilterMode(Qt::MatchContains);
@@ -7045,7 +7235,7 @@ class Interface {
       say("No dictionary: install a hunspell dictionary, such as hunspell-en-us");
       return;
     }
-    QPlainTextEdit *text = c->text;
+    QTextEdit *text = c->text;
     QDialog dialog(&window_);
     dialog.setWindowTitle("Check Spelling");
     auto *form = new QFormLayout(&dialog);
@@ -7167,7 +7357,8 @@ class Interface {
     if (!default_stationery_.isEmpty()) {
       const QString sheet = fileText(dataPath("stationery/" + default_stationery_));
       if (!sheet.isEmpty()) {
-        compose("", "", "", 0, -1, -1, -1, sheet);
+        compose("", "", "", 0, -1, -1, -1, sheet, "", 3,
+                fileText(dataPath("stationery-html/" + default_stationery_)));
         return;
       }
     }
@@ -7204,10 +7395,71 @@ class Interface {
     say("The sheet has no Attached line");
   }
 
+  // Eudora: a ">" before each line if the text has no styles, an excerpt
+  // bar if it has.
   void pasteQuotation() {
     Composer *c = activeComposer();
     if (!c) return;
-    c->text->insertPlainText(quoted(QApplication::clipboard()->text()));
+    const QMimeData *data = QApplication::clipboard()->mimeData();
+    QTextCursor cursor = c->text->textCursor();
+    if (!data || !data->hasHtml() || c->text->inHeader(cursor)) {
+      c->text->insertPlainText(quoted(QApplication::clipboard()->text()));
+      return;
+    }
+    const int depth = styled::depthOf(cursor.block());
+    cursor.beginEditBlock();
+    if (!cursor.block().text().isEmpty()) cursor.insertBlock();
+    styled::insertHtml(cursor, data->html(), false, depth + 1);
+    cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    styled::setDepth(cursor, depth);
+    cursor.endEditBlock();
+    c->text->setTextCursor(cursor);
+  }
+
+  // The styled text with the focus, or the active sheet's.
+  styled::Edit *activeStyled() {
+    if (auto *e = dynamic_cast<styled::Edit *>(QApplication::focusWidget())) return e;
+    Composer *c = activeComposer();
+    return c ? c->text : nullptr;
+  }
+
+  void styleCommand(styled::Command command) {
+    styled::Edit *e = activeStyled();
+    if (!e) {
+      say("Text styles work in a message being written");
+      return;
+    }
+    if (!styled::apply(e, command, &window_)) say("Text styles go in the body, not on the header lines");
+  }
+
+  void styleSize(int index) {
+    styled::Edit *e = activeStyled();
+    if (!e || e->inHeader(e->textCursor())) {
+      say("Text styles go in the body of a message being written");
+      return;
+    }
+    styled::setSize(e, index);
+  }
+
+  void styleFont() {
+    styled::Edit *e = activeStyled();
+    if (!e || e->inHeader(e->textCursor())) {
+      say("Text styles go in the body of a message being written");
+      return;
+    }
+    bool ok = false;
+    const QFont chosen = QFontDialog::getFont(&ok, e->currentFont(), &window_, "Font");
+    if (ok) styled::setFamily(e, chosen.family());
+  }
+
+  // Edit > Paste Special.
+  void pasteSpecial(bool plain) {
+    if (auto *e = activeStyled()) {
+      if (plain) e->pastePlain();
+      else e->paste();
+      return;
+    }
+    editCommand("paste");
   }
 
   void saveStationery() {
@@ -7220,7 +7472,18 @@ class Interface {
     const QString name = QInputDialog::getText(
         &window_, "Save As Stationery", "Name:", QLineEdit::Normal, "", &ok);
     if (!ok || name.trimmed().isEmpty() || name.contains('/')) return;
-    writeFile(dataPath("stationery/" + name.trimmed()), c->text->toPlainText());
+    QTextDocument *doc = c->text->document();
+    QString heads;
+    for (QTextBlock b = doc->begin(); b.isValid() && !b.text().trimmed().isEmpty(); b = b.next())
+      heads += b.text() + '\n';
+    writeFile(dataPath("stationery/" + name.trimmed()),
+              heads + "\n" + styled::plainBody(doc, true));
+    // Its styles beside it, as for the Alternate signature.
+    const QString styles = dataPath("stationery-html/" + name.trimmed());
+    if (styled::isStyled(doc, true, sheetFont()))
+      writeFile(styles, styled::htmlBody(doc, true, sheetFont()));
+    else
+      QFile::remove(styles);
     say("Stationery saved: " + name.trimmed());
   }
 
@@ -7238,7 +7501,8 @@ class Interface {
         if (as_reply)
           reply(false, "\n" + sheet.section("\n\n", 1));
         else
-          compose("", "", "", 0, -1, -1, -1, sheet);
+          compose("", "", "", 0, -1, -1, -1, sheet, "", 3,
+                  fileText(dataPath("stationery-html/" + name)));
       });
     }
   }
@@ -7246,7 +7510,8 @@ class Interface {
   void compose(const QString &to, const QString &subject, const QString &content,
                int kind = 0, int origin_folder = -1, int origin_id = -1,
                int draft = -1, const QString &whole = "",
-               const QString &cc = "", int priority = 3) {
+               const QString &cc = "", int priority = 3,
+               const QString &body_html = "", const QString &excerpt = "") {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
@@ -7282,23 +7547,43 @@ class Interface {
     queue->setToolTip(immediate_ ? "Send now; with Shift, queue it"
                                  : "Queue it; with Shift, send now");
 
-    auto *text = new QPlainTextEdit;
+    auto *text = new styled::Edit(true);
     text->setFont(sheetFont());
+    text->document()->setDefaultFont(sheetFont());
     text->setTabChangesFocus(!tabs_);
-    QString body = content;
-    // Options > Composing Mail: the signature on the sheet from the start.
-    if (show_sig_ && whole.isEmpty() && kind != 3) {
-      const QString sig = signatureText(signature->currentText());
-      if (!sig.isEmpty()) body += "\n-- \n" + sig;
-    }
     text->setPlainText(whole.isEmpty()
                            ? "To: " + to + "\nFrom: " + fromLine() +
                                  "\nSubject: " + subject + "\nCc: " + cc +
-                                 "\nBcc: \nAttached: \n\n" + body
+                                 "\nBcc: \nAttached: \n\n" + content
                            : whole);
+    // A draft, stationery or a message sent again with styles: its body
+    // from its HTML.
+    if (!body_html.isEmpty()) {
+      const QTextBlock start = styled::bodyStart(text->document(), true);
+      QTextCursor body(text->document());
+      body.movePosition(QTextCursor::End);
+      if (start.isValid()) body.setPosition(start.position(), QTextCursor::KeepAnchor);
+      styled::insertHtml(body, body_html, true);
+    }
+    // A reply to a styled message, or its forwarding: the original as an
+    // excerpt, with its bar, as in Eudora.
+    if (!excerpt.isEmpty()) {
+      QTextCursor end(text->document());
+      end.movePosition(QTextCursor::End);
+      end.insertBlock(QTextBlockFormat(), QTextCharFormat());
+      styled::insertHtml(end, excerpt, false, 1);
+      end.insertBlock(QTextBlockFormat(), QTextCharFormat());
+      styled::setDepth(end, 0);
+    }
+    // Options > Composing Mail: the signature on the sheet from the start.
+    if (show_sig_ && whole.isEmpty() && kind != 3)
+      appendSignature(text->document(), signature->currentText(),
+                      styled::isStyled(text->document(), true, sheetFont()), "");
+    text->document()->clearUndoRedoStacks();
     QTextCursor cursor = text->textCursor();
     cursor.setPosition(4 + to.size());
     text->setTextCursor(cursor);
+    if (fmt_bar_ && kind != 3) outer->addWidget(styled::formatBar(text, &window_));
     outer->addWidget(text);
 
     QMdiSubWindow *sub =
@@ -7375,6 +7660,9 @@ class Interface {
   CloseGuard *close_guard_ = nullptr;
   bool wrap_ = true, keep_copies_ = true, use_qp_ = true, tabs_ = true,
        show_sig_ = false;
+  // Options > Styled Text; send: 0 plain and styled, 1 styled, 2 plain.
+  bool fmt_bar_ = true, styled_ask_ = false, sig_styles_ = true;
+  int styled_send_ = 0;
   QString default_stationery_, default_sig_ = "Standard";
   bool ctrl_r_all_ = false, copy_priority_ = false, fcc_ = false, reply_sig_ = true,
        quote_selected_ = false, multi_reply_ = false, include_self_ = false,

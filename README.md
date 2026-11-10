@@ -74,6 +74,15 @@ written in To, Cc or Bcc becomes its addresses when the message is
 queued, and the entries on the Recipient List are at hand in Message >
 New Message To, Forward To, Redirect To and Edit > Insert Recipient.
 
+A message may be written with styles, from the formatting toolbar or Edit
+> Text: fonts, sizes, colours, alignment, indents, bulleted lists, links
+and horizontal lines. A styled message goes out as plain text and HTML
+together, or as one of them (Tools > Options > Styled Text); one without
+styles goes as plain text, as always. A reply to a styled message quotes it
+as an excerpt with a bar, as Eudora did. Images never come in, neither
+pasted nor quoted, and none go out. The Alternate signature may have
+styles too.
+
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
 file); spelling needs a Hunspell dictionary, such as `hunspell-it` or
