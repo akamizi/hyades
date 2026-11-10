@@ -42,14 +42,16 @@ package body Mail_Pending is
       return Dir (Dir'First .. Fixed.Index (Dir, "/", Ada.Strings.Backward) - 1);
    end Box_Of;
 
-   --  The UID in imap.<validity>.<uid>:2,..., or "" for any other file.
+   --  The UID in imap.<validity>.<uid>:2,..., the id in jmap.<id>:2,..., or
+   --  "" for any other file.
    function Uid_Of (File : String) return String is
       Mark : constant Natural := Fixed.Index (File, ":2,");
       Stop : constant Natural := (if Mark = 0 then File'Last else Mark - 1);
       Dot  : constant Natural :=
         Fixed.Index (File (File'First .. Stop), ".", Ada.Strings.Backward);
    begin
-      return (if Starts (File, "imap.") and then Dot > File'First + 4
+      return (if (Starts (File, "imap.") and then Dot > File'First + 4)
+                or else (Starts (File, "jmap.") and then Dot = File'First + 4)
               then File (Dot + 1 .. Stop) else "");
    end Uid_Of;
 

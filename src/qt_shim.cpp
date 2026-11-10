@@ -637,8 +637,8 @@ struct Account {
   QString book_url;  // set for an address book, kept in the same file
   int port = 587, security = 1;
   bool authenticate = true, check = true;
-  QString incoming;
-  int incoming_security = 1;
+  QString incoming;  // for JMAP a host, or the https URL of its session
+  int incoming_security = 1;  // 1 STARTTLS, 2 TLS, 3 JMAP (which sends too)
   int every = 10;  // minutes between automatic checks, 0 for none
   int last = 200;  // messages kept per mailbox, 0 for all
 };
@@ -1983,12 +1983,16 @@ class Interface {
     in_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
     f->addRow("Check for mail every:", every);
     f->addRow("Messages kept in each mailbox:", last);
+    auto *protocol_row = new QFormLayout;  // its SMTP rows come on a later page
+    f->addRow(protocol_row);
     f->addRow("Secure Sockets when Receiving:", in_security);
     QCheckBox *on_check = check(f, "Send on check", send_on_check_);
     QCheckBox *offline = check(f, "Offline", offline_);
 
     f = page("Sending Mail", "Where and how your mail goes out.");
     const SmtpRows smtp = smtpRows(f, a);
+    QComboBox *protocol = protocolBox(a, in_security, incoming, smtpWidgets(smtp));
+    protocol_row->addRow("Configuration:", protocol);
     QCheckBox *immediate = check(f, "Immediate send", immediate_);
 
     f = page("Composing Mail", "What new messages start with, and how they go out.");
@@ -2290,7 +2294,7 @@ class Interface {
     a.password = password->text();
     a.every = every->value();
     a.last = last->value();
-    a.incoming_security = in_security->currentIndex() == 1 ? 2 : 1;
+    a.incoming_security = incomingSecurity(protocol, in_security);
     readSmtp(smtp, a);
     if (!have) a.name = "Dominant";
     if (!sameAccount(a, before) && !(a.from == before.from && !have && mail.isEmpty()))
@@ -2935,7 +2939,7 @@ class Interface {
   // mail_imap.adb knows it by; -1 for Local or an account without one.
   int junkFolder(int folder) {
     static const QStringList names{"junk", "spam", "spamverdacht", "junk email",
-                                   "junk e-mail"};
+                                   "junk e-mail", "junk mail"};
     const int account = accountOf(folder);
     if (account < 0 || folders[account].name == "Local") return -1;
     bool inside = false;
@@ -4676,7 +4680,7 @@ class Interface {
       dialog.setWindowTitle("Change Password");
       auto *form = new QFormLayout(&dialog);
       auto *who = new QComboBox;
-      for (const Account &a : accounts_) who->addItem(a.name + "  (" + a.user + "@" + a.host + ")");
+      for (const Account &a : accounts_) who->addItem(a.name + "  (" + a.user + "@" + serverOf(a) + ")");
       form->addRow("Personality:", who);
       auto *first = new QLineEdit;
       auto *again = new QLineEdit;
@@ -4726,7 +4730,7 @@ class Interface {
           QStringList{"<Dominant>", "(double-click to set up)"}));
     for (const Account &a : accounts_)
       people_list_->addTopLevelItem(new QTreeWidgetItem(
-          QStringList{a.name, a.user + "@" + a.host}));
+          QStringList{a.name, a.user + "@" + serverOf(a)}));
   }
 
   // Dragging a floating window back cannot work on Wayland, where Qt is not
@@ -4893,8 +4897,10 @@ class Interface {
     auto *incoming_security = new QComboBox(&dialog);
     incoming_security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
     incoming_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
+    QComboBox *protocol =
+        protocolBox(a, incoming_security, incoming, smtpWidgets(smtp));
     incoming_form->addRow("Server:", incoming);
-    incoming_form->addRow("Configuration:", new QLabel("IMAP", &dialog));
+    incoming_form->addRow("Configuration:", protocol);
     incoming_form->addRow("Secure Sockets when Receiving:", incoming_security);
     auto *last = new QSpinBox(&dialog);
     last->setRange(0, 10000000);
@@ -4927,7 +4933,7 @@ class Interface {
     a.last = last->value();
     a.every = every->value();
     a.incoming = incoming->text().trimmed();
-    a.incoming_security = incoming_security->currentIndex() == 1 ? 2 : 1;
+    a.incoming_security = incomingSecurity(protocol, incoming_security);
     storeAccount(row, a);
   }
 
@@ -4969,6 +4975,41 @@ class Interface {
     return r;
   }
 
+  static std::vector<QWidget *> smtpWidgets(const SmtpRows &r) {
+    return {r.host, r.port, r.security, r.authenticate, r.user, r.password};
+  }
+
+  static bool isJmap(const Account &a) { return a.incoming_security == 3; }
+
+  // Where a personality's mail goes out, as the lists show it.
+  static QString serverOf(const Account &a) {
+    return isJmap(a) ? a.incoming : a.host;
+  }
+
+  // IMAP or JMAP. A JMAP account has no Secure Sockets choice, its server
+  // being a host or the https URL of its session, and sends through it, so
+  // the SMTP rows are of no use to it.
+  static QComboBox *protocolBox(const Account &a, QComboBox *security,
+                                QLineEdit *server, std::vector<QWidget *> smtp) {
+    auto *box = new QComboBox;
+    box->addItems({"IMAP", "JMAP"});
+    box->setCurrentIndex(isJmap(a) ? 1 : 0);
+    const auto follow = [security, server, smtp](int index) {
+      security->setEnabled(index == 0);
+      server->setPlaceholderText(
+          index == 1 ? "a host, or the https URL of its JMAP session" : QString());
+      for (QWidget *w : smtp) w->setEnabled(index == 0);
+    };
+    follow(box->currentIndex());
+    QObject::connect(box, QOverload<int>::of(&QComboBox::currentIndexChanged), box,
+                     follow);
+    return box;
+  }
+
+  static int incomingSecurity(QComboBox *protocol, QComboBox *security) {
+    return protocol->currentIndex() == 1 ? 3 : security->currentIndex() == 1 ? 2 : 1;
+  }
+
   static void readSmtp(const SmtpRows &r, Account &a) {
     a.host = r.host->text().trimmed();
     a.port = r.port->value();
@@ -4992,7 +5033,7 @@ class Interface {
 
   void storeAccount(int row, const Account &a) {
     if (a.name.isEmpty() || addressOf(a.from).indexOf('@') < 0 ||
-        a.host.isEmpty()) {
+        (isJmap(a) ? a.incoming.isEmpty() : a.host.isEmpty())) {
       say("A personality needs a name, a From address and a server");
       return;
     }
@@ -5069,7 +5110,7 @@ class Interface {
                       "password, kept in the encrypted accounts file.");
     f_login->addRow("Login Name:", user);
     f_login->addRow("Password:", password);
-    p_login->registerField("user*", user);
+    p_login->registerField("user", user);  // JMAP may go with a token alone
 
     const QStringList sockets{"Required, STARTTLS", "Required, Alternate Port"};
     auto *incoming = new QLineEdit;
@@ -5077,15 +5118,26 @@ class Interface {
     in_security->addItems(sockets);
     auto [p_in, f_in] = page("Incoming Email Server",
                              "The server your provider gives you for this account.");
+    auto [p_out, f_out] = page("Outgoing Email Server",
+                               "This is sometimes the same as your incoming server; "
+                               "a JMAP account sends through its own.");
+    const SmtpRows smtp = smtpRows(f_out, Account{});
+    QComboBox *protocol =
+        protocolBox(Account{}, in_security, incoming, smtpWidgets(smtp));
     f_in->addRow("Incoming Server:", incoming);
-    f_in->addRow("Configuration:", new QLabel("IMAP"));
+    f_in->addRow("Configuration:", protocol);
     f_in->addRow("Secure Sockets when Receiving:", in_security);
     p_in->registerField("incoming*", incoming);
-
-    auto [p_out, f_out] = page("Outgoing Email Server",
-                               "This is sometimes the same as your incoming server.");
-    const SmtpRows smtp = smtpRows(f_out, Account{});
-    p_out->registerField("host*", smtp.host);
+    p_in->check = [&, this] {
+      const bool ok = protocol->currentIndex() == 1 || !user->text().trimmed().isEmpty();
+      if (!ok) warn("An IMAP account needs its login name: go Back to it");
+      return ok;
+    };
+    p_out->check = [&, this] {
+      const bool ok = protocol->currentIndex() == 1 || !smtp.host->text().trimmed().isEmpty();
+      if (!ok) warn("Where does your mail go out? Fill in the SMTP server");
+      return ok;
+    };
 
     auto [p_done, f_done] = page("Success", "Click Finish to create the personality.");
     f_done->addRow(new QLabel("It will be checking mail whenever you retrieve mail."));
@@ -5100,7 +5152,7 @@ class Interface {
     a.user = user->text().trimmed();
     a.password = password->text();
     a.incoming = incoming->text().trimmed();
-    a.incoming_security = in_security->currentIndex() == 1 ? 2 : 1;
+    a.incoming_security = incomingSecurity(protocol, in_security);
     readSmtp(smtp, a);
     storeAccount(-1, a);
   }
@@ -5503,7 +5555,10 @@ class Interface {
     const Batch batch = batches_.takeFirst();
     const Account &a = accounts_[batch.who];
     send_who_ = batch.who;
-    const QByteArray config = a.host.toUtf8() + '\t' +
+    // A JMAP account sends through its own server (Mail_Send, security 3).
+    const QByteArray config = isJmap(a) ? a.incoming.toUtf8() + "\t0\t3\t" +
+                                              a.user.toUtf8() + '\t' + a.password.toUtf8()
+                                        : a.host.toUtf8() + '\t' +
                               QByteArray::number(a.port) + '\t' +
                               QByteArray::number(a.security) + '\t' +
                               (!a.authenticate ? QByteArray()
@@ -5512,7 +5567,7 @@ class Interface {
                               '\t' +
                               (a.smtp_password.isEmpty() ? a.password.toUtf8()
                                                          : a.smtp_password.toUtf8());
-    logf("send: through %s", qPrintable(a.host));
+    logf("send: through %s", qPrintable(serverOf(a)));
     cb_.send_start(config.constData(), config.size(), batch.items.constData(),
                    batch.items.size());
     send_timer_->start(100);
@@ -5535,7 +5590,9 @@ class Interface {
       const QString state =
           sent ? QString("Sent")
                : QString::fromUtf8(cells.size() > 2 ? cells[2] : QByteArray());
-      if (sent && send_who_ >= 0 && !accounts_[send_who_].incoming.isEmpty()) {
+      // JMAP files the sent copy itself.
+      if (sent && send_who_ >= 0 && !accounts_[send_who_].incoming.isEmpty() &&
+          !isJmap(accounts_[send_who_])) {
         const QByteArray who = send_who_ == 0 ? QByteArray("Dominant")
                                               : accounts_[send_who_].name.toUtf8();
         cb_.queue_sent(send_folder_, id, who.constData(), who.size());

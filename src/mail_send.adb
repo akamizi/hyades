@@ -238,6 +238,21 @@ package body Mail_Send is
    function Trimmed_Image (N : int) return String is
      (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Both));
 
+   --  A JMAP account sends through its server (jmap_shim.h), not SMTP.
+   function J_Open
+     (Where, User, Secret : Interfaces.C.Strings.chars_ptr;
+      Why : System.Address; Cap : size_t) return System.Address
+   with Import, Convention => C, External_Name => "gd_jmap_open";
+
+   procedure J_Close (S : System.Address)
+   with Import, Convention => C, External_Name => "gd_jmap_close";
+
+   function J_Submit
+     (S : System.Address; From, Recipients : Interfaces.C.Strings.chars_ptr;
+      Data : System.Address; Length : size_t; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_submit";
+
    procedure Perform (Config, Items : String) is
       use Interfaces.C.Strings;
 
@@ -265,7 +280,25 @@ package body Mail_Send is
          C_User   : chars_ptr := New_String (Cell (3));
          C_Pass   : chars_ptr := New_String (Cell (4));
          I        : Positive := Items'First;
+         --  Security 3: the host is a JMAP server, opened once for the batch.
+         Session  : System.Address := System.Null_Address;
+         Opening  : Unbounded_String;
+         use type System.Address;
       begin
+         if Security = 3 then
+            declare
+               Why : aliased String (1 .. Detail_Size) := [others => ASCII.NUL];
+               Stop : Natural;
+            begin
+               Session := J_Open (C_Host, C_User, C_Pass, Why'Address,
+                                  Detail_Size);
+               if Session = System.Null_Address then
+                  Stop := Ada.Strings.Fixed.Index (Why, [1 => ASCII.NUL]);
+                  Opening := To_Unbounded_String
+                    (Why (1 .. (if Stop = 0 then Detail_Size else Stop - 1)));
+               end if;
+            end;
+         end if;
          while I <= Items'Last and then not Channel.Stopped loop
             declare
                End_Line : constant Natural :=
@@ -304,7 +337,32 @@ package body Mail_Send is
                end if;
                Free (Data);
 
-               if Length (Why) = 0 then
+               if Length (Why) = 0 and then Security = 3 then
+                  if Session = System.Null_Address then
+                     Why := Opening;
+                  else
+                     declare
+                        Text   : aliased constant String := To_String (Wire);
+                        C_From : chars_ptr := New_String (To_String (From));
+                        C_To   : chars_ptr := New_String (To_String (To));
+                        Detail : aliased String (1 .. Detail_Size) :=
+                          [others => ASCII.NUL];
+                        Result : constant int :=
+                          J_Submit (Session, C_From, C_To, Text'Address,
+                                    Text'Length, Detail'Address, Detail_Size);
+                        Stop   : constant Natural :=
+                          Ada.Strings.Fixed.Index (Detail, [1 => ASCII.NUL]);
+                     begin
+                        Free (C_From);
+                        Free (C_To);
+                        if Result = 0 then
+                           Why := To_Unbounded_String
+                             (Detail (1 .. (if Stop = 0 then Detail_Size
+                                            else Stop - 1)));
+                        end if;
+                     end;
+                  end if;
+               elsif Length (Why) = 0 then
                   declare
                      Text    : aliased constant String := To_String (Wire);
                      C_From  : chars_ptr := New_String (To_String (From));
@@ -341,6 +399,9 @@ package body Mail_Send is
                I := Last + 2;
             end;
          end loop;
+         if Session /= System.Null_Address then
+            J_Close (Session);
+         end if;
          Free (C_Host);
          Free (C_User);
          Free (C_Pass);

@@ -39,7 +39,7 @@ project Grumpydove is
       for Default_Switches ("Ada") use
         ("-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6DBus", "-lQt6Core",
          "-lhunspell-1.7", "-lstdc++",
-         External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls", "-lxml2");
+         External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls", "-lxml2", "-ljansson");
    end Linker;
 
 end Grumpydove;

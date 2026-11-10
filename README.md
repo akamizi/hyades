@@ -2,8 +2,8 @@
 
 A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt 6.
 
-Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP,
-sends with SMTP, keeps CardDAV address books, signs and encrypts with
+Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
+or JMAP, sends with SMTP or JMAP, keeps CardDAV address books, signs and encrypts with
 OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
 shows HTML mail without scripts or remote styles, remote images only when
 asked.
@@ -33,7 +33,7 @@ On Debian and Ubuntu:
 ```sh
 sudo apt install gnat gprbuild g++ make dpkg-dev binutils qt6-base-dev \
     libetpan-dev libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev \
-    libxml2-dev libhunspell-dev
+    libxml2-dev libhunspell-dev libjansson-dev
 ```
 
 On Fedora:
@@ -41,13 +41,13 @@ On Fedora:
 ```sh
 sudo dnf install gcc-gnat gprbuild gcc-c++ make rpm-build binutils \
     qt6-qtbase-devel libetpan-devel gpgme-devel libcurl-devel \
-    gnutls-devel libxml2-devel hunspell-devel
+    gnutls-devel libxml2-devel hunspell-devel jansson-devel
 ```
 
 That is: the GNAT Ada compiler with gprbuild, a C++ compiler, Qt 6 (Core, DBus,
 Gui, Widgets, PrintSupport), libetpan for IMAP, gpgme for OpenPGP and
-S/MIME, libcurl with GnuTLS for SMTP and CardDAV, GnuTLS, libxml2 and
-Hunspell. litehtml, which shows HTML mail, comes with the sources in
+S/MIME, libcurl with GnuTLS for SMTP, JMAP and CardDAV, GnuTLS, libxml2,
+Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes with the sources in
 `third_party`. With these installed, `make` builds `bin/grumpydove`,
 which runs from where it is.
 
@@ -90,7 +90,8 @@ first from AdaCore's sources:
 
 ```sh
 sudo xbps-install -S gcc-ada make git qt6-base-devel libetpan-devel \
-    gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel gnupg
+    gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
+    jansson-devel gnupg
 for r in gprbuild xmlada gprconfig_kb; do
     git clone --depth 1 --branch v25.0.0 https://github.com/AdaCore/$r.git
 done
@@ -125,6 +126,12 @@ File > Import copies the mail of Thunderbird, found by itself, or of mbox
 files, Maildirs and Eudora folders into new mailboxes under Local >
 Imported, and vCard files into the Address Book; the originals stay as
 they are.
+
+A personality's incoming server is IMAP or JMAP (its Configuration, in
+Tools > Personalities). For JMAP the server is a host name, or the https
+address of the server's JMAP session, and mail goes out through that
+server too, with no SMTP. Leave the login name empty to use the password
+as an API token, as Fastmail's.
 
 Junk mail is filtered with bogofilter (Tools > Options > Junk Mail, off
 at first): what arrives in an account's In is scored, the score shown in

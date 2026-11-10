@@ -30,69 +30,69 @@ package body Mail_Imap is
    Pending : constant String := "/.grumpydove-pending";
    Unsubscribed : constant String := "/.grumpydove-unsubscribed";
 
-   function C_Open
+   function I_Open
      (Host : chars_ptr; Port, Security : int; User, Password : chars_ptr;
       Why : System.Address; Cap : size_t) return System.Address
    with Import, Convention => C, External_Name => "gd_imap_open";
 
-   procedure C_Close (S : System.Address)
+   procedure I_Close (S : System.Address)
    with Import, Convention => C, External_Name => "gd_imap_close";
 
-   function C_List (S : System.Address; Why : System.Address; Cap : size_t)
+   function I_List (S : System.Address; Why : System.Address; Cap : size_t)
       return chars_ptr
    with Import, Convention => C, External_Name => "gd_imap_list";
 
-   function C_Select
+   function I_Select
      (S : System.Address; Mailbox : chars_ptr;
       Validity, Next : access unsigned; Why : System.Address; Cap : size_t)
       return int
    with Import, Convention => C, External_Name => "gd_imap_select";
 
-   function C_Store
+   function I_Store
      (S : System.Address; Uid : unsigned; Add : int; Why : System.Address;
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_store";
 
-   function C_Move
+   function I_Move
      (S : System.Address; Uid : unsigned; Mailbox : chars_ptr;
       Why : System.Address; Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_move";
 
-   function C_Append
+   function I_Append
      (S : System.Address; Mailbox : chars_ptr; Seen : int; Data : System.Address;
       Length : size_t; Why : System.Address; Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_append";
 
-   function C_Rename
+   function I_Rename
      (S : System.Address; From, To : chars_ptr; Why : System.Address;
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_rename";
 
-   function C_Delete
+   function I_Delete
      (S : System.Address; Mailbox : chars_ptr; Why : System.Address;
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_delete";
 
-   function C_Subscribe
+   function I_Subscribe
      (S : System.Address; Mailbox : chars_ptr; On : int; Why : System.Address;
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_subscribe";
 
-   function C_Lsub (S : System.Address; Why : System.Address; Cap : size_t)
+   function I_Lsub (S : System.Address; Why : System.Address; Cap : size_t)
       return chars_ptr
    with Import, Convention => C, External_Name => "gd_imap_lsub";
 
-   function C_Create
+   function I_Create
      (S : System.Address; Mailbox : chars_ptr; Why : System.Address; Cap : size_t)
       return int
    with Import, Convention => C, External_Name => "gd_imap_create";
 
-   function C_Uids
+   function I_Uids
      (S : System.Address; Limit : unsigned; Why : System.Address; Cap : size_t)
       return chars_ptr
    with Import, Convention => C, External_Name => "gd_imap_uids";
 
-   function C_Body
+   function I_Body
      (S : System.Address; Uid : unsigned; Length : access size_t;
       Why : System.Address; Cap : size_t) return System.Address
    with Import, Convention => C, External_Name => "gd_imap_body";
@@ -102,6 +102,213 @@ package body Mail_Imap is
 
    procedure C_Free_Text (Text : chars_ptr)
    with Import, Convention => C, External_Name => "gd_imap_free";
+
+   --  The same for JMAP (jmap_shim.h): a message's key is its JMAP id.
+   function J_Open
+     (Where, User, Secret : chars_ptr; Why : System.Address; Cap : size_t)
+      return System.Address
+   with Import, Convention => C, External_Name => "gd_jmap_open";
+
+   procedure J_Close (S : System.Address)
+   with Import, Convention => C, External_Name => "gd_jmap_close";
+
+   function J_List (S : System.Address; Why : System.Address; Cap : size_t)
+      return chars_ptr
+   with Import, Convention => C, External_Name => "gd_jmap_list";
+
+   function J_Lsub (S : System.Address; Why : System.Address; Cap : size_t)
+      return chars_ptr
+   with Import, Convention => C, External_Name => "gd_jmap_lsub";
+
+   function J_Role (S : System.Address; Role : chars_ptr) return chars_ptr
+   with Import, Convention => C, External_Name => "gd_jmap_role";
+
+   function J_Select
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_select";
+
+   function J_Ids
+     (S : System.Address; Limit : unsigned; Why : System.Address; Cap : size_t)
+      return chars_ptr
+   with Import, Convention => C, External_Name => "gd_jmap_ids";
+
+   function J_Body
+     (S : System.Address; Id : chars_ptr; Length : access size_t;
+      Why : System.Address; Cap : size_t) return System.Address
+   with Import, Convention => C, External_Name => "gd_jmap_body";
+
+   function J_Store
+     (S : System.Address; Id : chars_ptr; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_store";
+
+   function J_Move
+     (S : System.Address; Id, Mailbox : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_move";
+
+   function J_Append
+     (S : System.Address; Mailbox : chars_ptr; Seen : int; Data : System.Address;
+      Length : size_t; Why : System.Address; Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_append";
+
+   function J_Create
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address; Cap : size_t)
+      return int
+   with Import, Convention => C, External_Name => "gd_jmap_create";
+
+   function J_Rename
+     (S : System.Address; From, To : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_rename";
+
+   function J_Delete
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_delete";
+
+   function J_Subscribe
+     (S : System.Address; Mailbox : chars_ptr; On : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_subscribe";
+
+   --  The account being checked speaks JMAP. Only the worker sets and reads it.
+   Jmap : Boolean := False;
+
+   procedure C_Close (S : System.Address) is
+   begin
+      if Jmap then J_Close (S); else I_Close (S); end if;
+   end C_Close;
+
+   function C_List (S : System.Address; Why : System.Address; Cap : size_t)
+      return chars_ptr is
+     (if Jmap then J_List (S, Why, Cap) else I_List (S, Why, Cap));
+
+   function C_Lsub (S : System.Address; Why : System.Address; Cap : size_t)
+      return chars_ptr is
+     (if Jmap then J_Lsub (S, Why, Cap) else I_Lsub (S, Why, Cap));
+
+   --  A JMAP mailbox has no UIDVALIDITY: its ids never change.
+   function C_Select
+     (S : System.Address; Mailbox : chars_ptr;
+      Validity, Next : access unsigned; Why : System.Address; Cap : size_t)
+      return int is
+   begin
+      if Jmap then
+         Validity.all := 0;
+         Next.all := 0;
+         return J_Select (S, Mailbox, Why, Cap);
+      end if;
+      return I_Select (S, Mailbox, Validity, Next, Why, Cap);
+   end C_Select;
+
+   --  Key: a UID's digits for IMAP, which raise Constraint_Error if they are
+   --  none, a JMAP id for JMAP.
+   function C_Store
+     (S : System.Address; Key : String; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   is
+   begin
+      if Jmap then
+         declare
+            Id : chars_ptr := New_String (Key);
+            Done : constant int := J_Store (S, Id, Add, Why, Cap);
+         begin
+            Free (Id);
+            return Done;
+         end;
+      end if;
+      return I_Store (S, unsigned'Value (Key), Add, Why, Cap);
+   end C_Store;
+
+   function C_Move
+     (S : System.Address; Key : String; Mailbox : chars_ptr;
+      Why : System.Address; Cap : size_t) return int
+   is
+   begin
+      if Jmap then
+         declare
+            Id : chars_ptr := New_String (Key);
+            Done : constant int := J_Move (S, Id, Mailbox, Why, Cap);
+         begin
+            Free (Id);
+            return Done;
+         end;
+      end if;
+      return I_Move (S, unsigned'Value (Key), Mailbox, Why, Cap);
+   end C_Move;
+
+   function C_Append
+     (S : System.Address; Mailbox : chars_ptr; Seen : int; Data : System.Address;
+      Length : size_t; Why : System.Address; Cap : size_t) return int is
+     (if Jmap then J_Append (S, Mailbox, Seen, Data, Length, Why, Cap)
+      else I_Append (S, Mailbox, Seen, Data, Length, Why, Cap));
+
+   function C_Rename
+     (S : System.Address; From, To : chars_ptr; Why : System.Address;
+      Cap : size_t) return int is
+     (if Jmap then J_Rename (S, From, To, Why, Cap)
+      else I_Rename (S, From, To, Why, Cap));
+
+   function C_Delete
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address;
+      Cap : size_t) return int is
+     (if Jmap then J_Delete (S, Mailbox, Why, Cap)
+      else I_Delete (S, Mailbox, Why, Cap));
+
+   function C_Subscribe
+     (S : System.Address; Mailbox : chars_ptr; On : int; Why : System.Address;
+      Cap : size_t) return int is
+     (if Jmap then J_Subscribe (S, Mailbox, On, Why, Cap)
+      else I_Subscribe (S, Mailbox, On, Why, Cap));
+
+   function C_Create
+     (S : System.Address; Mailbox : chars_ptr; Why : System.Address; Cap : size_t)
+      return int is
+     (if Jmap then J_Create (S, Mailbox, Why, Cap)
+      else I_Create (S, Mailbox, Why, Cap));
+
+   --  "key<TAB>flags" lines: UIDs for IMAP, ids for JMAP.
+   function C_Uids
+     (S : System.Address; Limit : unsigned; Why : System.Address; Cap : size_t)
+      return chars_ptr is
+     (if Jmap then J_Ids (S, Limit, Why, Cap) else I_Uids (S, Limit, Why, Cap));
+
+   function C_Body
+     (S : System.Address; Key : String; Length : access size_t;
+      Why : System.Address; Cap : size_t) return System.Address
+   is
+   begin
+      if Jmap then
+         declare
+            Id : chars_ptr := New_String (Key);
+            Data : constant System.Address := J_Body (S, Id, Length, Why, Cap);
+         begin
+            Free (Id);
+            return Data;
+         end;
+      end if;
+      return I_Body (S, unsigned'Value (Key), Length, Why, Cap);
+   end C_Body;
+
+   --  The path of the JMAP mailbox with this role, or "".
+   function Role (S : System.Address; Name : String) return String is
+      R : chars_ptr := New_String (Name);
+      P : constant chars_ptr := J_Role (S, R);
+   begin
+      Free (R);
+      if P = Null_Ptr then
+         return "";
+      end if;
+      return Text : constant String := Value (P) do
+         C_Free_Text (P);
+      end return;
+   end Role;
+
+   --  How this disk names a message of the mailbox: imap.<uidvalidity>. or
+   --  jmap., then its key.
+   function Prefix_Of (Validity : unsigned) return String;
 
    function Sync (Fd : int) return int
    with Import, Convention => C, External_Name => "fsync";
@@ -230,6 +437,10 @@ package body Mail_Imap is
       return To_String (Result);
    end Encoded;
 
+   --  A mailbox name typed by the user, as the server spells it.
+   function Spelled (Name : String) return String is
+     (if Jmap then Name else Encoded (Name));
+
    function Clean (S : String) return String is
    begin
       return R : String := S do
@@ -243,6 +454,9 @@ package body Mail_Imap is
 
    function Image (N : unsigned) return String is
      (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Both));
+
+   function Prefix_Of (Validity : unsigned) return String is
+     (if Jmap then "jmap." else "imap." & Image (Validity) & ".");
 
    function Safe (Part : String) return Boolean renames Mail_Folders.Safe;
 
@@ -345,7 +559,7 @@ package body Mail_Imap is
          Done  : Boolean;
       begin
          if Kind = "seen" or else Kind = "unseen" then
-            Ok := C_Store (S, unsigned'Value (Stem),
+            Ok := C_Store (S, Stem,
                            (if Kind = "seen" then 1 else 0),
                            Why'Address, Why_Size) /= 0;
          elsif Kind = "append" then
@@ -393,13 +607,16 @@ package body Mail_Imap is
                   end if;
                   Ok := True;
                else
-                  Ok := C_Move (S, unsigned'Value (Stem), Box, Why'Address,
+                  Ok := C_Move (S, Stem, Box, Why'Address,
                                 Why_Size) /= 0;
-                  if Ok and then Inside then
+                  --  Its copy here went with the goal if that is gone since.
+                  if Ok and then Inside
+                    and then Ada.Directories.Exists (Goal & "/cur")
+                  then
                      declare
                         use Ada.Directories;
                         Head   : constant String :=
-                          "imap." & Image (Validity) & "." & Stem & ":2,";
+                          Prefix_Of (Validity) & Stem & ":2,";
                         Search : Search_Type;
                         Item   : Directory_Entry_Type;
                      begin
@@ -472,8 +689,8 @@ package body Mail_Imap is
       end if;
 
       declare
-         Prefix : constant String := "imap." & Image (V) & ".";
-         Have   : Name_Maps.Map;  -- UID to "/cur/<file>"
+         Prefix : constant String := Prefix_Of (V);
+         Have   : Name_Maps.Map;  -- key to "/cur/<file>"
          Top    : unsigned := 0;
          Bottom : unsigned := unsigned'Last;
 
@@ -497,10 +714,16 @@ package body Mail_Imap is
                        Ada.Strings.Fixed.Index (Item (1 .. Last), ":2,");
                      Stop : constant Natural :=
                        (if Mark = 0 then Last else Mark - 1);
+                     Key  : constant String := Item (Prefix'Length + 1 .. Stop);
+                     --  A JMAP id has no order: 0 keeps it from Below.
                      Uid  : constant unsigned :=
-                       unsigned'Value (Item (Prefix'Length + 1 .. Stop));
+                       (if Jmap then (if Key = "" then raise Constraint_Error
+                                      else 0)
+                        else unsigned'Value (Key));
                   begin
-                     if Uid < Below then
+                     if Jmap then
+                        Have.Include (Key, Sub & "/" & Item (1 .. Last));
+                     elsif Uid < Below then
                         Delete_File (Dir & Sub & "/" & Item (1 .. Last), Done);
                         if not Done then
                            Channel.Put ("!" & Tab & "cannot remove an old"
@@ -549,9 +772,11 @@ package body Mail_Imap is
                     Ada.Strings.Fixed.Index (List (I .. List'Last), [1 => LF]);
                   Mid  : constant Natural :=
                     Ada.Strings.Fixed.Index (List (I .. Stop), [1 => Tab]);
+                  Key  : constant String :=
+                    (if Jmap then List (I .. Mid - 1)
+                     else Image (unsigned'Value (List (I .. Mid - 1))));
                   Uid  : constant unsigned :=
-                    unsigned'Value (List (I .. Mid - 1));
-                  Key  : constant String := Image (Uid);
+                    (if Jmap then 0 else unsigned'Value (Key));
                   File : constant String :=
                     Prefix & Key & ":2," & List (Mid + 1 .. Stop - 1);
                   Size : aliased size_t := 0;
@@ -568,10 +793,11 @@ package body Mail_Imap is
                      then
                         Rename_File (Dir & Have (Key), Dir & "/cur/" & File, Done);
                      end if;
-                  elsif Uid > Top or else Uid < Bottom then
+                  elsif Jmap or else Uid > Top or else Uid < Bottom then
                      --  A hole between Bottom and Top was emptied here on
                      --  purpose; outside them the message is not here yet.
-                     Data := C_Body (S, Uid, Size'Access, Why'Address, Why_Size);
+                     --  JMAP has no such order: the newest are what is listed.
+                     Data := C_Body (S, Key, Size'Access, Why'Address, Why_Size);
                      if Data = System.Null_Address then
                         Channel.Put ("!" & Tab & Clean (Name) & ": "
                                      & To_Ada (Why));
@@ -624,9 +850,10 @@ package body Mail_Imap is
                for C in Have.Iterate loop
                   declare
                      Key : constant String := Name_Maps.Key (C);
-                     Uid : constant unsigned := unsigned'Value (Key);
+                     Uid : constant unsigned :=
+                       (if Jmap then 0 else unsigned'Value (Key));
                   begin
-                     if (Seen = 0 or else Uid >= Low)
+                     if (Jmap or else Seen = 0 or else Uid >= Low)
                        and then not Listed.Contains (Key)
                        and then not Waiting (Key)
                      then
@@ -634,7 +861,8 @@ package body Mail_Imap is
                      end if;
                   end;
                end loop;
-               if Limit > 0 and then Seen >= Natural (Limit) then
+               if not Jmap and then Limit > 0 and then Seen >= Natural (Limit)
+               then
                   Have.Clear;
                   Look ("/cur", Low);
                   Look ("/new", Low);
@@ -790,8 +1018,8 @@ package body Mail_Imap is
       if Op = "CREATE" then
          declare
             New_Name : constant String :=
-              (if Place = "" then Encoded (Arg)
-               else Name & Delimiter & Encoded (Arg));
+              (if Place = "" then Spelled (Arg)
+               else Name & Delimiter & Spelled (Arg));
             Goal : constant String := Local_Path (Base, New_Name, Delimiter);
             Box  : chars_ptr := New_String (New_Name);
             Done : int := 0;
@@ -819,7 +1047,7 @@ package body Mail_Imap is
          if (for some C of Arg => C = Delimiter or else C = '/') then
             Refuse ("that name cannot be used: " & Arg);
          else
-            Rename_To (Under (Parent, Encoded (Arg)));
+            Rename_To (Under (Parent, Spelled (Arg)));
          end if;
       elsif Op = "MOVE" then
          Rename_To (Under (Arg, Leaf));
@@ -867,7 +1095,9 @@ package body Mail_Imap is
    end Server_Op;
 
    --  The first of a list of usual names among the server's mailboxes.
-   function Named_Like (List : String; A, B, C, D, E : String) return String is
+   function Named_Like (List : String; A, B, C, D, E : String; F : String := "")
+      return String
+   is
       I : Natural := List'First;
    begin
       while I <= List'Last loop
@@ -882,7 +1112,7 @@ package body Mail_Imap is
                 (Name ((if Cut = 0 then Name'First else Cut + 1) .. Name'Last));
          begin
             if Tail = A or else Tail = B or else Tail = C or else Tail = D
-              or else Tail = E
+              or else Tail = E or else (F /= "" and then Tail = F)
             then
                return Name;
             end if;
@@ -935,12 +1165,14 @@ package body Mail_Imap is
          Fd := Create_File (Dir & Unsubscribed, Binary);
          Close (Fd);
       end if;
-      Start_Search (Search, Dir & "/cur", "imap.*");
-      while More_Entries (Search) loop
-         Get_Next_Entry (Search, Item);
-         Delete_File (Full_Name (Item));
+      for Kind in 1 .. 2 loop
+         Start_Search (Search, Dir & "/cur", (if Kind = 1 then "imap.*" else "jmap.*"));
+         while More_Entries (Search) loop
+            Get_Next_Entry (Search, Item);
+            Delete_File (Full_Name (Item));
+         end loop;
+         End_Search (Search);
       end loop;
-      End_Search (Search);
    end Mark_Unsubscribed;
 
    procedure Clear_Mark (Dir : String) is
@@ -1093,9 +1325,13 @@ package body Mail_Imap is
          Cutoff  : constant Natural :=
            (if Count = 7 then Natural'Value (Cell (7)) else 0);
          Why     : aliased char_array (1 .. Why_Size) := [others => nul];
+         --  Security 3: the host is a JMAP server or its session URL.
+         Is_Jmap : constant Boolean := Cell (3) = "3";
          S       : constant System.Address :=
-           C_Open (C_Host, int'Value (Cell (2)), int'Value (Cell (3)), C_User,
-                   C_Pass, Why'Address, Why_Size);
+           (if Is_Jmap
+            then J_Open (C_Host, C_User, C_Pass, Why'Address, Why_Size)
+            else I_Open (C_Host, int'Value (Cell (2)), int'Value (Cell (3)),
+                         C_User, C_Pass, Why'Address, Why_Size));
          use type System.Address;
       begin
          Free (C_Host);
@@ -1105,6 +1341,7 @@ package body Mail_Imap is
             Channel.Put ("!" & Tab & Clean (Shown) & ": " & To_Ada (Why));
             return;
          end if;
+         Jmap := Is_Jmap;
          if not Safe (Persona) or else Persona = "Local" then
             Channel.Put ("!" & Tab & "personality name refused: "
                          & Clean (Shown));
@@ -1125,16 +1362,23 @@ package body Mail_Imap is
                Base : constant String :=
                  Mail_Folders.Root & "/" & Persona;
                I    : Positive := List'First;
-               Trash : constant String := Named_Like
-                 (List, "trash", "gel&apy-scht", "deleted items",
-                  "deleted messages", "papierkorb");
-               Sent : constant String := Named_Like
-                 (List, "sent", "gesendet", "sent items", "sent messages",
-                  "posta inviata");
+               --  JMAP says which is which; IMAP by the usual names.
+               Trash : constant String :=
+                 (if Jmap then Role (S, "trash")
+                  else Named_Like
+                    (List, "trash", "gel&apy-scht", "deleted items",
+                     "deleted messages", "papierkorb"));
+               Sent : constant String :=
+                 (if Jmap then Role (S, "sent")
+                  else Named_Like
+                    (List, "sent", "gesendet", "sent items", "sent messages",
+                     "posta inviata"));
                --  The same names as junkFolder in qt_shim.cpp.
-               Junk : constant String := Named_Like
-                 (List, "junk", "spam", "spamverdacht", "junk email",
-                  "junk e-mail");
+               Junk : constant String :=
+                 (if Jmap then Role (S, "junk")
+                  else Named_Like
+                    (List, "junk", "spam", "spamverdacht", "junk email",
+                     "junk e-mail", "junk mail"));
                Subscribed   : Name_Sets.Set;
                Unselectable : Name_Sets.Set;
             begin
@@ -1143,7 +1387,9 @@ package body Mail_Imap is
                   Server_Op (S, Base, List);
                   I := List'Last + 1;
                else
-                  Flush_Sent (S, Base, Sent);
+                  if not Jmap then
+                     Flush_Sent (S, Base, Sent);  -- JMAP files it as it sends
+                  end if;
                   Subscribed := Subscribed_Names (S);
                   --  Every change of ours first, in all mailboxes, so that a
                   --  message moved between two is found in its new place.
