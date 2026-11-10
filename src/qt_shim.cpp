@@ -1444,6 +1444,8 @@ class Interface {
     });
     special->addSeparator();
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
+    special->addSeparator();
+    add(special, "Change &Password...", {}, [this] { changePassword(); });
 
     QMenu *tools = bar->addMenu("T&ools");
     add(tools, "&Mailboxes", {}, [this] { showDock(mail_dock_); });
@@ -4483,6 +4485,58 @@ class Interface {
       if (QFile::exists(accountPath()) && !account_ready_) return;
       account_ready_ = true;
       showPersonalities();
+    });
+  }
+
+  // Special > Change Password: a personality's new password, in the
+  // accounts file only; IMAP has no way to change it on the server, as the
+  // POP password server of Eudora did. A separate SMTP password stays.
+  void changePassword() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      if (QFile::exists(accountPath()) && !account_ready_) return;
+      account_ready_ = true;
+      if (accounts_.isEmpty()) {
+        say("There is no personality yet: Tools > Personalities");
+        return;
+      }
+      QDialog dialog(&window_);
+      dialog.setWindowTitle("Change Password");
+      auto *form = new QFormLayout(&dialog);
+      auto *who = new QComboBox;
+      for (const Account &a : accounts_) who->addItem(a.name + "  (" + a.user + "@" + a.host + ")");
+      form->addRow("Personality:", who);
+      auto *first = new QLineEdit;
+      auto *again = new QLineEdit;
+      first->setEchoMode(QLineEdit::Password);
+      again->setEchoMode(QLineEdit::Password);
+      form->addRow("New password:", first);
+      form->addRow("Again:", again);
+      auto *note = new QLabel("The password changes here only, not on the server.");
+      note->setWordWrap(true);
+      form->addRow(note);
+      auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+      form->addRow(buttons);
+      QPushButton *ok = buttons->button(QDialogButtonBox::Ok);
+      const auto judge = [first, again, ok] {
+        ok->setEnabled(!first->text().isEmpty() && first->text() == again->text());
+      };
+      judge();
+      QObject::connect(first, &QLineEdit::textChanged, &dialog, judge);
+      QObject::connect(again, &QLineEdit::textChanged, &dialog, judge);
+      QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+      QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+      if (dialog.exec() != QDialog::Accepted) return;
+      const int row = who->currentIndex();
+      if (row < 0 || row >= accounts_.size()) return;
+      const QString before = accounts_[row].password;
+      accounts_[row].password = first->text();
+      if (!saveAccount()) {
+        accounts_[row].password = before;
+        return;
+      }
+      logf("personality %d: password changed", row);
+      say("Password changed for " + accounts_[row].name);
     });
   }
 
