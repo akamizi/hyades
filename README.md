@@ -91,7 +91,7 @@ first from AdaCore's sources:
 ```sh
 sudo xbps-install -S gcc-ada make git qt6-base-devel libetpan-devel \
     gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
-    jansson-devel gnupg
+    jansson-devel gnupg bogofilter
 for r in gprbuild xmlada gprconfig_kb; do
     git clone --depth 1 --branch v25.0.0 https://github.com/AdaCore/$r.git
 done
