@@ -8,6 +8,11 @@ OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
 shows HTML mail without scripts or remote styles, remote images only when
 asked.
 
+To enjoy the whole program, have `bogofilter` installed: the junk mail
+filter and the filters that file your mail rest on it, and without it
+both stay off. The packages pull it in; if you build GrumpyDove yourself,
+install it as well.
+
 This is a beta: version 1.0.0-beta6.
 
 ## Getting a package
@@ -140,16 +145,23 @@ server. It learns from that mailbox and from the messages read in In, and
 from Message > Junk and Not Junk; its word list is in
 `~/.local/share/GrumpyDove/bogofilter`.
 
-Filters have no rules: they file by similarity, with bogofilter too
-(Tools > Filters > Active, on at first). Each subscribed mailbox of an
-account, but In, Out, Sent, Drafts, Junk and Trash, learns from the
-messages you keep in it, and new mail that arrives in the account's In
-goes to the one mailbox whose messages it is clearly like, on the same
-server; with too little learnt, or when unsure, it stays in In. Moving a
-message by hand teaches it, and Tools > Filter Report shows each move,
-with Undo. Special > Filter Messages, or the mailbox's context menu,
-files messages already there. The word lists are in
-`~/.local/share/GrumpyDove/filing`.
+Filters have no rules to write: they learn by watching you, with
+bogofilter too (Tools > Filters > Active, on at first). At first you file
+your mail by hand, moving messages from In into your mailboxes as you
+always did. Each mailbox learns from the messages you keep in it: what
+they are about, who sends them, the words they use. Once a mailbox has
+learnt enough, new mail like its messages goes there by itself, as you
+would have moved it; so the program files more and more of your mail,
+imitating you. It acts only when it is sure: while it has learnt too
+little, or when a message is like two mailboxes or none, the message
+stays in In for you to file, and filing it teaches the program again.
+Moving a message it filed somewhere else corrects it too.
+
+It files only into the subscribed mailboxes of the account the message
+came to, on the same server, never into In, Out, Sent, Drafts, Junk or
+Trash. Tools > Filter Report shows each move, with Undo; Special > Filter
+Messages, or a mailbox's context menu, files messages already there. The
+word lists are in `~/.local/share/GrumpyDove/filing`.
 
 The Address Book takes nicknames and groups, as Eudora's did: a nickname
 written in To, Cc or Bcc becomes its addresses when the message is
