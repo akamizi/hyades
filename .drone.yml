@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: EUPL-1.2
+#
+# A tag v<version> builds the packages on a clean system of each release,
+# tries each on another clean one, and publishes them on Forgejo with the
+# text of changelog/v<version>.md. Nothing runs for a push without a tag.
+#
+# Drone needs the secret forgejo_token: a Forgejo access token of loweel
+# that may write the repository (scope write:repository).
+
+kind: pipeline
+type: docker
+name: release
+
+platform:
+  os: linux
+  arch: amd64
+
+node:
+  builder: amd64-native
+
+trigger:
+  event:
+    - tag
+  ref:
+    - refs/tags/v*
+
+steps:
+  # The tag, the Makefile's VERSION and the changelog say the same version.
+  - name: check
+    image: alpine:3.20
+    commands:
+      - V=$${DRONE_TAG#v}
+      - grep -qx "VERSION := $(echo $V | tr - '~')" Makefile || { echo "Makefile VERSION is not $V"; exit 1; }
+      - test -f changelog/$DRONE_TAG.md || { echo "changelog/$DRONE_TAG.md is missing"; exit 1; }
+      - mkdir -p dist
+
+  # Each build in a copy of its own, so that obj/ and bin/ are not shared.
+  - name: debian13
+    image: debian:13
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - V=$${DRONE_TAG#v}
+      - cp -a /drone/src /tmp/b && cd /tmp/b
+      - apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make deb JOBS=4
+      - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_debian13_amd64.deb
+      # The program alone, with what it needs beside it.
+      - N=grumpydove-$V-linux-x86_64 && D=/tmp/$N && mkdir -p $D/bin $D/icons $D/licenses
+      - install -m 755 bin/grumpydove $D/bin/ && strip --strip-unneeded $D/bin/grumpydove
+      - install -m 644 icons/*.bmp icons/grumpydove.png $D/icons/
+      - cp LICENSE.md README.md $D/
+      - cp icons/LICENSE $D/licenses/icons-LICENSE
+      - cp third_party/litehtml/LICENSE $D/licenses/litehtml-LICENSE
+      - cp third_party/litehtml/src/gumbo/LICENSE $D/licenses/gumbo-LICENSE
+      - sed "s/@VERSION@/$V/" tools/README-binary.txt > $D/README-binary.txt
+      - tar -C /tmp -czf /drone/src/dist/$N.tar.gz $N
+
+  - name: ubuntu24.04
+    image: ubuntu:24.04
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - V=$${DRONE_TAG#v}
+      - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
+      - apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make deb JOBS=4
+      - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_ubuntu24.04_amd64.deb
+
+  - name: fedora
+    image: fedora:latest
+    commands:
+      - V=$${DRONE_TAG#v}
+      - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
+      - dnf install -y -q make >/dev/null
+      - make rpm JOBS=4
+      - cp bin/grumpydove-*.x86_64.rpm /drone/src/dist/grumpydove-$V-1.fc$(rpm -E %fedora).x86_64.rpm
+
+  # Each package installed on a clean system: no library missing, and the
+  # program starts and keeps running.
+  - name: try-debian13
+    image: debian:13
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
+      - sh tools/try_installed.sh
+
+  - name: try-ubuntu24.04
+    image: ubuntu:24.04
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
+      - sh tools/try_installed.sh
+
+  - name: try-fedora
+    image: fedora:latest
+    commands:
+      - dnf install -y -q ./dist/grumpydove-*.x86_64.rpm >/dev/null
+      - sh tools/try_installed.sh
+
+  - name: publish
+    image: python:3.12-alpine
+    environment:
+      FORGEJO_TOKEN:
+        from_secret: forgejo_token
+    commands:
+      - cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
+      - python3 -I tools/publish_release.py $DRONE_TAG dist
