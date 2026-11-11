@@ -2731,6 +2731,42 @@ class Interface {
                   "Moved " + name + " to " + folders[target].name, name);
   }
 
+  // The mailbox itself, if it is one, and every mailbox the folder holds.
+  QList<int> boxesUnder(int folder) const {
+    QList<int> boxes;
+    const int at = shown.indexOf(folder);
+    if (at < 0) return boxes;
+    if (cb_.has_box(folder)) boxes << folder;
+    for (int k = at + 1; k < shown.size() && folders[shown[k]].depth > folders[folder].depth; ++k)
+      if (cb_.has_box(shown[k])) boxes << shown[k];
+    return boxes;
+  }
+
+  // Mailboxes' context menu: every unread message under the folder is read;
+  // for a server's mailbox the change reaches it at the next check.
+  void markAllRead(int folder) {
+    const QString bullet = QString::fromUtf8("•");
+    int marked = 0;
+    for (int box : boxesUnder(folder)) {
+      if (cb_.unread(box) == 0) continue;
+      long total = 0;
+      const int rows = cb_.open(box, &total);
+      int here = 0;
+      for (int row = 0; row < rows; ++row) {
+        char buf[64];
+        const int n = cb_.cell(box, row, Status, buf, sizeof buf);
+        if (QString::fromUtf8(buf, qMax(0, n)) != bullet) continue;
+        cb_.mark_read(box, row, 1);
+        ++here;
+      }
+      if (here > 0) refresh(box);
+      marked += here;
+    }
+    logf("mark all as read: %d messages under %s", marked,
+         qPrintable(folders[folder].name));
+    say(QString("Marked %1 messages as read").arg(marked));
+  }
+
   void mailboxMenu(const QPoint &at) {
     QTreeWidgetItem *item = mail_tree_->itemAt(at);
     const int folder = item ? item->data(0, Qt::UserRole).toInt() : 0;  // Local
@@ -2766,6 +2802,14 @@ class Interface {
         show_off->setChecked(show_unsubscribed_);
       }
     }
+    QAction *all_read = nullptr;
+    if (item) {
+      int unread = 0;
+      for (int box : boxesUnder(folder)) unread += cb_.unread(box);
+      if (!menu.isEmpty()) menu.addSeparator();
+      all_read = menu.addAction("Mark All as Read");
+      all_read->setEnabled(unread > 0);
+    }
     if (menu.isEmpty()) return;
     if (folder == folderNamed("Trash")) {
       menu.addSeparator();
@@ -2773,7 +2817,9 @@ class Interface {
     }
     QAction *chosen = menu.exec(mail_tree_->viewport()->mapToGlobal(at));
     if (!chosen) return;
-    if (chosen == show_off) {
+    if (chosen == all_read) {
+      markAllRead(folder);
+    } else if (chosen == show_off) {
       show_unsubscribed_ = !show_unsubscribed_;
       QSettings("GrumpyDove", "GrumpyDove").setValue("box/unsubscribed", show_unsubscribed_);
       fillTree();
