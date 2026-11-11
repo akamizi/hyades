@@ -5284,6 +5284,7 @@ class Interface {
       if (folder < 0) continue;
       cb_.open(folder, &total);
       cb_.absorb(folder);
+      touched << folder;  // absorbed here, so pollCheck's absorb finds nothing new
       const int id = cb_.id_named(folder, entry.file.constData(), entry.file.size());
       if (id < 0) continue;
       bool counted = !entry.seen;
