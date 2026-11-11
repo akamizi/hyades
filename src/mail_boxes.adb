@@ -1580,6 +1580,44 @@ package body Mail_Boxes is
          return int (Added);
    end Absorb;
 
+   function Unread (Folder : int) return int is
+      use GNAT.Directory_Operations;
+      Path  : constant String := Mail_Folders.Path_Of (Folder);
+      Count : Natural := 0;
+
+      procedure Look (Dir : String; From_New : Boolean) is
+         Handle : Dir_Type;
+         Name   : String (1 .. 1024);
+         Last   : Natural;
+      begin
+         if not Dirs.Exists (Dir) then
+            return;
+         end if;
+         Open (Handle, Dir);
+         loop
+            Read (Handle, Name, Last);
+            exit when Last = 0;
+            if Name (1) /= '.'
+              and then Status_Of (Name (1 .. Last), From_New) = 'U'
+            then
+               Count := Count + 1;
+            end if;
+         end loop;
+         Close (Handle);
+      end Look;
+   begin
+      if Path = "" then
+         return 0;
+      end if;
+      Look (Path & "/cur", False);
+      Look (Path & "/new", True);
+      return int (Count);
+   exception
+      when Error : others =>
+         Report ("Unread: " & Ada.Exceptions.Exception_Information (Error));
+         return int (Count);
+   end Unread;
+
    function Claim_Queued (Folder : int; Buf : System.Address; Cap : int)
       return int
    is

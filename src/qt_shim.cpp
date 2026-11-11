@@ -114,6 +114,7 @@ struct Callbacks {
   gd_text_fn images;
   gd_text_fn attachments;
   gd_text_fn path;
+  gd_can_hold_fn unread;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -469,6 +470,9 @@ void loadLabels() {
   }
 }
 
+// Told of a message read or unread by hand, so the tree's marks follow.
+std::function<void(int folder)> read_changed;
+
 class MailModel : public QAbstractTableModel {
  public:
   MailModel(int folder, int rows, long total_k, Callbacks callbacks)
@@ -512,6 +516,12 @@ class MailModel : public QAbstractTableModel {
       if (role == Qt::DecorationRole)
         return rowIcon(column, text(index.row(), column));
       return {};
+    }
+    if (role == Qt::FontRole) {  // unread: the whole line in bold
+      if (text(index.row(), Status) != QString::fromUtf8("•")) return {};
+      QFont font;
+      font.setBold(true);
+      return font;
     }
     if (role == Qt::ForegroundRole) {
       const int n = labelOf(index.row());
@@ -606,7 +616,8 @@ class MailModel : public QAbstractTableModel {
 
   void setRead(int row, bool read) {
     cb_.mark_read(folder_, row, read ? 1 : 0);
-    emit dataChanged(index(row, Status), index(row, Status));
+    emit dataChanged(index(row, 0), index(row, Columns - 1));
+    if (read_changed) read_changed(folder_);
   }
 
   QString body(int row) const {
@@ -832,6 +843,7 @@ class Interface {
                          if (entry.second.sub == active) view_ = &entry.second;
                      });
     loadOptions();
+    read_changed = [this](int folder) { markLater(folder); };
     offline_label_ = new QLabel("Offline");
     window_.statusBar()->addPermanentWidget(offline_label_);
     offline_label_->setVisible(offline_);
@@ -854,6 +866,7 @@ class Interface {
   }
 
   ~Interface() {
+    read_changed = nullptr;
     {
       std::lock_guard<std::mutex> lock(alive_->mutex);
       alive_->open = false;
@@ -907,10 +920,12 @@ class Interface {
       mailbox_menu_->removeAction(old[at]);
       old[at]->deleteLater();
     }
+    menu_boxes_.clear();
     for (int i : shown)
       if (folders[i].name != "In")
-        add(mailbox_menu_, menuLabel(folders[i].name), {},
-            [this, i] { openMailbox(i); });
+        menu_boxes_[i] = add(mailbox_menu_, menuLabel(folders[i].name), {},
+                             [this, i] { openMailbox(i); });
+    markLater();
 
     for (QAction *action : transfer_menu_->actions()) {
       transfer_menu_->removeAction(action);
@@ -964,6 +979,95 @@ class Interface {
       if (hasChildren(i)) parents << item;
     }
     mail_tree_->expandAll();
+    markLater();
+  }
+
+  // ------- Unread marks, as Eudora's: what holds unread mail is in bold,
+  // a mailbox with their number. Out and Trash are never marked; a junk
+  // mailbox is bold without a number, and does not make its account bold.
+
+  // Folder -1: every mailbox is counted again.
+  void markLater(int folder = -1) {
+    if (folder < 0) unread_.clear();
+    else unread_.remove(folder);
+    if (!marks_timer_) {
+      marks_timer_ = new QTimer(&window_);
+      marks_timer_->setSingleShot(true);
+      marks_timer_->setInterval(150);
+      QObject::connect(marks_timer_, &QTimer::timeout, &window_,
+                       [this] { markUnread(); });
+    }
+    marks_timer_->start();
+  }
+
+  // 0 counted, 1 junk, 2 never marked.
+  int markKind(int i, int account, int junk) const {
+    static const QStringList trash{"trash", QString::fromUtf8("gelöscht"),
+                                   "deleted items", "deleted messages",
+                                   "papierkorb"};
+    QString name = folders[i].name;
+    if (name.endsWith(" (unsubscribed)")) name.chop(15);
+    const bool local = account >= 0 && folders[account].name == "Local";
+    if (local && (name == "Out" || name == "Trash")) return 2;
+    if (!local && trash.contains(name.toLower())) return 2;
+    if (local ? name == "Junk" : i == junk) return 1;
+    return 0;
+  }
+
+  void markUnread() {
+    QSet<int> bold;
+    QHash<int, int> number;
+    QList<int> above;  // the folders holding this one, outermost first
+    int account = -1, junk = -1;
+    for (int i : shown) {
+      above.resize(qMin(folders[i].depth, int(above.size())));
+      if (folders[i].depth == 0) {
+        account = i;
+        junk = junkFolder(i);
+      }
+      const int kind = markKind(i, account, junk);
+      if (kind != 2 && cb_.has_box(i)) {
+        auto found = unread_.constFind(i);
+        if (found == unread_.constEnd()) found = unread_.insert(i, cb_.unread(i));
+        if (*found > 0) {
+          bold << i;
+          if (kind == 0) {
+            number[i] = *found;
+            for (int a : above) bold << a;
+          }
+        }
+      }
+      above << i;
+    }
+    auto mark = [&](int i, const QString &base, auto set_text, QFont font,
+                    auto set_font) {
+      set_text(number.contains(i) ? QString("%1 (%2)").arg(base).arg(number[i])
+                                  : base);
+      font.setBold(bold.contains(i));
+      set_font(font);
+    };
+    if (mail_tree_)
+      for (QTreeWidgetItemIterator it(mail_tree_); *it; ++it) {
+        QTreeWidgetItem *item = *it;
+        const int i = item->data(0, Qt::UserRole).toInt();
+        mark(i, folders[i].name, [item](const QString &t) { item->setText(0, t); },
+             item->font(0), [item](const QFont &f) { item->setFont(0, f); });
+      }
+    for (auto it = menu_boxes_.constBegin(); it != menu_boxes_.constEnd(); ++it) {
+      QAction *action = it.value();
+      mark(it.key(), menuLabel(folders[it.key()].name),
+           [action](const QString &t) { action->setText(t); }, action->font(),
+           [action](const QFont &f) { action->setFont(f); });
+    }
+    if (menu_in_) {
+      int in = -1;
+      for (int i = 0; i < folders.size(); ++i)
+        if (folders[i].depth == 0 && folders[i].name == "Dominant") in = i;
+      if (in < 0) in = folderNamed("In");
+      QAction *action = menu_in_;
+      mark(in, "&In", [action](const QString &t) { action->setText(t); },
+           action->font(), [action](const QFont &f) { action->setFont(f); });
+    }
   }
 
   // Whatever has the focus: Qt's text fields and lists all have these slots.
@@ -1527,7 +1631,7 @@ class Interface {
     add(sort, "&Reverse Order", {}, [this] { reverseSort(); });
 
     mailbox_menu_ = bar->addMenu("&Mailbox");
-    add(mailbox_menu_, "&In", Qt::CTRL | Qt::Key_I, [this] { openIn(); });
+    menu_in_ = add(mailbox_menu_, "&In", Qt::CTRL | Qt::Key_I, [this] { openIn(); });
 
     QMenu *message = bar->addMenu("Messa&ge");
     add(message, "&New Message", Qt::CTRL | Qt::Key_N,
@@ -2797,6 +2901,7 @@ class Interface {
 
   void refresh(int folder) {
     cb_.commit(folder);
+    markLater(folder);
     const auto found = views_.find(folder);
     if (found == views_.end()) return;
     View &view = found->second;
@@ -5434,6 +5539,7 @@ class Interface {
         refresh(entry.first);
         if (fumlub_) selectFumlub(entry.second);
       }
+    markLater();  // the server's flags may have changed any mailbox
     QString state = QString("%1 new messages").arg(check_new_);
     if (check_errors_ > 0) {
       state += QString(", %1 problems: see Task Status").arg(check_errors_);
@@ -7770,6 +7876,10 @@ class Interface {
   QDockWidget *mail_dock_ = nullptr;
   QTreeWidget *mail_tree_ = nullptr;
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
+  QAction *menu_in_ = nullptr;           // Mailbox > In
+  QHash<int, QAction *> menu_boxes_;     // the Mailbox menu's other lines
+  QHash<int, int> unread_;               // unread counts, until a change
+  QTimer *marks_timer_ = nullptr;
   QTreeWidget *people_list_ = nullptr;
   bool account_ready_ = false, unlocking_ = false;
   std::shared_ptr<Alive> alive_ = std::make_shared<Alive>();
@@ -7849,7 +7959,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
-           gd_text_fn attachments, gd_text_fn path) {
+           gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -7881,7 +7991,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path});
+                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
+                  unread});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

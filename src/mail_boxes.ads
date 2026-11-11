@@ -142,6 +142,11 @@ package Mail_Boxes is
    function Absorb (Folder : int) return int
    with Convention => C;
 
+   --  The unread messages of a mailbox, from its file names alone: those of
+   --  new and those of cur without the S flag, neither queued nor drafts.
+   function Unread (Folder : int) return int
+   with Convention => C;
+
    --  Renames every queued message to "being sent" and writes "id<TAB>path"
    --  lines, returning their length. A message in that state is never sent by
    --  a later Send Queued: if the program dies, whether it left is unknown.
