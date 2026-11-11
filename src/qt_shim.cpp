@@ -2100,13 +2100,13 @@ class Interface {
     last->setValue(a.last);
     last->setSpecialValueText("All");
     auto *in_security = new QComboBox;
-    in_security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    in_security->addItems({"STARTTLS (port 143)", "SSL/TLS (port 993)"});
     in_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
     f->addRow("Check for mail every:", every);
     f->addRow("Messages kept in each mailbox:", last);
     auto *protocol_row = new QFormLayout;  // its SMTP rows come on a later page
     f->addRow(protocol_row);
-    f->addRow("Secure Sockets when Receiving:", in_security);
+    f->addRow("Encryption:", in_security);
     QCheckBox *on_check = check(f, "Send on check", send_on_check_);
     QCheckBox *offline = check(f, "Offline", offline_);
 
@@ -5139,22 +5139,27 @@ class Interface {
     form->addRow("Email Address:", from);
     form->addRow("User Name:", user);
     form->addRow("Password:", password);
-    const SmtpRows smtp = smtpRows(form, a);
     auto *check_mail = new QCheckBox("Check Mail", &dialog);
     check_mail->setChecked(a.check);
     form->addRow("", check_mail);
     auto *incoming_page = new QWidget;
     tabs->addTab(incoming_page, "Incoming Mail");
+    // Each personality sends through a server of its own, as Mailgun's.
+    auto *outgoing_page = new QWidget;
+    tabs->addTab(outgoing_page, "Outgoing Mail");
+    auto *outgoing_form = new QFormLayout(outgoing_page);
+    const SmtpRows smtp = smtpRows(outgoing_form, a);
+    outgoing_form->addRow(new QLabel("With JMAP, mail goes out through the incoming server."));
     auto *incoming_form = new QFormLayout(incoming_page);
     auto *incoming = new QLineEdit(a.incoming, &dialog);
     auto *incoming_security = new QComboBox(&dialog);
-    incoming_security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    incoming_security->addItems({"STARTTLS (port 143)", "SSL/TLS (port 993)"});
     incoming_security->setCurrentIndex(a.incoming_security == 2 ? 1 : 0);
     QComboBox *protocol =
         protocolBox(a, incoming_security, incoming, smtpWidgets(smtp));
     incoming_form->addRow("Server:", incoming);
     incoming_form->addRow("Configuration:", protocol);
-    incoming_form->addRow("Secure Sockets when Receiving:", incoming_security);
+    incoming_form->addRow("Encryption:", incoming_security);
     auto *last = new QSpinBox(&dialog);
     last->setRange(0, 10000000);
     last->setSpecialValueText("All");  // shown for 0
@@ -5210,7 +5215,7 @@ class Interface {
     r.password->setEchoMode(QLineEdit::Password);
     r.password->setPlaceholderText("the same as the login password");
     r.authenticate->setChecked(a.authenticate);
-    r.security->addItems({"Required, STARTTLS", "Required, Alternate Port"});
+    r.security->addItems({"STARTTLS", "SSL/TLS"});
     r.security->setCurrentIndex(a.security == 2 ? 1 : 0);
     // A port the user chose stays; only the two usual ones follow the choice.
     QSpinBox *port = r.port;
@@ -5221,7 +5226,7 @@ class Interface {
     });
     form->addRow("SMTP Server:", r.host);
     form->addRow("Port:", r.port);
-    form->addRow("Secure Sockets when Sending:", r.security);
+    form->addRow("Encryption:", r.security);
     form->addRow("", r.authenticate);
     form->addRow("SMTP User Name:", r.user);
     form->addRow("SMTP Password:", r.password);
@@ -5239,7 +5244,7 @@ class Interface {
     return isJmap(a) ? a.incoming : a.host;
   }
 
-  // IMAP or JMAP. A JMAP account has no Secure Sockets choice, its server
+  // IMAP or JMAP. A JMAP account has no Encryption choice, its server
   // being a host or the https URL of its session, and sends through it, so
   // the SMTP rows are of no use to it.
   static QComboBox *protocolBox(const Account &a, QComboBox *security,
@@ -5373,7 +5378,7 @@ class Interface {
     f_login->addRow("Password:", password);
     p_login->registerField("user", user);  // JMAP may go with a token alone
 
-    const QStringList sockets{"Required, STARTTLS", "Required, Alternate Port"};
+    const QStringList sockets{"STARTTLS (port 143)", "SSL/TLS (port 993)"};
     auto *incoming = new QLineEdit;
     auto *in_security = new QComboBox;
     in_security->addItems(sockets);
@@ -5387,7 +5392,7 @@ class Interface {
         protocolBox(Account{}, in_security, incoming, smtpWidgets(smtp));
     f_in->addRow("Incoming Server:", incoming);
     f_in->addRow("Configuration:", protocol);
-    f_in->addRow("Secure Sockets when Receiving:", in_security);
+    f_in->addRow("Encryption:", in_security);
     p_in->registerField("incoming*", incoming);
     p_in->check = [&, this] {
       const bool ok = protocol->currentIndex() == 1 || !user->text().trimmed().isEmpty();
