@@ -109,7 +109,7 @@ package body Mail_Mime is
       elsif Index (Kind, "text/html") = Kind'First then
          if Length (Html) = 0 then
             Html := To_Unbounded_String
-              (To_UTF_8 (Without_Tags (Decoded_Content (Content, Encoding))));
+              (Without_Tags (To_UTF_8 (Decoded_Content (Content, Encoding))));
             Source := To_Unbounded_String
               (To_UTF_8 (Decoded_Content (Content, Encoding)));
          end if;

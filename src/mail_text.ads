@@ -51,7 +51,8 @@ package Mail_Text with SPARK_Mode is
                 and then Name'Length in 1 .. 20,
         Post => Last = 0 or else (First >= V'First and then Last <= V'Last);
 
-   --  HTML without tags, styles and scripts, with the common entities.
+   --  HTML without tags, styles and scripts, its character references
+   --  (&ograve;, &#242;, &#xF2;) written as UTF-8: Html should be UTF-8.
    procedure Strip_Tags (Html : String; Result : out String; Last : out Natural)
    with Pre  => Short (Html) and then Result'First = 1
                 and then Result'Length >= Html'Length,

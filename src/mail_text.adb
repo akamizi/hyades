@@ -488,6 +488,165 @@ package body Mail_Text with SPARK_Mode is
       end if;
    end Param;
 
+   --  HTML's character references. 0 stands for one that is dropped, as a
+   --  soft hyphen or a direction mark; a no-break space is a plain space.
+   type Code_Point is range 0 .. 16#10FFFF#;
+
+   subtype Name_6 is String (1 .. 6);
+
+   --  The entities of Latin-1, 160 to 255, in order.
+   Latin_Names : constant array (Code_Point range 160 .. 255) of Name_6 :=
+     ["nbsp  ", "iexcl ", "cent  ", "pound ", "curren", "yen   ", "brvbar",
+      "sect  ", "uml   ", "copy  ", "ordf  ", "laquo ", "not   ", "shy   ",
+      "reg   ", "macr  ", "deg   ", "plusmn", "sup2  ", "sup3  ", "acute ",
+      "micro ", "para  ", "middot", "cedil ", "sup1  ", "ordm  ", "raquo ",
+      "frac14", "frac12", "frac34", "iquest", "Agrave", "Aacute", "Acirc ",
+      "Atilde", "Auml  ", "Aring ", "AElig ", "Ccedil", "Egrave", "Eacute",
+      "Ecirc ", "Euml  ", "Igrave", "Iacute", "Icirc ", "Iuml  ", "ETH   ",
+      "Ntilde", "Ograve", "Oacute", "Ocirc ", "Otilde", "Ouml  ", "times ",
+      "Oslash", "Ugrave", "Uacute", "Ucirc ", "Uuml  ", "Yacute", "THORN ",
+      "szlig ", "agrave", "aacute", "acirc ", "atilde", "auml  ", "aring ",
+      "aelig ", "ccedil", "egrave", "eacute", "ecirc ", "euml  ", "igrave",
+      "iacute", "icirc ", "iuml  ", "eth   ", "ntilde", "ograve", "oacute",
+      "ocirc ", "otilde", "ouml  ", "divide", "oslash", "ugrave", "uacute",
+      "ucirc ", "uuml  ", "yacute", "thorn ", "yuml  "];
+
+   type Named is record
+      Name : Name_6;
+      Code : Code_Point;
+   end record;
+
+   --  The others met in mail: markup's own, and typography.
+   Other_Names : constant array (Positive range <>) of Named :=
+     [("quot  ", 34), ("amp   ", 38), ("apos  ", 39), ("lt    ", 60),
+      ("gt    ", 62), ("OElig ", 338), ("oelig ", 339), ("Scaron", 352),
+      ("scaron", 353), ("Yuml  ", 376), ("circ  ", 710), ("tilde ", 732),
+      ("ensp  ", 8194), ("emsp  ", 8195), ("thinsp", 8201), ("zwnj  ", 0),
+      ("zwj   ", 0), ("lrm   ", 0), ("rlm   ", 0), ("ndash ", 8211),
+      ("mdash ", 8212), ("lsquo ", 8216), ("rsquo ", 8217), ("sbquo ", 8218),
+      ("ldquo ", 8220), ("rdquo ", 8221), ("bdquo ", 8222), ("dagger", 8224),
+      ("Dagger", 8225), ("bull  ", 8226), ("hellip", 8230), ("permil", 8240),
+      ("prime ", 8242), ("Prime ", 8243), ("lsaquo", 8249), ("rsaquo", 8250),
+      ("euro  ", 8364), ("trade ", 8482), ("larr  ", 8592), ("uarr  ", 8593),
+      ("rarr  ", 8594), ("darr  ", 8595), ("minus ", 8722), ("ne    ", 8800),
+      ("le    ", 8804), ("ge    ", 8805)];
+
+   function Digit_Value (C : Character; Hex : Boolean) return Integer is
+     (if C in '0' .. '9' then Character'Pos (C) - Character'Pos ('0')
+      elsif Hex and then C in 'a' .. 'f' then Character'Pos (C) - Character'Pos ('a') + 10
+      elsif Hex and then C in 'A' .. 'F' then Character'Pos (C) - Character'Pos ('A') + 10
+      else -1)
+   with Post => Digit_Value'Result in -1 .. 15;
+
+   --  The reference at Html (I), an '&': its code point and its length up to
+   --  its ';', or a length of 0 when it is none this knows.
+   procedure Read_Entity
+     (Html : String; I : Positive; Code : out Code_Point; Len : out Natural)
+   with Pre  => Short (Html) and then I in Html'Range,
+        Post => Len <= Html'Last - I + 1
+   is
+      Semi : Natural := 0;
+   begin
+      Code := 0;
+      Len := 0;
+      for J in I + 1 .. Natural'Min (Html'Last, I + 10) loop
+         if Html (J) = ';' then
+            Semi := J;
+            exit;
+         end if;
+      end loop;
+      if Semi < I + 2 then
+         return;
+      end if;
+      if Html (I + 1) = '#' then
+         declare
+            Hex   : constant Boolean :=
+              Semi > I + 2 and then Html (I + 2) in 'x' | 'X';
+            First : constant Positive := (if Hex then I + 3 else I + 2);
+            Value : Natural := 0;
+         begin
+            if First >= Semi then
+               return;
+            end if;
+            for J in First .. Semi - 1 loop
+               pragma Loop_Invariant (Value <= 16#10FFFF#);
+               declare
+                  D : constant Integer := Digit_Value (Html (J), Hex);
+               begin
+                  if D < 0 then
+                     return;
+                  end if;
+                  Value := Value * (if Hex then 16 else 10) + D;
+                  if Value > 16#10FFFF# then
+                     return;
+                  end if;
+               end;
+            end loop;
+            if Value = 0 or else Value in 16#D800# .. 16#DFFF# then
+               return;
+            end if;
+            Code := (if Value < 32 then 32 else Code_Point (Value));
+            Len := Semi - I + 1;
+         end;
+         return;
+      end if;
+      if Semi - I - 1 > 6 then
+         return;
+      end if;
+      declare
+         Name : Name_6 := [others => ' '];
+      begin
+         for K in 1 .. Semi - I - 1 loop
+            Name (K) := Html (I + K);
+         end loop;
+         for C in Latin_Names'Range loop
+            if Latin_Names (C) = Name then
+               Code := (if C = 160 then 32 elsif C = 173 then 0 else C);
+               Len := Semi - I + 1;
+               return;
+            end if;
+         end loop;
+         for E of Other_Names loop
+            if E.Name = Name then
+               Code := E.Code;
+               Len := Semi - I + 1;
+               return;
+            end if;
+         end loop;
+      end;
+   end Read_Entity;
+
+   --  Code as UTF-8 in Bytes (1 .. N); nothing for 0.
+   procedure Encode (Code : Code_Point; Bytes : out String; N : out Natural)
+   with Pre  => Bytes'First = 1 and then Bytes'Last = 4,
+        Post => N <= 4
+   is
+      V : constant Natural := Natural (Code);
+   begin
+      Bytes := [others => ' '];
+      if V = 0 then
+         N := 0;
+      elsif V < 16#80# then
+         Bytes (1) := Character'Val (V);
+         N := 1;
+      elsif V < 16#800# then
+         Bytes (1) := Character'Val (16#C0# + V / 64);
+         Bytes (2) := Character'Val (16#80# + V mod 64);
+         N := 2;
+      elsif V < 16#10000# then
+         Bytes (1) := Character'Val (16#E0# + V / 4096);
+         Bytes (2) := Character'Val (16#80# + V / 64 mod 64);
+         Bytes (3) := Character'Val (16#80# + V mod 64);
+         N := 3;
+      else
+         Bytes (1) := Character'Val (16#F0# + V / 262144);
+         Bytes (2) := Character'Val (16#80# + V / 4096 mod 64);
+         Bytes (3) := Character'Val (16#80# + V / 64 mod 64);
+         Bytes (4) := Character'Val (16#80# + V mod 64);
+         N := 4;
+      end if;
+   end Encode;
+
    procedure Strip_Tags (Html : String; Result : out String; Last : out Natural)
    is
       I : Positive := Html'First;
@@ -548,19 +707,31 @@ package body Mail_Text with SPARK_Mode is
                   end if;
                end;
             elsif Html (I) = '&' then
-               if Matches_At (Html, I, "&nbsp;") then
-                  Next := I + 6; Emit := True; C := ' ';
-               elsif Matches_At (Html, I, "&amp;") then
-                  Next := I + 5; Emit := True; C := '&';
-               elsif Matches_At (Html, I, "&lt;") then
-                  Next := I + 4; Emit := True; C := '<';
-               elsif Matches_At (Html, I, "&gt;") then
-                  Next := I + 4; Emit := True; C := '>';
-               elsif Matches_At (Html, I, "&quot;") then
-                  Next := I + 6; Emit := True; C := '"';
-               else
-                  Emit := True;
-               end if;
+               declare
+                  Code  : Code_Point;
+                  Len   : Natural;
+                  Bytes : String (1 .. 4) := [others => ' '];
+                  N     : Natural := 0;
+               begin
+                  Read_Entity (Html, I, Code, Len);
+                  if Len > 0 then
+                     Encode (Code, Bytes, N);
+                  end if;
+                  --  A reference is never shorter than its UTF-8: what is
+                  --  written stays behind what is read.
+                  if Len > 0 and then N <= Len then
+                     for K in 1 .. N loop
+                        pragma Loop_Invariant
+                          (Last <= I - Html'First + K - 1);
+                        Last := Last + 1;
+                        Result (Last) := Bytes (K);
+                     end loop;
+                     exit when I + Len > Html'Last;
+                     Next := I + Len;
+                  else
+                     Emit := True;  -- a lone '&', kept
+                  end if;
+               end;
             elsif Html (I) not in LF | CR then
                Emit := True;
             end if;
