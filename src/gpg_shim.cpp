@@ -212,7 +212,14 @@ extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
   if (!error) error = gpgme_op_decrypt_verify(c.ctx, input.data, output);
   if (error) {
     if (output) gpgme_data_release(output);
-    return put("Not decrypted: " + message(error), status, cap);
+    // Which keys it was for, so a missing secret key can be told apart.
+    std::string to;
+    gpgme_decrypt_result_t result = gpgme_op_decrypt_result(c.ctx);
+    for (gpgme_recipient_t r = result ? result->recipients : nullptr; r; r = r->next)
+      if (r->keyid) to += std::string(to.empty() ? "" : ", ") + r->keyid;
+    return put("Not decrypted: " + message(error) +
+                   (to.empty() ? "" : " (encrypted to " + to + ")"),
+               status, cap);
   }
   gpgme_verify_result_t result = gpgme_op_verify_result(c.ctx);
   const std::string outcome =
@@ -232,22 +239,40 @@ extern "C" void gd_pgp_free(char *plain) {
 
 namespace {
 
-// The first key naming address that can do the job: no guessing among expired,
-// revoked or disabled ones.
+// Whether the secret part of a key's encryption subkey is in the keyring, so
+// that what is encrypted to it can be read here. Not during a key listing.
+bool can_decrypt(gpgme_ctx_t ctx, gpgme_key_t key) {
+  gpgme_key_t mine = nullptr;
+  if (!key->fpr || gpgme_get_key(ctx, key->fpr, &mine, 1) || !mine) return false;
+  bool able = false;
+  for (gpgme_subkey_t sub = mine->subkeys; sub; sub = sub->next)
+    if (sub->can_encrypt && sub->secret && !sub->expired && !sub->revoked &&
+        !sub->disabled && !sub->invalid)
+      able = true;
+  gpgme_key_unref(mine);
+  return able;
+}
+
+// The key naming address that can do the job: no guessing among expired,
+// revoked or disabled ones. To encrypt, of several such keys the one whose
+// secret part is here comes first: a keyring may hold an old key of one's own
+// address with only its public part, and what is encrypted to it is lost.
+// Own: only such a key will do, for what only this user must read back.
 gpgme_key_t usable_key(gpgme_ctx_t ctx, const std::string &address, bool secret,
-                       bool for_signing) {
+                       bool for_signing, bool own = false) {
   // A fingerprint chosen in Options > PGP: that key itself.
   if (address.size() >= 40 && address.find('@') == std::string::npos) {
     gpgme_key_t key = nullptr;
     if (!gpgme_get_key(ctx, address.c_str(), &key, secret) && key) {
       if ((for_signing ? key->can_sign : key->can_encrypt) && !key->expired &&
-          !key->revoked && !key->disabled && !key->invalid)
+          !key->revoked && !key->disabled && !key->invalid &&
+          (!own || can_decrypt(ctx, key)))
         return key;
       gpgme_key_unref(key);
     }
     return nullptr;
   }
-  gpgme_key_t found = nullptr;
+  std::vector<gpgme_key_t> fit;
   gpgme_key_t key = nullptr;
   gpgme_error_t error = gpgme_op_keylist_start(ctx, address.c_str(), secret);
   while (!error && !(error = gpgme_op_keylist_next(ctx, &key))) {
@@ -257,14 +282,20 @@ gpgme_key_t usable_key(gpgme_ctx_t ctx, const std::string &address, bool secret,
           !uid->revoked)
         names = true;
     const bool able = for_signing ? key->can_sign : key->can_encrypt;
-    if (!found && names && able && !key->expired && !key->revoked &&
-        !key->disabled && !key->invalid) {
-      found = key;
-    } else {
+    if (names && able && !key->expired && !key->revoked && !key->disabled &&
+        !key->invalid)
+      fit.push_back(key);
+    else
       gpgme_key_unref(key);
-    }
   }
   gpgme_op_keylist_end(ctx);
+  gpgme_key_t found = nullptr;
+  if (!for_signing && !secret)
+    for (gpgme_key_t k : fit)
+      if (!found && can_decrypt(ctx, k)) found = k;
+  if (!found && !own && !fit.empty()) found = fit.front();
+  for (gpgme_key_t k : fit)
+    if (k != found) gpgme_key_unref(k);
   return found;
 }
 
@@ -305,10 +336,12 @@ extern "C" int gd_pgp_protect(const char *data, int len, int mode,
       const std::string address = list.substr(at, end - at);
       at = end + 1;
       if (address.empty()) continue;
-      gpgme_key_t key = usable_key(c.ctx, address, false, false);
+      gpgme_key_t key = usable_key(c.ctx, address, false, false, mode & 8);
       if (!key) {
         release();
-        return put("No usable key for " + address + ": not sent in clear",
+        return put(mode & 8 ? "No key of " + address +
+                                  " with its secret part in the keyring: not written"
+                            : "No usable key for " + address + ": not sent in clear",
                    status, cap);
       }
       keys.push_back(key);

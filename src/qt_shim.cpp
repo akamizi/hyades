@@ -4789,7 +4789,7 @@ class Interface {
     char micalg[64], status[512];
     const QByteArray self = selfAddress().toUtf8();
     const int length =
-        gd_pgp_protect(text.constData(), text.size(), 2, self.constData(), "",
+        gd_pgp_protect(text.constData(), text.size(), 2 | 8, self.constData(), "",
                        &output, &size, micalg, sizeof micalg, status,
                        sizeof status);
     if (!output) {

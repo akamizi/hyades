@@ -36,8 +36,9 @@ int gd_pgp_verify_clear(const char *data, int len, char *status, int cap);
 /* *plain is for gd_pgp_free, and null when decryption failed. */
 int gd_pgp_decrypt(const char *data, int len, char **plain, int *plain_len,
                    char *status, int cap);
-/* mode: 1 sign (detached), 2 encrypt, 3 both. recipients: one address per
-   line. *output is for gd_pgp_free, null on failure, with status saying why. */
+/* mode: 1 sign (detached), 2 encrypt, 3 both; 8 added: only keys whose secret
+   part is in the keyring, for what the user alone reads back. recipients: one
+   address per line. *output is for gd_pgp_free, null on failure, with status saying why. */
 int gd_pgp_protect(const char *data, int len, int mode, const char *recipients,
                    const char *signer, char **output, int *output_len,
                    char *micalg, int micalg_cap, char *status, int cap);
