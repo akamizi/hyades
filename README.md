@@ -51,10 +51,10 @@ Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes wit
 `third_party`. With these installed, `make` builds `bin/grumpydove`,
 which runs from where it is.
 
-At run time it also wants `gnupg` (required), and, if you want them,
-`pinentry-qt`, `gpgsm` (S/MIME), `bogofilter` (junk mail and filters), a Hunspell
-dictionary and, on Wayland, `qt6-wayland` (`qt6-qtwayland` on Fedora);
-the packages pull them in.
+At run time it also wants `gnupg` and `bogofilter` (junk mail and
+filters), both required, and, if you want them, `pinentry-qt`, `gpgsm`
+(S/MIME), a Hunspell dictionary and, on Wayland, `qt6-wayland`
+(`qt6-qtwayland` on Fedora); the packages pull them in.
 
 `make deb` and `make rpm` install the packages above by themselves with
 `apt` or `dnf`, asking for your password through `sudo`.

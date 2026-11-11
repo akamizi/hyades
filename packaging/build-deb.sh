@@ -60,8 +60,8 @@ Version: $version
 Architecture: $arch
 Maintainer: Uriel Fanelli <uriel@keinpfusch.net>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: $shlibs, qt6-qpa-plugins, gnupg, ca-certificates
-Recommends: pinentry-qt, qt6-wayland, hunspell-en-us | hunspell-dictionary, gpgsm, bogofilter
+Depends: $shlibs, qt6-qpa-plugins, gnupg, ca-certificates, bogofilter
+Recommends: pinentry-qt, qt6-wayland, hunspell-en-us | hunspell-dictionary, gpgsm
 Section: mail
 Priority: optional
 Homepage: https://git.keinpfusch.net/loweel/grumpydove
