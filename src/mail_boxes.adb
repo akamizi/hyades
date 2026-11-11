@@ -99,6 +99,47 @@ package body Mail_Boxes is
       end;
    end Read_File;
 
+   --  A message's header, up to the empty line that ends it, read Head_Size
+   --  at a time: a mailing list's runs past 16 KB with its Received, DKIM and
+   --  ARC lines, From and Date coming last. At most Head_Most.
+   Head_Most : constant := 1024 * 1024;
+
+   function Read_Head (Path : String) return String is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Path, Binary);
+   begin
+      if Fd = Invalid_FD then
+         Report ("cannot read " & Path);
+         return "";
+      end if;
+      declare
+         Size : constant Natural :=
+           Natural (Long_Long_Integer'Min
+             (Long_Long_Integer (File_Length (Fd)), Head_Most));
+         Data : String (1 .. Size);
+         Got  : Natural := 0;
+         N    : Integer;
+      begin
+         while Got < Size loop
+            N := Read (Fd, Data (Got + 1)'Address, Natural'Min (Head_Size, Size - Got));
+            exit when N <= 0;
+            declare
+               --  From a little before what is new: the empty line may straddle.
+               From : constant Positive := Natural'Max (1, Got - 2);
+            begin
+               Got := Got + N;
+               exit when Ada.Strings.Fixed.Index
+                   (Data (From .. Got), [Character'Val (10), Character'Val (10)]) > 0
+                 or else Ada.Strings.Fixed.Index
+                   (Data (From .. Got),
+                    [Character'Val (10), Character'Val (13), Character'Val (10)]) > 0;
+            end;
+         end loop;
+         Close (Fd);
+         return Data (1 .. Got);
+      end;
+   end Read_Head;
+
    function Status_Of (File_Name : String; From_New : Boolean) return Character
    is
       use Ada.Strings.Fixed;
@@ -174,7 +215,7 @@ package body Mail_Boxes is
       use Ada.Strings.Fixed;
       use Mail_Header;
       use type Dirs.File_Size;
-      Raw      : constant String := Read_File (Path, Head_Size);
+      Raw      : constant String := Read_Head (Path);
       M        : Message;
       Text     : String (1 .. 40);
       Last     : Natural;
@@ -316,6 +357,11 @@ package body Mail_Boxes is
       M.Subject := To_Unbounded_String (Line (Stops (8) + 1 .. Stops (9) - 1));
       if Count = 9 then
          M.Junk := Integer'Value (Line (Stops (9) + 1 .. Line'Last));
+      end if;
+      --  Read again: a summary written when only 16 KB of the header were
+      --  read lacks the sender or the date of a long mailing-list header.
+      if Length (M.Who) = 0 or else Length (M.Date) = 0 then
+         return;
       end if;
       Map.Include (Line (Line'First .. Stops (1) - 1), M);
    exception
@@ -658,7 +704,7 @@ package body Mail_Boxes is
          use Mail_Header;
          M    : Message renames
            Boxes (Folder).Messages.Constant_Reference (Positive (Id));
-         Raw  : constant String := Read_File (To_String (M.Path), Head_Size);
+         Raw  : constant String := Read_Head (To_String (M.Path));
          From : constant String := Field (Raw, "from");
       begin
          return Put (Clean (Who (From)) & Tab & Clean (Address (From)), Buf, Cap);
@@ -679,7 +725,7 @@ package body Mail_Boxes is
          Key : constant String := C_String (Name);
          M   : Message renames
            Boxes (Folder).Messages.Constant_Reference (Positive (Id));
-         Raw : constant String := Read_File (To_String (M.Path), Head_Size);
+         Raw : constant String := Read_Head (To_String (M.Path));
       begin
          return Put (Decode_Words (Field (Raw, Key)), Buf, Cap);
       end;
