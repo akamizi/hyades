@@ -2401,8 +2401,9 @@ class Interface {
     a.incoming_security = incomingSecurity(protocol, in_security);
     readSmtp(smtp, a);
     if (!have) a.name = "Dominant";
+    bool stored = true;
     if (!sameAccount(a, before) && !(a.from == before.from && !have && mail.isEmpty()))
-      storeAccount(have ? 0 : -1, a);
+      stored = storeAccount(have ? 0 : -1, a);
 
     QSettings o("GrumpyDove", "GrumpyDove");
     const auto keep = [&o](const char *key, QCheckBox *box, bool &member) {
@@ -2565,6 +2566,11 @@ class Interface {
       entry.second.table->viewport()->update();
     }
     logf("options saved");
+    if (!stored) {  // the personality's reason stays on the status bar
+      logf("options saved, personality not: %s", qPrintable(not_stored_));
+      say("Options saved; the personality not: " + not_stored_);
+      return;
+    }
     say("Options saved");
   }
 
@@ -4756,11 +4762,46 @@ class Interface {
             } else {
               logf("ERR accounts file: %s", why.constData());
               say("Cannot open the accounts file: " + QString::fromUtf8(why));
+              if (why.startsWith("Not decrypted, no secret key") && setAsideAccounts(why)) {
+                done(true);
+                return;
+              }
             }
             done(ok);
           },
           Qt::QueuedConnection);
     }).detach();
+  }
+
+  // An accounts file encrypted to a key whose secret part is not here can
+  // never be read: rather than leaving Options and Personalities shut, it is
+  // set aside, kept, if the user agrees, and the personalities start empty.
+  bool setAsideAccounts(const QByteArray &why) {
+    const int open = why.indexOf("(encrypted to ");
+    const QString keys = open < 0 ? QString()
+                                  : QString::fromUtf8(why.mid(open + 14)).section(')', 0, 0);
+    const QString kept = accountPath() + ".unreadable-" +
+                         QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+    const auto answer = QMessageBox::question(
+        &window_, "Accounts File",
+        QString("The accounts file cannot be decrypted: it was encrypted to %1, "
+                "whose secret part is not in your keyring.\n\n"
+                "Set it aside as %2 and enter the personalities again?")
+            .arg(keys.isEmpty() ? QString("a key") : "the key " + keys, kept));
+    if (answer != QMessageBox::Yes) return false;
+    if (!QFile::rename(accountPath(), kept)) {
+      logf("ERR accounts file: cannot rename it to %s", qPrintable(kept));
+      say("Cannot set the accounts file aside");
+      return false;
+    }
+    logf("accounts file set aside as %s: no secret key for %s", qPrintable(kept),
+         qPrintable(keys));
+    accounts_.clear();
+    books_.clear();
+    account_ready_ = true;
+    refreshPersonalities();
+    say("Accounts file set aside: enter the personalities in Tools > Personalities");
+    return true;
   }
 
   bool saveAccount() {
@@ -5182,21 +5223,29 @@ class Interface {
     return "";
   }
 
-  void storeAccount(int row, const Account &a) {
+  // False, with the reason in not_stored_ and on the status bar, if not kept.
+  bool storeAccount(int row, const Account &a) {
+    not_stored_.clear();
     if (a.name.isEmpty() || addressOf(a.from).indexOf('@') < 0 ||
         (isJmap(a) ? a.incoming.isEmpty() : a.host.isEmpty())) {
-      say("A personality needs a name, a From address and a server");
-      return;
+      not_stored_ = isJmap(a) ? "a personality needs a name, a From address and a server"
+                              : "a personality needs a name, a From address and an SMTP server";
+      say(not_stored_);
+      return false;
     }
     const QString clash = accountClash(row, a.name, addressOf(a.from));
     if (!clash.isEmpty()) {
+      not_stored_ = clash;
       say(clash);
-      return;
+      return false;
     }
     if (row >= 0) accounts_[row] = a;
     else accounts_ << a;
-    if (saveAccount()) say("Personality saved");
+    const bool saved = saveAccount();
+    if (saved) say("Personality saved");
+    else not_stored_ = "the accounts file was not written: see the log";
     refreshPersonalities();
+    return saved;
   }
 
   // As the New Account Wizard of Eudora 7's manual, pp. 116-120, but for its
@@ -7925,6 +7974,7 @@ class Interface {
   QAction *menu_in_ = nullptr;           // Mailbox > In
   QHash<int, QAction *> menu_boxes_;     // the Mailbox menu's other lines
   QHash<int, int> unread_;               // unread counts, until a change
+  QString not_stored_;                   // why storeAccount kept nothing
   QTimer *marks_timer_ = nullptr;
   QTreeWidget *people_list_ = nullptr;
   bool account_ready_ = false, unlocking_ = false;

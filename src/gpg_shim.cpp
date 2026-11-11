@@ -217,7 +217,11 @@ extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
     gpgme_decrypt_result_t result = gpgme_op_decrypt_result(c.ctx);
     for (gpgme_recipient_t r = result ? result->recipients : nullptr; r; r = r->next)
       if (r->keyid) to += std::string(to.empty() ? "" : ", ") + r->keyid;
-    return put("Not decrypted: " + message(error) +
+    // "no secret key" in English whatever GnuPG's language: the caller looks for it.
+    const bool no_key = gpgme_err_code(error) == GPG_ERR_NO_SECKEY;
+    return put(std::string(no_key ? "Not decrypted, no secret key: "
+                                  : "Not decrypted: ") +
+                   message(error) +
                    (to.empty() ? "" : " (encrypted to " + to + ")"),
                status, cap);
   }
