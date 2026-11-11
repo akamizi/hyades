@@ -2,3 +2,4 @@ obj/
 bin/
 gif/
 SPEC.md
+__pycache__/
