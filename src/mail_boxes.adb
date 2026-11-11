@@ -264,8 +264,10 @@ package body Mail_Boxes is
    ---------------
 
    Summary_Name : constant String := "/.grumpydove-summary";
-   Summary_Head : constant String := "grumpydove-summary 2";
-   Summary_Old  : constant String := "grumpydove-summary 1";  -- no junk score
+   --  3: every header read to its end. A summary of 1 or 2 was written
+   --  from the first 16 KB of each header, which may lack a long mailing
+   --  list header's From, Date or Subject: its mailbox is read again once.
+   Summary_Head : constant String := "grumpydove-summary 3";
    Tab          : constant Character := Character'Val (9);
 
    package Summary_Maps is new Ada.Containers.Indefinite_Hashed_Maps
@@ -358,11 +360,6 @@ package body Mail_Boxes is
       if Count = 9 then
          M.Junk := Integer'Value (Line (Stops (9) + 1 .. Line'Last));
       end if;
-      --  Read again: a summary written when only 16 KB of the header were
-      --  read lacks the sender or the date of a long mailing-list header.
-      if Length (M.Who) = 0 or else Length (M.Date) = 0 then
-         return;
-      end if;
       Map.Include (Line (Line'First .. Stops (1) - 1), M);
    exception
       when others =>
@@ -388,10 +385,9 @@ package body Mail_Boxes is
             while J <= Data'Last and then Data (J) /= LF loop
                J := J + 1;
             end loop;
-            if Lines = 0 and then Data (I .. J - 1) /= Summary_Head
-              and then Data (I .. J - 1) /= Summary_Old
-            then
-               Mail_Log.Write ("summary of " & Dir & " has an unknown format");
+            if Lines = 0 and then Data (I .. J - 1) /= Summary_Head then
+               Mail_Log.Write ("summary of " & Dir & " is of an older format: "
+                               & "its messages are read again");
                Map.Clear;
                exit;
             end if;
