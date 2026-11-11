@@ -18,6 +18,10 @@ package Mail_Junk is
    --  is no word list yet or bogofilter fails.
    function Score (From, Into : String; Cutoff : Positive) return Boolean;
 
+   --  What a message is known by while it moves: its Message-ID, or else a
+   --  digest of what follows its header. Mail_Filing learns by it too.
+   function Key_Of (Path : String) return String;
+
    --  One line per mailbox, tab-separated: S and a folder number, all its
    --  messages spam; H and a folder number, its messages read, or learnt as
    --  spam before, ham.

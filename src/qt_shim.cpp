@@ -84,7 +84,6 @@ struct Callbacks {
   gd_text_fn plain;
   gd_text_fn sheet;
   gd_compose_fn compose;
-  gd_filter_fn filter;
   gd_last_id_fn last_id;
   gd_find_start_fn find_start;
   gd_find_poll_fn find_poll;
@@ -826,6 +825,8 @@ extern "C" void gd_import_cancel(void);
 extern "C" int gd_junk_available(void);
 extern "C" void gd_junk_train(const char *config, int len);
 extern "C" int gd_junk_poll(char *buf, int cap, int *running);
+extern "C" void gd_filing_start(const char *config, int len);
+extern "C" int gd_filing_poll(char *buf, int cap, int *running);
 
 class Interface {
  public:
@@ -1687,7 +1688,6 @@ class Interface {
     QMenu *special = bar->addMenu("&Special");
     add(special, "&Filter Messages", Qt::CTRL | Qt::Key_J,
         [this] { filterSelected(); });
-    add(special, "Make &Filter...", {}, [this] { makeFilter(); });
     add(special, "&Add Sender's Key", {}, [this] { addSendersKey(false); });
     add(special, "&Look Up Sender's Key Online", {},
         [this] { addSendersKey(true); });
@@ -1707,7 +1707,18 @@ class Interface {
     add(tools, "&Personalities", {}, [this] { openAccount(); });
     add(tools, "&Options...", {}, [this] { openOptions(); });
     add(tools, "&Task Status", {}, [this] { openTasks(); });
-    add(tools, "&Filters", {}, [this] { openFilters(); });
+    QAction *active = tools->addMenu("&Filters")->addAction("&Active");
+    active->setCheckable(true);
+    active->setChecked(filing_on_);
+    active->setEnabled(gd_junk_available());
+    if (!gd_junk_available()) active->setToolTip("bogofilter is not installed");
+    QObject::connect(active, &QAction::toggled, &window_, [this](bool on) {
+      filing_on_ = on;
+      QSettings("GrumpyDove", "GrumpyDove").setValue("filing/on", on);
+      logf("filters by similarity: %s", on ? "on" : "off");
+      say(on ? "Filters on: new mail goes where messages like it are"
+             : "Filters off: new mail stays in In");
+    });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
     add(tools, "&Signature: Standard...", {},
         [this] { editSignature("standard"); });
@@ -1820,13 +1831,18 @@ class Interface {
     }
   }
 
-  // Every message of a mailbox through the filters, as Filter Messages does
+  // Every message of a mailbox filed by similarity, as Filter Messages does
   // for the ones selected. Its moves can be undone from Filter Report.
   void filterFolder(int folder) {
-    openMailbox(folder);
-    if (folderOf(view_) != folder) return;  // a folder with no messages of its own
-    view_->table->selectAll();
-    filterSelected();
+    long total = 0;
+    const int rows = cb_.open(folder, &total);
+    QList<QPair<int, int>> all;
+    for (int row = 0; row < rows; ++row) all << qMakePair(folder, cb_.id_of(folder, row));
+    if (all.isEmpty()) {
+      say("No messages in " + folders[folder].name);
+      return;
+    }
+    fileMail(all, true);
   }
 
   // A change to a mailbox on the server. It appears here when that is done;
@@ -1915,6 +1931,7 @@ class Interface {
     drag_select_ = o.value("box/dragselect", true).toBool();
     show_unsubscribed_ = o.value("box/unsubscribed", true).toBool();
     junk_on_ = o.value("junk/on", false).toBool();
+    filing_on_ = o.value("filing/on", true).toBool();
     junk_cutoff_ = qBound(1, o.value("junk/cutoff", 99).toInt(), 100);
     junk_book_ = o.value("junk/book", true).toBool();
     junk_add_ = o.value("junk/add", false).toBool();
@@ -4511,21 +4528,7 @@ class Interface {
     if (currentMessage(&folder, &id)) addKeyFrom(folder, id, online);
   }
 
-  // ------- Filters -------
-
-  struct FilterRule {
-    QString name;
-    int field1 = 3, match1 = 0;
-    QString needle1;
-    int join = 0;
-    int field2 = 3, match2 = 0;
-    QString needle2;
-    QString destination;
-    bool read = false;
-    int priority = 0;
-    int label = -1;
-    bool skip = false;
-  };
+  // ------- Filters: filing by similarity (Mail_Filing), not rules -------
 
   struct Report {
     QString subject, from, to;
@@ -4533,115 +4536,173 @@ class Interface {
     bool undone;
   };
 
-  static QString clean(QString s) {
-    return s.replace('\t', ' ').replace('\n', ' ');
-  }
+  bool filingActive() const { return filing_on_ && gd_junk_available(); }
 
-  QString filtersPath() const { return dataPath("filters"); }
-
-  void loadFilters() {
-    filters_.clear();
-    for (const QString &line : fileText(filtersPath()).split('\n')) {
-      const QStringList c = line.split('\t');
-      if (c.size() != 13) continue;
-      FilterRule r;
-      r.name = c[0];
-      r.field1 = c[1].toInt();
-      r.match1 = c[2].toInt();
-      r.needle1 = c[3];
-      r.join = c[4].toInt();
-      r.field2 = c[5].toInt();
-      r.match2 = c[6].toInt();
-      r.needle2 = c[7];
-      r.destination = c[8];
-      r.read = c[9] == "1";
-      r.priority = c[10].toInt();
-      r.label = c[11].toInt();
-      r.skip = c[12] == "1";
-      filters_ << r;
+  // The mailboxes an account's mail may be filed into: its subscribed ones,
+  // nothing inside an unsubscribed folder, and not In, Out, Sent, Drafts,
+  // Junk and Trash, whose messages are not there for what they are about.
+  // Account: its line in the tree.
+  QList<int> filingBoxes(int account) {
+    static const QStringList special{
+        "in", "inbox", "out", "trash", "deleted items", "deleted messages",
+        "papierkorb", QString::fromUtf8("gelöscht"), "sent", "sent items",
+        "sent messages", "gesendet", "posta inviata", "drafts",
+        QString::fromUtf8("entwürfe"), "bozze", "junk", "spam", "spamverdacht",
+        "junk email", "junk e-mail", "junk mail"};
+    QList<int> boxes;
+    const int at = shown.indexOf(account);
+    if (at < 0) return boxes;
+    int hiding = -1;  // the depth of an unsubscribed folder, all it holds left out
+    for (int k = at + 1; k < shown.size() && folders[shown[k]].depth > 0; ++k) {
+      const int i = shown[k];
+      if (hiding >= 0 && folders[i].depth > hiding) continue;
+      hiding = -1;
+      const QString name = folders[i].name;
+      if (name.endsWith(" (unsubscribed)")) {
+        hiding = folders[i].depth;
+        continue;
+      }
+      if (cb_.has_box(i) && !special.contains(name.toLower())) boxes << i;
     }
+    return boxes;
   }
 
-  void saveFilters() {
-    QString text;
-    for (const FilterRule &r : filters_)
-      text += QStringList{clean(r.name), QString::number(r.field1),
-                          QString::number(r.match1), clean(r.needle1),
-                          QString::number(r.join), QString::number(r.field2),
-                          QString::number(r.match2), clean(r.needle2),
-                          clean(r.destination), r.read ? "1" : "0",
-                          QString::number(r.priority), QString::number(r.label),
-                          r.skip ? "1" : "0"}
-                  .join('\t') +
-              '\n';
-    writeFile(filtersPath(), text);
+  // An account's In: a server's is its line in the tree, Local's is "In".
+  int inOf(int account) const {
+    if (cb_.has_box(account)) return account;
+    const int at = shown.indexOf(account);
+    for (int k = at + 1; at >= 0 && k < shown.size() && folders[shown[k]].depth > 0; ++k)
+      if (folders[shown[k]].depth == 1 && folders[shown[k]].name == "In") return shown[k];
+    return -1;
   }
 
-  QByteArray rulesText() {
-    QString text;
-    for (const FilterRule &r : filters_)
-      text += QStringList{QString::number(r.field1), QString::number(r.match1),
-                          clean(r.needle1), QString::number(r.join),
-                          QString::number(r.field2), QString::number(r.match2),
-                          clean(r.needle2),
-                          QString::number(r.destination.isEmpty()
-                                              ? -1
-                                              : folderNamed(r.destination)),
-                          r.read ? "1" : "0", QString::number(r.priority),
-                          QString::number(r.label), r.skip ? "1" : "0"}
-                  .join('\t') +
-              '\n';
-    return text.toUtf8();
+  // One account's part of a request to Mail_Filing; messages, (folder, id),
+  // are filed once its word lists have learnt what is in its mailboxes.
+  QByteArray filingPart(int account, const QList<QPair<int, int>> &messages) {
+    const QList<int> boxes = filingBoxes(account);
+    if (boxes.isEmpty()) return {};
+    QByteArray c = "A\n";
+    for (int b : boxes) c += "F\t" + QByteArray::number(b) + '\n';
+    const int in = inOf(account);
+    if (in >= 0) c += "I\t" + QByteArray::number(in) + '\n';
+    for (const auto &m : messages) {
+      char where[4096];
+      const int n = cb_.path(m.first, m.second, where, sizeof where);
+      if (n <= 0 || n >= int(sizeof where)) continue;
+      c += "C\t" + QByteArray::number(m.first) + '\t' + QByteArray::number(m.second) +
+           '\t' + QByteArray(where, n) + '\n';
+    }
+    return c;
   }
 
-  void filterSelected() {
-    const QList<int> rows = selectedRows();
-    const int folder = folderOf(view_);
-    if (rows.isEmpty() || folder < 0) return;
-    loadFilters();
-    if (filters_.isEmpty()) {
-      say("No filters yet: Tools > Filters or Special > Make Filter");
+  // Every account's word lists brought up to date, then these messages filed
+  // into their own account's mailboxes. Asked: from a menu, so it says so.
+  void fileMail(const QList<QPair<int, int>> &messages, bool asked) {
+    if (!filingActive()) {
+      if (asked)
+        say(gd_junk_available() ? "Filters are off: Tools > Filters > Active"
+                                : "Filters need bogofilter: install the bogofilter package");
       return;
     }
-    const QByteArray rules = rulesText();
-    struct Pending {
-      int id, target;
-      QString subject;
-    };
-    QVector<Pending> moves;
-    int matched = 0;
-    for (int row : rows) {
-      const int id = view_->model->id(row);
-      int destination = -1, read = 0, priority = 0, label = -1;
-      if (!cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
-                      &read, &priority, &label))
-        continue;
-      ++matched;
-      if (read) view_->model->setRead(row, true);
-      if (priority) view_->model->setPriority(row, priority);
-      if (label >= 0) view_->model->setLabel(row, label);
-      if (destination >= 0 && destination != folder)
-        moves << Pending{id, destination, view_->model->text(row, Subject)};
+    QByteArray config;
+    for (int i : shown) {
+      if (folders[i].depth != 0) continue;
+      QList<QPair<int, int>> mine;
+      for (const auto &m : messages)
+        if (accountOf(m.first) == i) mine << m;
+      config += filingPart(i, mine);
     }
+    if (config.isEmpty()) {
+      if (asked) say("No mailbox to file into yet");
+      return;
+    }
+    startFiling(config, asked);
+  }
+
+  void startFiling(const QByteArray &config, bool asked) {
+    if (filing_timer_ && filing_timer_->isActive()) {
+      filing_queue_ += config;  // after the run going on: one at a time
+      filing_queue_asked_ = filing_queue_asked_ || asked;
+      return;
+    }
+    if (!filing_timer_) {
+      filing_timer_ = new QTimer(&window_);
+      QObject::connect(filing_timer_, &QTimer::timeout, &window_,
+                       [this] { pollFiling(); });
+    }
+    filing_asked_ = asked;
+    filing_moved_ = 0;
+    filing_left_ = 0;
+    gd_filing_start(config.constData(), config.size());
+    filing_timer_->start(300);
+  }
+
+  void pollFiling() {
+    QByteArray buffer(64 * 1024, 0);
+    int running = 0;
+    const int got = gd_filing_poll(buffer.data(), buffer.size(), &running);
+    QSet<int> touched;
     long total = 0;
-    QSet<int> touched{folder};
-    for (const Pending &m : moves) {
-      cb_.open(m.target, &total);  // so that the move has an Id to undo with
-      if (cb_.move(folder, m.id, m.target)) {
-        if (filter_report_)
-          report_ << Report{m.subject, folders[folder].name, folders[m.target].name,
-                          folder, m.target, cb_.last_id(m.target), false};
-        touched << m.target;
+    for (const QByteArray &line : buffer.left(got).split('\n')) {
+      if (line.isEmpty()) continue;
+      const QList<QByteArray> cells = line.split('\t');
+      if (line[0] == '=' && cells.size() > 3) {
+        const int folder = cells[1].toInt(), id = cells[2].toInt(),
+                  target = cells[3].toInt();
+        if (target == folder || target < 0 || target >= folders.size() || folder < 0 ||
+            folder >= folders.size()) {
+          ++filing_left_;
+          continue;
+        }
+        cb_.open(folder, &total);
+        cb_.open(target, &total);  // so that the move has an Id to undo with
+        const QString subject = header(folder, id, "subject");
+        if (cb_.move(folder, id, target)) {
+          ++filing_moved_;
+          if (filter_report_)
+            report_ << Report{subject, folders[folder].name, folders[target].name,
+                              folder, target, cb_.last_id(target), false};
+          touched << folder << target;
+        }
+      } else if (line[0] == '?') {
+        ++filing_left_;
+      } else if (line[0] == '+' && cells.size() > 1) {
+        logf("filters: learnt %s messages", cells[1].constData());
+      } else if (line[0] == '!') {
+        logf("ERR filters: %s", line.constData() + 2);
       }
     }
     for (int f : touched) refresh(f);
-    logf("filters: %d of %d matched, %d moved", matched, int(rows.size()),
-         int(moves.size()));
-    say(QString("Filtered: %1 of %2 matched, %3 moved")
-            .arg(matched)
-            .arg(rows.size())
-            .arg(moves.size()));
-    refreshReport();
+    if (!touched.isEmpty()) refreshReport();
+    if (running) return;
+    filing_timer_->stop();
+    if (filing_moved_ + filing_left_ > 0) {
+      logf("filters: %d moved, %d left where they were", filing_moved_, filing_left_);
+      if (filing_asked_ || filing_moved_ > 0)
+        say(QString("Filtered by similarity: %1 of %2 moved")
+                .arg(filing_moved_)
+                .arg(filing_moved_ + filing_left_));
+    }
+    if (!filing_queue_.isEmpty()) {
+      const QByteArray next = filing_queue_;
+      const bool asked = filing_queue_asked_;
+      filing_queue_.clear();
+      filing_queue_asked_ = false;
+      startFiling(next, asked);
+    }
+  }
+
+  // Special > Filter Messages: the selected ones, where they are like.
+  void filterSelected() {
+    const QList<int> rows = selectedRows();
+    const int folder = folderOf(view_);
+    if (rows.isEmpty() || folder < 0) {
+      say("Select messages in a mailbox first");
+      return;
+    }
+    QList<QPair<int, int>> chosen;
+    for (int row : rows) chosen << qMakePair(folder, view_->model->id(row));
+    fileMail(chosen, true);
   }
 
   void refreshReport() {
@@ -5461,16 +5522,15 @@ class Interface {
     });
   }
 
-  // Filters on arrival, once for each message: only the ones just fetched.
-  // What stays unread and out of Junk and Trash is announced as new mail.
+  // Junk on arrival, once for each message: only the ones just fetched; the
+  // rest is filed by similarity once the check is over (filing_new_). What
+  // stays unread and out of Junk is announced as new mail.
   void deliverArrived() {
     const auto batch = arrived_;
     arrived_.clear();
     if (batch.isEmpty()) return;
-    loadFilters();
-    const QByteArray rules = rulesText();
     QSet<int> touched;
-    int moved = 0, fresh = 0, fresh_folder = -1, junked = 0;
+    int fresh = 0, fresh_folder = -1, junked = 0;
     long total = 0;
     QString who, about;
     QSet<QString> known;  // the address books' addresses, read at the first need
@@ -5487,7 +5547,6 @@ class Interface {
       touched << folder;  // absorbed here, so pollCheck's absorb finds nothing new
       const int id = cb_.id_named(folder, entry.file.constData(), entry.file.size());
       if (id < 0) continue;
-      bool counted = !entry.seen;
       // Junk first, as in Eudora: what goes to the junk mailbox is not filtered.
       if (junkActive()) {
         const int junk = junkFolder(folder);
@@ -5507,55 +5566,16 @@ class Interface {
           }
         }
       }
-      const QString from = header(folder, id, "from");
-      const QString subject = header(folder, id, "subject");
-      int destination = -1, read = 0, priority = 0, label = -1;
-      if (filters_.isEmpty() ||
-          !cb_.filter(folder, id, rules.constData(), rules.size(), &destination,
-                      &read, &priority, &label)) {
-        if (counted) {
-          ++fresh;
-          fresh_folder = folder;
-          who = from;
-          about = subject;
-        }
-        continue;
-      }
-      if (read) counted = false;
-      if (destination >= 0 && destination != folder &&
-          (folders[destination].name == "Junk" || folders[destination].name == "Trash"))
-        counted = false;
-      if (counted) {
+      filing_new_ << qMakePair(folder, id);
+      if (!entry.seen) {
         ++fresh;
         fresh_folder = folder;
-        who = from;
-        about = subject;
-      }
-      const int row = cb_.row_of(folder, id);
-      if (row >= 0) {
-        if (read) cb_.mark_read(folder, row, 1);
-        if (priority) cb_.priority(folder, row, priority);
-        if (label >= 0) cb_.label(folder, row, label);
-      }
-      touched << folder;
-      if (destination >= 0 && destination != folder) {
-        cb_.open(destination, &total);
-        if (cb_.move(folder, id, destination)) {
-          ++moved;
-          if (filter_report_)
-            report_ << Report{QString::fromUtf8(entry.file), folders[folder].name,
-                            folders[destination].name, folder, destination,
-                            cb_.last_id(destination), false};
-          touched << destination;
-        }
+        who = header(folder, id, "from");
+        about = header(folder, id, "subject");
       }
     }
     for (int f : touched) refresh(f);
     if (junked > 0) logf("junk on arrival: %d of %d new to junk", junked, int(batch.size()));
-    if (!filters_.isEmpty()) {
-      refreshReport();
-      logf("filters on arrival: %d new, %d moved", int(batch.size()), moved);
-    }
     if (fresh > 0) {
       if (notify_) notifyNew(fresh, who, about);
       if (open_new_ && fresh_folder >= 0) openMailbox(fresh_folder);
@@ -5629,6 +5649,8 @@ class Interface {
     server_op_ = false;
     deliverArrived();
     trainJunk();
+    fileMail(filing_new_, false);  // and the word lists learn what moved
+    filing_new_.clear();
     for (auto &entry : views_)
       if (cb_.absorb(entry.first) > 0) {
         refresh(entry.first);
@@ -6078,170 +6100,6 @@ class Interface {
     refreshReport();
   }
 
-  bool editFilter(FilterRule *r) {
-    QDialog dialog(&window_);
-    dialog.setWindowTitle("Filter");
-    auto *form = new QFormLayout(&dialog);
-    const QStringList fields = {"From", "To", "Cc", "Subject", "Body"};
-    const QStringList matches = {"contains", "does not contain", "starts with",
-                                 "ends with", "is"};
-    auto combo = [&dialog](const QStringList &items, int at) {
-      auto *box = new QComboBox(&dialog);
-      box->addItems(items);
-      box->setCurrentIndex(at);
-      return box;
-    };
-    auto *name = new QLineEdit(r->name, &dialog);
-    auto *field1 = combo(fields, r->field1);
-    auto *match1 = combo(matches, r->match1);
-    auto *needle1 = new QLineEdit(r->needle1, &dialog);
-    auto *join = combo({"(no second condition)", "and", "or"}, r->join);
-    auto *field2 = combo(fields, r->field2);
-    auto *match2 = combo(matches, r->match2);
-    auto *needle2 = new QLineEdit(r->needle2, &dialog);
-    QStringList places{"(stay)"};
-    for (const Folder &f : folders) places << f.name;
-    auto *destination = combo(places, 0);
-    if (!r->destination.isEmpty())
-      destination->setCurrentText(r->destination);
-    auto *read = new QCheckBox("Mark as read", &dialog);
-    read->setChecked(r->read);
-    auto *priority =
-        combo({"(keep)", "Highest", "High", "Normal", "Low", "Lowest"}, r->priority);
-    QStringList labels{"(keep)", "None"};
-    for (int i = 1; i <= 7; ++i) labels << QString("Label %1").arg(i);
-    auto *label = combo(labels, r->label + 1);
-    auto *skip = new QCheckBox("Skip the remaining rules", &dialog);
-    skip->setChecked(r->skip);
-    form->addRow("Name", name);
-    form->addRow("Field", field1);
-    form->addRow("Match", match1);
-    form->addRow("Text", needle1);
-    form->addRow("Then", join);
-    form->addRow("Field", field2);
-    form->addRow("Match", match2);
-    form->addRow("Text", needle2);
-    form->addRow("Transfer to", destination);
-    form->addRow("", read);
-    form->addRow("Priority", priority);
-    form->addRow("Label", label);
-    form->addRow("", skip);
-    auto *buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    form->addRow(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog,
-                     &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog,
-                     &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted) return false;
-    r->name = name->text();
-    r->field1 = field1->currentIndex();
-    r->match1 = match1->currentIndex();
-    r->needle1 = needle1->text();
-    r->join = join->currentIndex();
-    r->field2 = field2->currentIndex();
-    r->match2 = match2->currentIndex();
-    r->needle2 = needle2->text();
-    r->destination =
-        destination->currentIndex() == 0 ? "" : destination->currentText();
-    r->read = read->isChecked();
-    r->priority = priority->currentIndex();
-    r->label = label->currentIndex() - 1;
-    r->skip = skip->isChecked();
-    return true;
-  }
-
-  void refreshFilters() {
-    if (!filters_table_) return;
-    filters_table_->setRowCount(filters_.size());
-    for (int i = 0; i < filters_.size(); ++i) {
-      const FilterRule &r = filters_[i];
-      fill(filters_table_, i,
-           {r.name, r.needle1, r.destination.isEmpty() ? "(stay)" : r.destination,
-            r.skip ? "skip rest" : ""});
-    }
-  }
-
-  void changedFilters(int select) {
-    saveFilters();
-    refreshFilters();
-    if (filters_table_ && select >= 0 && select < filters_.size())
-      filters_table_->selectRow(select);
-  }
-
-  void openFilters() {
-    if (filters_sub_) {
-      mdi_.setActiveSubWindow(filters_sub_);
-      return;
-    }
-    loadFilters();
-    auto *page = new QWidget;
-    QVBoxLayout *outer = sheet(page);
-    QHBoxLayout *bar = commandBar(outer);
-    QObject::connect(barButton(bar, "New"), &QToolButton::clicked, &window_,
-                     [this] {
-      FilterRule r;
-      if (editFilter(&r)) {
-        filters_ << r;
-        logf("filters: added \"%s\"", qPrintable(r.name));
-        changedFilters(filters_.size() - 1);
-      }
-    });
-    QObject::connect(barButton(bar, "Edit"), &QToolButton::clicked, &window_,
-                     [this] {
-      const int row = filters_table_->currentRow();
-      if (row >= 0 && editFilter(&filters_[row])) changedFilters(row);
-    });
-    QObject::connect(barButton(bar, "Remove"), &QToolButton::clicked, &window_,
-                     [this] {
-      const int row = filters_table_->currentRow();
-      if (row < 0) return;
-      logf("filters: removed \"%s\"", qPrintable(filters_[row].name));
-      filters_.removeAt(row);
-      changedFilters(row);
-    });
-    auto shift = [this](int by) {
-      const int row = filters_table_->currentRow();
-      const int to = row + by;
-      if (row < 0 || to < 0 || to >= filters_.size()) return;
-      filters_.swapItemsAt(row, to);
-      changedFilters(to);
-    };
-    QObject::connect(barButton(bar, "Up"), &QToolButton::clicked, &window_,
-                     [shift] { shift(-1); });
-    QObject::connect(barButton(bar, "Down"), &QToolButton::clicked, &window_,
-                     [shift] { shift(1); });
-    bar->addStretch();
-    filters_table_ = table({"Name", "Text", "Transfer to", ""});
-    filters_table_->setColumnWidth(0, 200);
-    filters_table_->setColumnWidth(1, 240);
-    outer->addWidget(filters_table_);
-    filters_sub_ = child(page, "Filters", filters_table_);
-    QObject::connect(filters_sub_, &QObject::destroyed, &window_, [this] {
-      filters_sub_ = nullptr;
-      filters_table_ = nullptr;
-    });
-    refreshFilters();
-  }
-
-  void makeFilter() {
-    int folder = 0, id = 0;
-    if (!currentMessage(&folder, &id)) return;
-    char sender[2048];
-    const int n = cb_.sender(folder, id, sender, sizeof sender);
-    const QStringList who = QString::fromUtf8(sender, n).split('\t');
-    FilterRule r;
-    r.field1 = 0;
-    r.needle1 = who.size() == 2 ? who[1] : "";
-    r.name = "From " + r.needle1;
-    if (!editFilter(&r)) return;
-    loadFilters();
-    filters_ << r;
-    logf("filters: made \"%s\"", qPrintable(r.name));
-    saveFilters();
-    refreshFilters();
-    say("Filter added: Special > Filter Messages applies it");
-  }
 
   // In: the first account's INBOX, its line in the tree, or else Local's In.
   void openIn() {
@@ -7875,10 +7733,13 @@ class Interface {
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;
   QHash<QMdiSubWindow *, Composer> composers_;
-  QList<FilterRule> filters_;
   QList<Report> report_;
-  QMdiSubWindow *filters_sub_ = nullptr;
-  QTableWidget *filters_table_ = nullptr;
+  bool filing_on_ = true;               // Tools > Filters > Active
+  QTimer *filing_timer_ = nullptr;
+  QByteArray filing_queue_;             // the next request, while one runs
+  bool filing_asked_ = false, filing_queue_asked_ = false;
+  int filing_moved_ = 0, filing_left_ = 0;
+  QList<QPair<int, int>> filing_new_;   // arrivals of this check, to be filed
   QMdiSubWindow *report_sub_ = nullptr;
   struct Batch {
     int who;
@@ -8041,7 +7902,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                       gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
                       gd_text_fn sender, gd_text_fn key_of,
                       gd_header_fn header, gd_text_fn plain, gd_text_fn sheet,
-                      gd_compose_fn compose, gd_filter_fn filter,
+                      gd_compose_fn compose,
                       gd_last_id_fn last_id, gd_find_start_fn find_start,
                       gd_find_poll_fn find_poll, gd_find_cancel_fn find_cancel,
                       gd_id_named_fn id_named, gd_claim_fn claim,
@@ -8083,7 +7944,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
     Interface interface(
         Callbacks{open, cell, body, sort, mark_read, id_of, row_of, move,
                   commit, empty, priority, label, decrypt, sender, key_of,
-                  header, plain, sheet, compose, filter, last_id, find_start,
+                  header, plain, sheet, compose, last_id, find_start,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,

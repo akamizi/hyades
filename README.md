@@ -52,7 +52,7 @@ Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes wit
 which runs from where it is.
 
 At run time it also wants `gnupg` (required), and, if you want them,
-`pinentry-qt`, `gpgsm` (S/MIME), `bogofilter` (junk mail), a Hunspell
+`pinentry-qt`, `gpgsm` (S/MIME), `bogofilter` (junk mail and filters), a Hunspell
 dictionary and, on Wayland, `qt6-wayland` (`qt6-qtwayland` on Fedora);
 the packages pull them in.
 
@@ -139,6 +139,17 @@ the Junk column, and junk goes to the account's junk mailbox on the
 server. It learns from that mailbox and from the messages read in In, and
 from Message > Junk and Not Junk; its word list is in
 `~/.local/share/GrumpyDove/bogofilter`.
+
+Filters have no rules: they file by similarity, with bogofilter too
+(Tools > Filters > Active, on at first). Each subscribed mailbox of an
+account, but In, Out, Sent, Drafts, Junk and Trash, learns from the
+messages you keep in it, and new mail that arrives in the account's In
+goes to the one mailbox whose messages it is clearly like, on the same
+server; with too little learnt, or when unsure, it stays in In. Moving a
+message by hand teaches it, and Tools > Filter Report shows each move,
+with Undo. Special > Filter Messages, or the mailbox's context menu,
+files messages already there. The word lists are in
+`~/.local/share/GrumpyDove/filing`.
 
 The Address Book takes nicknames and groups, as Eudora's did: a nickname
 written in To, Cc or Bcc becomes its addresses when the message is

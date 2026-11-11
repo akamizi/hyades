@@ -5,6 +5,7 @@ with GNAT.Traceback.Symbolic;
 with Interfaces.C; use Interfaces.C;
 
 with Mail_Boxes;
+with Mail_Filing;
 with Mail_Find;
 with Mail_Folders;
 with Mail_Carddav;
@@ -54,7 +55,6 @@ begin
       Plain     => Mail_Boxes.Plain_Of'Access,
       Sheet     => Mail_Boxes.Sheet_Of'Access,
       Compose   => Mail_Boxes.Compose'Access,
-      Filter    => Mail_Boxes.Filter'Access,
       Last_Id   => Mail_Boxes.Last_Id'Access,
       Find_Start  => Mail_Find.Start'Access,
       Find_Poll   => Mail_Find.Poll'Access,
@@ -90,6 +90,7 @@ begin
    Mail_Imap.Cancel;
    Mail_Import.Cancel;
    Mail_Junk.Cancel;
+   Mail_Filing.Cancel;
    Mail_Carddav.Cancel;
    Mail_Find.Cancel;
    Mail_Send.Cancel;
@@ -101,6 +102,7 @@ exception
       Mail_Imap.Cancel;
       Mail_Import.Cancel;
       Mail_Junk.Cancel;
+      Mail_Filing.Cancel;
       Mail_Carddav.Cancel;
       Mail_Log.Write ("ERR " & Ada.Exceptions.Exception_Information (Error));
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);

@@ -22,9 +22,6 @@ typedef void (*gd_set_fn)(int folder, int row, int value);
 typedef int (*gd_text_fn)(int folder, int id, char *buf, int cap);
 typedef int (*gd_header_fn)(int folder, int id, const char *name, char *buf,
                             int cap);
-typedef int (*gd_filter_fn)(int folder, int id, const char *rules, int len,
-                            int *destination, int *read, int *priority,
-                            int *label);
 typedef int (*gd_last_id_fn)(int folder);
 typedef int (*gd_compose_fn)(int out_box, const char *sheet, int len,
                              const char *html, int html_len, int queue,
@@ -59,7 +56,7 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_set_fn priority, gd_set_fn label, gd_text_fn decrypt,
            gd_text_fn sender, gd_text_fn key_of, gd_header_fn header,
            gd_text_fn plain, gd_text_fn sheet, gd_compose_fn compose,
-           gd_filter_fn filter, gd_last_id_fn last_id,
+           gd_last_id_fn last_id,
            gd_find_start_fn find_start, gd_find_poll_fn find_poll,
            gd_find_cancel_fn find_cancel, gd_id_named_fn id_named,
            gd_claim_fn claim, gd_send_done_fn send_done,

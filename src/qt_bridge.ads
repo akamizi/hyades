@@ -43,11 +43,6 @@ package Qt_Bridge is
       Status  : System.Address; Cap : int) return int
    with Convention => C;
 
-   type Filter_Fn is access function
-     (Folder, Id : int; Rules : System.Address; Len : int;
-      Destination, Read, Priority, Label : out int) return int
-   with Convention => C;
-
    type Last_Id_Fn is access function (Folder : int) return int
    with Convention => C;
 
@@ -141,7 +136,6 @@ package Qt_Bridge is
       Plain     : Text_Fn;
       Sheet     : Text_Fn;
       Compose   : Compose_Fn;
-      Filter    : Filter_Fn;
       Last_Id   : Last_Id_Fn;
       Find_Start  : Find_Start_Fn;
       Find_Poll   : Find_Poll_Fn;
