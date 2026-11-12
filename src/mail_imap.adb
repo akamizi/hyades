@@ -607,6 +607,42 @@ package body Mail_Imap is
                   end if;
                   Ok := True;
                else
+                  --  Read or unread here goes first, under the UID it has
+                  --  until the move, which carries it: the copy that comes
+                  --  back is as the user left it, not new again. A refusal
+                  --  leaves the server's flag, as before.
+                  if Ada.Directories.Exists (Goal & "/cur") then
+                     declare
+                        use Ada.Directories;
+                        Head   : constant String :=
+                          Prefix_Of (Validity) & Stem & ":2,";
+                        Search : Search_Type;
+                        Item   : Directory_Entry_Type;
+                     begin
+                        Start_Search (Search, Goal & "/cur", Head & "*");
+                        if More_Entries (Search) then
+                           Get_Next_Entry (Search, Item);
+                           declare
+                              File : constant String := Simple_Name (Item);
+                           begin
+                              if C_Store
+                                   (S, Stem,
+                                    (if Ada.Strings.Fixed.Index
+                                          (File (File'First + Head'Length
+                                                 .. File'Last), "S") > 0
+                                     then 1 else 0),
+                                    Why'Address, Why_Size) = 0
+                              then
+                                 Channel.Put
+                                   ("!" & Tab & Clean (Name) & ": read or "
+                                    & "unread not sent before a move: "
+                                    & To_Ada (Why));
+                              end if;
+                           end;
+                        end if;
+                        End_Search (Search);
+                     end;
+                  end if;
                   Ok := C_Move (S, Stem, Box, Why'Address,
                                 Why_Size) /= 0;
                   --  Its copy here went with the goal if that is gone since.
@@ -663,6 +699,8 @@ package body Mail_Imap is
       Box     : chars_ptr := New_String (Name);
       Why     : aliased char_array (1 .. Why_Size) := [others => nul];
       V, Next : aliased unsigned := 0;
+      --  Copied unread: what the user is told is new. A message read, as
+      --  one this program moved and the server gives back, is not.
       Copied  : Natural := 0;
    begin
       if Dir = "" then
@@ -828,7 +866,11 @@ package body Mail_Imap is
                               Channel.Put ("!" & Tab & "cannot store a message"
                                            & " in " & Clean (Name));
                            else
-                              Copied := Copied + 1;
+                              if Ada.Strings.Fixed.Index
+                                   (List (Mid + 1 .. Stop - 1), "S") = 0
+                              then
+                                 Copied := Copied + 1;
+                              end if;
                               if Name = "INBOX" then
                                  Channel.Put
                                    ("~" & Tab & Persona & Tab & Prefix & Key

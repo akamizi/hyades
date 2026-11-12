@@ -160,9 +160,9 @@ package body Mail_Pending is
       if Uid /= "" and then In_Account (Path)
         and then Origin_Of (Account_Of (Path), Base_Of (File_Part (Path))) /= ""
       then
-         --  Its UID here is another mailbox's: the flag waits for the move,
-         --  and the copy that comes back brings the server's.
-         Mail_Log.Write ("pending: " & Path & " is still moving, flag not sent");
+         --  Its UID here is another mailbox's: the flag goes up with the
+         --  move, read from this file's name just before it.
+         Mail_Log.Write ("pending: " & Path & " is still moving, its flag goes with it");
       elsif Uid /= "" and then In_Account (Path) then
          Remove (Box, Uid & (if Seen then ".unseen" else ".seen"));
          Write (Box, Uid & (if Seen then ".seen" else ".unseen"), "");
