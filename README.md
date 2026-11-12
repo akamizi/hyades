@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta9.
+This is a beta: version 1.0.0-beta10.
 
 ## Getting a package
 
