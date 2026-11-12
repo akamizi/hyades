@@ -48,7 +48,7 @@ Packages, built and tried on a clean system of each:
 - Debian 13: `grumpydove_{v}_debian13_amd64.deb` (`sudo apt install ./grumpydove_{v}_debian13_amd64.deb`)
 - Ubuntu 24.04: `grumpydove_{v}_ubuntu24.04_amd64.deb`
 - Fedora {f}: `{r}` (`sudo dnf install ./{r}`)
-- `grumpydove-{v}-linux-x86_64.tar.gz`: the program alone, built on Debian 13; it needs Qt 6, libetpan, gpgme, libcurl, GnuTLS, libxml2, Hunspell and jansson installed (see README-binary.txt inside).
+- Any other Linux on x86_64 as new as Debian 12 (2023): `grumpydove-{v}-x86_64.AppImage`, with Qt and bogofilter inside; it needs GnuPG installed (`chmod +x grumpydove-{v}-x86_64.AppImage` and run it).
 
 `SHA256SUMS` lists the files' checksums. This is a beta: bug reports are welcome.
 """.format(v=version, r=rpm, f=rpm.split(".fc")[-1].split(".")[0])

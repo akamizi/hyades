@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~beta8
+VERSION := 1.0.0~beta9
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so
@@ -16,7 +16,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all run clean desktop deps deb rpm-deps rpm
+.PHONY: all run clean desktop deps deb rpm-deps rpm appimage
 
 all:
 	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -XQT_INCLUDE=/usr/include/$(MULTIARCH)/qt6
@@ -41,6 +41,13 @@ rpm-deps:
 rpm: rpm-deps
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-rpm.sh $(VERSION)
+
+# The AppImage, for any Linux as new as the Debian 12 it is built on.
+APPIMAGE_DEPS := bogofilter qt6-wayland qt6-base-dev-tools curl ca-certificates file
+appimage: deps
+	$(SUDO) apt-get install -y --no-install-recommends $(APPIMAGE_DEPS)
+	$(AS_USER) $(MAKE) all
+	$(AS_USER) sh packaging/build-appimage.sh $(VERSION)
 
 run: all
 	./bin/grumpydove

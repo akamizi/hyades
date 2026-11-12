@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
 # A tag v<version> builds the packages on a clean system of each release,
-# tries each on another clean one, and publishes them on Forgejo with the
+# and the AppImage on Debian 12, tries each on another clean one, and publishes them on Forgejo with the
 # text of changelog/v<version>.md. Nothing runs for a push without a tag.
 #
 # Drone needs either the secret forgejo_token, a Forgejo access token of
@@ -47,16 +47,6 @@ steps:
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make deb JOBS=4
       - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_debian13_amd64.deb
-      # The program alone, with what it needs beside it.
-      - N=grumpydove-$V-linux-x86_64 && D=/tmp/$N && mkdir -p $D/bin $D/icons $D/licenses
-      - install -m 755 bin/grumpydove $D/bin/ && strip --strip-unneeded $D/bin/grumpydove
-      - install -m 644 icons/*.bmp icons/grumpydove.png $D/icons/
-      - cp LICENSE.md README.md $D/
-      - cp icons/LICENSE $D/licenses/icons-LICENSE
-      - cp third_party/litehtml/LICENSE $D/licenses/litehtml-LICENSE
-      - cp third_party/litehtml/src/gumbo/LICENSE $D/licenses/gumbo-LICENSE
-      - sed "s/@VERSION@/$V/" tools/README-binary.txt > $D/README-binary.txt
-      - tar -C /tmp -czf /drone/src/dist/$N.tar.gz $N
 
   - name: ubuntu24.04
     image: ubuntu:24.04
@@ -77,6 +67,18 @@ steps:
       - dnf install -y -q make >/dev/null
       - make rpm JOBS=4
       - cp bin/grumpydove-*.x86_64.rpm /drone/src/dist/grumpydove-$V-1.fc$(rpm -E %fedora).x86_64.rpm
+
+  # The AppImage, on the oldest Debian it is for: it runs where the C
+  # library is as new as this one's, or newer.
+  - name: appimage
+    image: debian:12
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
+      - apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make appimage JOBS=4
+      - cp bin/grumpydove-*-x86_64.AppImage /drone/src/dist/
 
   # Each package installed on a clean system: no library missing, and the
   # program starts and keeps running.
@@ -101,6 +103,28 @@ steps:
     commands:
       - dnf install -y -q ./dist/grumpydove-*.x86_64.rpm >/dev/null
       - sh tools/try_installed.sh
+
+  # The AppImage on clean systems given only what any desktop has: OpenGL,
+  # fonts, X11, Wayland's client and GnuPG.
+  - name: try-appimage-ubuntu24.04
+    image: ubuntu:24.04
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
+      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
+
+  - name: try-appimage-fedora
+    image: fedora:latest
+    commands:
+      - dnf install -y -q mesa-libEGL libglvnd-opengl libglvnd-glx fontconfig freetype harfbuzz libSM libICE libwayland-client libX11 libX11-xcb libxcb gnupg2 >/dev/null
+      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
+
+  - name: try-appimage-arch
+    image: archlinux:latest
+    commands:
+      - pacman -Sy --noconfirm --needed libglvnd fontconfig freetype2 harfbuzz libsm libice wayland libx11 libxcb gnupg >/dev/null
+      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: publish
     image: python:3.12-alpine

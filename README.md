@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta8.
+This is a beta: version 1.0.0-beta9.
 
 ## Getting a package
 
@@ -25,9 +25,22 @@ sudo apt install ./grumpydove_*_debian13_amd64.deb    # or the ubuntu24.04 one
 sudo dnf install ./grumpydove-*.fc45.x86_64.rpm
 ```
 
-For another release, build the package on the machine that will use it,
-which takes a few minutes. A package fits the release it was built on, so
-build it on the same Debian, Ubuntu or Fedora where you will install it.
+On any other Linux for x86_64 as new as Debian 12 (2023), such as Arch,
+openSUSE or Linux Mint, take the AppImage from the same page: one file,
+with Qt and bogofilter inside, that runs without installing anything but
+GnuPG, which you already have for your keys:
+
+```sh
+chmod +x grumpydove-*-x86_64.AppImage
+./grumpydove-*-x86_64.AppImage
+```
+
+Your system's own bogofilter, if it has one, is preferred to the one
+inside, so the word lists keep their format.
+
+Otherwise build the package on the machine that will use it, which takes
+a few minutes. A package fits the release it was built on, so build it on
+the same Debian, Ubuntu or Fedora where you will install it.
 
 ## Building
 
@@ -86,6 +99,12 @@ sudo dnf install ./bin/grumpydove-*.rpm
 
 A package made once can be copied to other machines running the same
 release and installed there with the same last command.
+
+### The AppImage
+
+`make appimage`, on Debian 12, makes `bin/grumpydove-<version>-x86_64.AppImage`
+with linuxdeploy and appimagetool, which it downloads at fixed versions
+and checks. Built on a newer system, it runs only on systems as new.
 
 ### Void Linux
 
