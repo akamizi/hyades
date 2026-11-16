@@ -559,6 +559,10 @@ package body Mail_Boxes is
             Boxes (Folder) := B;
             Commit (Folder);
          end;
+      --  Held since a filing or a check without a window: what the server
+      --  renamed, removed or brought since is taken in before it is shown.
+      elsif Absorb (Folder) > 0 then
+         Commit (Folder);
       end if;
       Total_K := Boxes (Folder).Total;
       return int (Boxes (Folder).Order'Length);

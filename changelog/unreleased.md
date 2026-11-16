@@ -1,0 +1,1 @@
+- A mailbox read by a filing or by a check while no window showed it kept, when it was opened later, the messages the server had renamed or removed since: one filed into it and brought back by the server with its new UID was listed twice, and the old line could not be opened. Opening a mailbox already read takes in what changed in its folder first.
