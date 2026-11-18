@@ -121,7 +121,7 @@ enum ToolIcon {
   ToolTrash = 0, ToolIn = 1, ToolOut = 2, ToolCheck = 3, ToolNew = 4,
   ToolReply = 6, ToolReplyAll = 9, ToolForward = 10, ToolRedirect = 12,
   ToolPrevious = 16, ToolNext = 17, ToolAttach = 18, ToolBook = 20,
-  ToolPrint = 21, ToolHelp = 22, ToolFind = 60
+  ToolPrint = 21, ToolHelp = 22, ToolJunk = 55, ToolFind = 60
 };
 enum StatusIcon {
   StatusForwarded = 0, StatusReplied = 5, StatusRead = 6, StatusUnread = 7,
@@ -1765,7 +1765,7 @@ class Interface {
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove 1.0.0-beta10\n\nA mail client in the manner of Eudora "
+                         "GrumpyDove 1.0.0-beta11\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.\n\n"
                          "Author: Uriel Fanelli uriel@keinpfusch.net\n"
                          "https://git.keinpfusch.net/loweel/grumpydove.git");
@@ -1788,6 +1788,7 @@ class Interface {
     // The order of Eudora's own main toolbar.
     const QList<Tool> tools = {
         {ToolTrash, "Delete (Ctrl+D)", [this] { deleteSelected(); }},
+        {ToolJunk, "Junk (Ctrl+Shift+J)", [this] { junkSelected(true); }},
         {-1, "", {}},
         {ToolIn, "In (Ctrl+I)", [this] { openIn(); }},
         {ToolOut, "Out", [this] { openNamed("Out"); }},
