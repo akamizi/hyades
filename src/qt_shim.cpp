@@ -1341,8 +1341,17 @@ class Interface {
 
   // Special > Make Address Book Entry, as in Eudora: from Address Book
   // entries selected, a group of their nicknames; from messages, their
-  // senders, or every recipient of a message sent.
+  // senders, or every recipient of a message sent.  The server address
+  // books are in the accounts file: it is unlocked first, or only Local
+  // would be offered.
   void makeBookEntry() {
+    unlock([this](bool) {
+      if (unlocking_) return;
+      makeBookEntryNow();
+    });
+  }
+
+  void makeBookEntryNow() {
     loadBook();
     loadRemote();
     QStringList items;
@@ -6233,10 +6242,15 @@ class Interface {
     table->setDragDropMode(QAbstractItemView::DragOnly);
     table->setContextMenuPolicy(Qt::CustomContextMenu);
     QObject::connect(table, &QWidget::customContextMenuRequested, &window_,
-                     [this, table](const QPoint &at) {
+                     [this, table, folder](const QPoint &at) {
                        QMenu menu;
                        menu.addAction("Junk", [this] { junkSelected(true); });
                        menu.addAction("Not Junk", [this] { junkSelected(false); });
+                       // The sender into an address book; in Out and Sent
+                       // the sender is the owner, so not there.
+                       const QString box = folders[folder].name;
+                       if (box != "Out" && box != "Sent")
+                         menu.addAction("Add to Addressbook...", [this] { makeBookEntry(); });
                        menu.addSeparator();
                        menu.addAction("Delete", [this] { deleteSelected(); });
                        menu.exec(table->viewport()->mapToGlobal(at));
