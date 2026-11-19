@@ -53,7 +53,7 @@ mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/grumpydove"
 # The program looks for its icons in ../icons from its own directory.
 install -m 755 bin/grumpydove "$app/usr/bin/grumpydove"
 strip --strip-unneeded "$app/usr/bin/grumpydove"
-install -m 644 icons/*.bmp "$app/usr/icons/"
+install -m 644 icons/*.bmp icons/Gear.png "$app/usr/icons/"
 install -m 755 "$bogofilter" "$app/usr/bin/bogofilter"
 
 cat > "$work/grumpydove.desktop" <<EOF

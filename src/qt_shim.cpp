@@ -1839,6 +1839,16 @@ class Interface {
         run();
       });
     }
+    // At the right end, apart from Eudora's buttons: Options.
+    auto *push = new QWidget;
+    push->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    bar->addWidget(push);
+    QAction *gear = bar->addAction(
+        QIcon(QCoreApplication::applicationDirPath() + "/../icons/Gear.png"), "Options");
+    QObject::connect(gear, &QAction::triggered, &window_, [this] {
+      logf("toolbar: Options");
+      openOptions();
+    });
   }
 
   // Every message of a mailbox filed by similarity, as Filter Messages does

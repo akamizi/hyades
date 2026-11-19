@@ -18,7 +18,7 @@ mkdir -p "$home/bin" "$home/icons" "$doc" "$root/usr/bin" "$root/DEBIAN" \
 # The program looks for its icons in ../icons from its own directory.
 install -m 755 bin/grumpydove "$home/bin/grumpydove"
 strip --strip-unneeded "$home/bin/grumpydove"
-install -m 644 icons/*.bmp "$home/icons/"
+install -m 644 icons/*.bmp icons/Gear.png "$home/icons/"
 ln -s ../lib/grumpydove/bin/grumpydove "$root/usr/bin/grumpydove"
 install -m 644 icons/grumpydove.png "$root/usr/share/icons/hicolor/512x512/apps/"
 
