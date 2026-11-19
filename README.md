@@ -217,7 +217,7 @@ GrumpyDove is licensed under the EUPL 1.2 (`LICENSE.md`), except:
 
 - `icons/`, the classic bitmaps from the released Eudora sources:
   BSD 3-Clause, © Computer History Museum (`icons/LICENSE`);
-- `icons/Gear.png`, the Options button: from a public icon collection on a
-  1990s CD-ROM, author and licence unknown;
+- `icons/Gear.png`, the Options button: from one of the 1990s newsstand CD-ROMs
+  full of free software for Linux and Windows, author and licence unknown;
 - `third_party/litehtml`: BSD 3-Clause, with gumbo under the Apache
   License 2.0 (their `LICENSE` files).
