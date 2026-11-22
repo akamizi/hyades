@@ -2,7 +2,8 @@
 #
 # A tag v<version> builds the packages on a clean system of each release,
 # and the AppImage on Debian 12, tries each on another clean one, and publishes them on Forgejo with the
-# text of changelog/v<version>.md. Nothing runs for a push without a tag.
+# text of changelog/v<version>.md. Nothing runs for a push without a tag;
+# a custom build may (see trigger).
 #
 # Drone needs either the secret forgejo_token, a Forgejo access token of
 # loweel that may write the repository (scope write:repository), or the
@@ -20,20 +21,45 @@ platform:
 node:
   builder: amd64-native
 
+# A custom build, started from Drone's page without a new tag, rebuilds a
+# release: the parameter TAG names it (TAG=v1.2.3), else the tag on the
+# commit chosen is taken; with neither, the packages are built and tried but
+# not published.
 trigger:
   event:
     - tag
+    - custom
   ref:
     - refs/tags/v*
+    - refs/heads/*
 
 steps:
+  # Which release this is, written for the steps after: .release-tag (empty
+  # when nothing is to be published) and .release-version, the Makefile's.
   # The tag, the Makefile's VERSION and the changelog say the same version.
   - name: check
-    image: alpine:3.20
+    image: alpine/git:latest
     commands:
-      - V=$${DRONE_TAG#v}
-      - grep -qx "VERSION := $(echo $V | tr - '~')" Makefile || { echo "Makefile VERSION is not $V"; exit 1; }
-      - test -f changelog/$DRONE_TAG.md || { echo "changelog/$DRONE_TAG.md is missing"; exit 1; }
+      - T=$${DRONE_TAG:-}
+      - |
+        if [ "$${DRONE_BUILD_EVENT}" = custom ]; then
+          git fetch -q --tags origin
+          T=$${TAG:-}
+          if [ -n "$${T}" ]; then git -c advice.detachedHead=false checkout -q "$${T}"
+          else T=$(git describe --tags --exact-match --match 'v*' HEAD 2>/dev/null || true); fi
+        fi
+      - printf '%s\n' "$${T}" > .release-tag
+      - sed -n 's/^VERSION := //p' Makefile | tr '~' - > .release-version
+      - test -s .release-version || { echo "no VERSION in the Makefile"; exit 1; }
+      - |
+        if [ -n "$${T}" ]; then
+          V=$${T#v}
+          grep -qx "VERSION := $(echo $${V} | tr - '~')" Makefile || { echo "Makefile VERSION is not $${V}"; exit 1; }
+          test -f changelog/$${T}.md || { echo "changelog/$${T}.md is missing"; exit 1; }
+          echo "release $${T}"
+        else
+          echo "no tag: the packages are built and tried, not published"
+        fi
       - mkdir -p dist
 
   # Each build in a copy of its own, so that obj/ and bin/ are not shared.
@@ -42,7 +68,7 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - V=$${DRONE_TAG#v}
+      - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make deb JOBS=4
@@ -53,7 +79,7 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - V=$${DRONE_TAG#v}
+      - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make deb JOBS=4
@@ -62,7 +88,7 @@ steps:
   - name: fedora
     image: fedora:latest
     commands:
-      - V=$${DRONE_TAG#v}
+      - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - dnf install -y -q make >/dev/null
       - make rpm JOBS=4
@@ -136,5 +162,7 @@ steps:
       FORGEJO_PASSWORD:
         from_secret: FORGEJO_PASSWORD
     commands:
+      - T=$(cat .release-tag)
+      - if [ -z "$${T}" ]; then echo "no tag: nothing published"; exit 0; fi
       - cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
-      - python3 -I tools/publish_release.py $DRONE_TAG dist
+      - python3 -I tools/publish_release.py "$${T}" dist
