@@ -163,6 +163,6 @@ steps:
         from_secret: FORGEJO_PASSWORD
     commands:
       - T=$(cat .release-tag)
-      - if [ -z "$${T}" ]; then echo "no tag: nothing published"; exit 0; fi
+      - if [ -z "$${T}" ]; then echo "no tag, nothing published"; exit 0; fi
       - cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
       - python3 -I tools/publish_release.py "$${T}" dist
