@@ -1804,7 +1804,7 @@ class Interface {
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove 1.0.0-beta11\n\nA mail client in the manner of Eudora "
+                         "GrumpyDove 1.0.0-beta12\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.\n\n"
                          "Author: Uriel Fanelli uriel@keinpfusch.net\n"
                          "https://git.keinpfusch.net/loweel/grumpydove.git");
