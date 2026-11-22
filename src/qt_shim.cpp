@@ -1114,6 +1114,36 @@ class Interface {
     return file.readAll();
   }
 
+  // Show Raw on a mailbox's right-click menu: the first message selected
+  // as it arrived, headers and body, as plain text in a window of its own,
+  // read-only; an encrypted message is shown as it arrived, never decrypted.
+  void showRaw() {
+    const QList<int> rows = selectedRows();
+    if (!view_ || rows.isEmpty()) {
+      say("Select a message in a mailbox first");
+      return;
+    }
+    const int folder = view_->model->folder();
+    const int id = view_->model->id(rows.first());
+    const QByteArray file = rawMessage(folder, id);
+    if (file.isEmpty()) {
+      say("This message cannot be read");
+      return;
+    }
+    auto *dialog = new QDialog(&window_);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    QString title = header(folder, id, "subject").simplified();
+    dialog->setWindowTitle("Raw: " + (title.isEmpty() ? QString("(no subject)") : title));
+    dialog->resize(760, 600);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *text = new QPlainTextEdit(QString::fromUtf8(file));
+    text->setReadOnly(true);
+    text->setLineWrapMode(QPlainTextEdit::NoWrap);
+    text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    layout->addWidget(text);
+    dialog->show();
+  }
+
   // File > Save As: the open message, or those selected in a mailbox, in a
   // file of the user's: as text, Date, From, To, Subject and what the
   // message window shows, or as it arrived, one as .eml, several as an mbox.
@@ -6261,6 +6291,7 @@ class Interface {
                        const QString box = folders[folder].name;
                        if (box != "Out" && box != "Sent")
                          menu.addAction("Add to Addressbook...", [this] { makeBookEntry(); });
+                       menu.addAction("Show Raw", [this] { showRaw(); });
                        menu.addSeparator();
                        menu.addAction("Delete", [this] { deleteSelected(); });
                        menu.exec(table->viewport()->mapToGlobal(at));
