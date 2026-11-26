@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta12.
+This is a beta: version 1.0.0-beta13.
 
 ## Getting a package
 
@@ -151,6 +151,11 @@ files, Maildirs and Eudora folders into new mailboxes under Local >
 Imported, and vCard files into the Address Book; the originals stay as
 they are.
 
+Local mail, the system's mailbox for you (`/var/mail/` and your user
+name, where programs on this machine deliver), comes into Local > In at
+each Check Mail, with or without a personality: it is locked as mail
+programs lock it, its messages placed in `~/Mail`, then emptied.
+
 A personality's incoming server is IMAP or JMAP (its Configuration, in
 Tools > Personalities). For JMAP the server is a host name, or the https
 address of the server's JMAP session, and mail goes out through that
@@ -171,7 +176,11 @@ always did. Each mailbox learns from the messages you keep in it: what
 they are about, who sends them, the words they use. Once a mailbox has
 learnt enough, new mail like its messages goes there by itself, as you
 would have moved it; so the program files more and more of your mail,
-imitating you. It acts only when it is sure: while it has learnt too
+imitating you. Enough is ten messages: a mailbox takes part once it holds
+at least ten of its own, and the account has at least ten elsewhere (in
+its other mailboxes, or read in In) to tell it what is not its own. Make a
+mailbox, move ten messages into it by hand, and from the next one on it
+fills itself. It acts only when it is sure: while it has learnt too
 little, or when a message is like two mailboxes or none, the message
 stays in In for you to file, and filing it teaches the program again.
 Moving a message it filed somewhere else corrects it too.

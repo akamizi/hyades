@@ -7,6 +7,7 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Unchecked_Deallocation;
+with Interfaces.C.Strings; use Interfaces.C.Strings;
 with GNAT.OS_Lib; use GNAT.OS_Lib;
 
 with Mail_Folders;
@@ -24,6 +25,10 @@ package body Mail_Import is
    protected Channel is
       procedure Open;
       procedure Close;
+      --  For the spool, in the interface's thread: only with no import
+      --  running nor any of its lines left unread; Release lets it go.
+      procedure Claim (Got : out Boolean);
+      procedure Release;
       procedure Put (Line : String);
       procedure Take (Cap : Natural; Text : out Unbounded_String;
                       Busy : out Boolean);
@@ -47,6 +52,21 @@ package body Mail_Import is
       begin
          Running := False;
       end Close;
+
+      procedure Claim (Got : out Boolean) is
+      begin
+         Got := not Running and then Length (Lines) = 0;
+         if Got then
+            Running := True;
+            Stopping := False;
+         end if;
+      end Claim;
+
+      procedure Release is
+      begin
+         Lines := Null_Unbounded_String;  -- its lines are in the log already
+         Running := False;
+      end Release;
 
       procedure Put (Line : String) is
       begin
@@ -823,6 +843,81 @@ package body Mail_Import is
          Channel.Close;
       end loop;
    end Worker;
+
+   ----------------------------------------------------------------- spool
+
+   function Spool_Lock (Spool : chars_ptr; Dotlock : access int) return int
+   with Import, Convention => C, External_Name => "gd_spool_lock";
+   function Spool_Unlock (Spool : chars_ptr; Fd, Dotlock, Empty : int) return int
+   with Import, Convention => C, External_Name => "gd_spool_unlock";
+   function Spool_Size (Spool : chars_ptr) return Long_Long_Integer
+   with Import, Convention => C, External_Name => "gd_spool_size";
+   function Sync_Under (Dir : chars_ptr) return int
+   with Import, Convention => C, External_Name => "gd_sync_under";
+
+   function Take_Spool (Spool : System.Address; Len : int) return int is
+      Path  : String (1 .. Natural (Len)) with Import, Address => Spool;
+      Box   : constant String := Mail_Folders.Root & "/Local/INBOX";
+      C_Path : chars_ptr := New_String (Path);
+      C_Box  : chars_ptr := New_String (Box);
+      Lock  : aliased int := 0;
+      Fd    : int := -1;
+      Done  : int;
+      Got   : Boolean;
+      Taken : int := 0;
+   begin
+      if Spool_Size (C_Path) <= 0 then  -- none, or empty: nothing to lock
+         Free (C_Path);
+         Free (C_Box);
+         return 0;
+      end if;
+      Channel.Claim (Got);
+      if not Got then  -- an import is running: next time
+         Free (C_Path);
+         Free (C_Box);
+         return -1;
+      end if;
+      Fd := Spool_Lock (C_Path, Lock'Access);
+      if Fd < 0 then
+         Mail_Log.Write ("spool: " & Path & " is locked, or cannot be opened");
+         Channel.Release;
+         Free (C_Path);
+         Free (C_Box);
+         return -1;
+      end if;
+      Count := 0;
+      Skipped := 0;
+      Make_Box (Box);
+      Read_Mbox (Path, Box, "In", Default_Seen => False);
+      --  Emptied only with every message placed, and on the disk.
+      if Skipped = 0 and then Sync_Under (C_Box) /= 0 then
+         Done := Spool_Unlock (C_Path, Fd, Lock, 1);
+         Fd := -1;
+         if Done = 0 then
+            Mail_Log.Write ("ERR spool: " & Path & " could not be emptied");
+         end if;
+         Taken := int (Count);
+         Mail_Log.Write ("spool: " & Trimmed (Count'Image) & " messages from " & Path);
+      else
+         Mail_Log.Write ("ERR spool: " & Trimmed (Skipped'Image)
+                         & " messages not placed; " & Path & " left as it was");
+         Done := Spool_Unlock (C_Path, Fd, Lock, 0);  -- let go, as it was
+         Fd := -1;
+         Taken := -1;
+      end if;
+      Channel.Release;
+      Free (C_Path);
+      Free (C_Box);
+      return Taken;
+   exception
+      when Error : others =>
+         Mail_Log.Write ("ERR spool: " & Ada.Exceptions.Exception_Message (Error));
+         if Fd >= 0 then
+            Done := Spool_Unlock (C_Path, Fd, Lock, 0);  -- left as it was
+         end if;
+         Channel.Release;
+         return -1;
+   end Take_Spool;
 
    procedure Start (Config : System.Address; Len : int) is
       C : String (1 .. Natural (Len)) with Import, Address => Config;

@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <pwd.h>
 #include <unistd.h>
 
 namespace {
@@ -121,7 +122,7 @@ enum ToolIcon {
   ToolTrash = 0, ToolIn = 1, ToolOut = 2, ToolCheck = 3, ToolNew = 4,
   ToolReply = 6, ToolReplyAll = 9, ToolForward = 10, ToolRedirect = 12,
   ToolPrevious = 16, ToolNext = 17, ToolAttach = 18, ToolBook = 20,
-  ToolPrint = 21, ToolHelp = 22, ToolJunk = 55, ToolFind = 60
+  ToolPrint = 21, ToolHelp = 22, ToolSend = 29, ToolJunk = 55, ToolFind = 60
 };
 enum StatusIcon {
   StatusForwarded = 0, StatusReplied = 5, StatusRead = 6, StatusUnread = 7,
@@ -822,6 +823,7 @@ extern "C" void gd_fetch_free(char *p);
 extern "C" void gd_import_start(const char *config, int len);
 extern "C" int gd_import_poll(char *buf, int cap, int *running);
 extern "C" void gd_import_cancel(void);
+extern "C" int gd_spool_take(const char *spool, int len);
 extern "C" int gd_junk_available(void);
 extern "C" void gd_junk_train(const char *config, int len);
 extern "C" int gd_junk_poll(char *buf, int cap, int *running);
@@ -1804,7 +1806,7 @@ class Interface {
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove 1.0.0-beta12\n\nA mail client in the manner of Eudora "
+                         "GrumpyDove 1.0.0-beta13\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.\n\n"
                          "Author: Uriel Fanelli uriel@keinpfusch.net\n"
                          "https://git.keinpfusch.net/loweel/grumpydove.git");
@@ -1824,20 +1826,18 @@ class Interface {
     auto later = [this](const char *what) {
       return [this, what] { notBuilt(what); };
     };
-    // The order of Eudora's own main toolbar.
+    // The order of Eudora's own main toolbar, in groups of 2, 4, 1, 3, 2, 5.
     const QList<Tool> tools = {
         {ToolTrash, "Delete (Ctrl+D)", [this] { deleteSelected(); }},
         {ToolJunk, "Junk (Ctrl+Shift+J)", [this] { junkSelected(true); }},
         {-1, "", {}},
         {ToolIn, "In (Ctrl+I)", [this] { openIn(); }},
         {ToolOut, "Out", [this] { openNamed("Out"); }},
-        {-1, "", {}},
-        {ToolCheck, "Check Mail (Ctrl+M)",
-         [this] {
-           checkMail();
-         }},
+        {ToolCheck, "Check Mail (Ctrl+M)", [this] { checkMail(); }},
+        {ToolSend, "Send Queued Messages (Ctrl+T)", [this] { sendQueued(); }},
         {-1, "", {}},
         {ToolNew, "New Message (Ctrl+N)", [this] { newMessage(); }},
+        {-1, "", {}},
         {ToolReply, "Reply (Ctrl+R)", [this] { reply(false); }},
         {ToolReplyAll, "Reply to All", [this] { reply(true); }},
         {ToolForward, "Forward", [this] { forward(); }},
@@ -1846,13 +1846,9 @@ class Interface {
         {ToolNext, "Next Message", [this] { step(1); }},
         {-1, "", {}},
         {ToolAttach, "Attach File (Ctrl+H)", [this] { attachFile(); }},
-        {-1, "", {}},
         {ToolFind, "Find (Ctrl+F)", [this] { findText(); }},
-        {-1, "", {}},
         {ToolBook, "Address Book (Ctrl+L)", [this] { openBook(); }},
-        {-1, "", {}},
         {ToolPrint, "Print (Ctrl+P)", [this] { printActive(); }},
-        {-1, "", {}},
         {ToolHelp, "Help (F1)", [this] { showCommands(); }},
     };
     for (const Tool &tool : tools) {
@@ -5529,7 +5525,31 @@ class Interface {
   }
 
   // Automatic: the timer's or a follow-up's, which never asks to go online.
+  // Local mail: the system's mailbox for this user, /var/mail/<user> unless
+  // Options say otherwise ("local/spool"), taken into Local's In.
+  QString localSpool() const {
+    const QString set = QSettings("GrumpyDove", "GrumpyDove").value("local/spool").toString();
+    if (!set.isEmpty()) return set;
+    const struct passwd *pw = getpwuid(getuid());
+    return pw ? QString("/var/mail/") + QString::fromLocal8Bit(pw->pw_name) : QString();
+  }
+
+  void takeLocalMail() {
+    const QString spool = localSpool();
+    if (spool.isEmpty()) return;
+    const QByteArray path = QFile::encodeName(spool);
+    const int got = gd_spool_take(path.constData(), path.size());
+    if (got <= 0) return;
+    logf("local mail: %d new from %s", got, path.constData());
+    rereadFolders(true);
+    for (auto &entry : views_)
+      if (cb_.absorb(entry.first) > 0) refresh(entry.first);
+    markLater();
+    say(QString("%1 new local messages in In").arg(got));
+  }
+
   void checkMail(const QList<int> &only = {}, bool automatic = false) {
+    takeLocalMail();  // no network, no personality needed
     if (!online("this mail check", !automatic)) return;
     if (check_timer_ && check_timer_->isActive()) {
       say("Already checking mail");

@@ -25,4 +25,12 @@ package Mail_Import is
    procedure Cancel
    with Export, Convention => C, External_Name => "gd_import_cancel";
 
+   --  Local mail: the spool, /var/mail/<user>, taken into Local's In as mail
+   --  programs take it: locked (a dot lock and fcntl, src/spool_lock.c),
+   --  read, placed, on the disk, then emptied. How many messages came: 0
+   --  for none, -1 for not now (locked, an import running, a message not
+   --  placed: the spool is then left as it was). In the caller's thread.
+   function Take_Spool (Spool : System.Address; Len : int) return int
+   with Export, Convention => C, External_Name => "gd_spool_take";
+
 end Mail_Import;
