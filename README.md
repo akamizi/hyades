@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta13.
+This is a beta: version 1.0.0-beta14.
 
 ## Getting a package
 
@@ -150,6 +150,10 @@ File > Import copies the mail of Thunderbird, found by itself, or of mbox
 files, Maildirs and Eudora folders into new mailboxes under Local >
 Imported, and vCard files into the Address Book; the originals stay as
 they are.
+
+The mailboxes open when you exit open again at the next start, each
+where it was and at its size, maximized if it was, the one on top on top;
+the main window too comes back where it was.
 
 Local mail, the system's mailbox for you (`/var/mail/` and your user
 name, where programs on this machine deliver), comes into Local > In at

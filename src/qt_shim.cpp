@@ -684,6 +684,88 @@ bool hasChildren(int i) {
          folders[shown[at + 1]].depth > folders[i].depth;
 }
 
+// A mailbox by its place in the tree, the names above it and its own, so
+// two of one name, an In in each account, are told apart.
+QString folderPath(int i) {
+  QStringList names{folders[i].name};
+  int depth = folders[i].depth;
+  for (int at = int(shown.indexOf(i)) - 1; at >= 0 && depth > 0; --at)
+    if (folders[shown[at]].depth < depth) {
+      depth = folders[shown[at]].depth;
+      names.prepend(folders[shown[at]].name);
+    }
+  return names.join('/');
+}
+
+// Where a window was, its place and size, and whether it filled the area.
+// Noted at each move, size or state change, written half a second after the
+// last (not at every step of a drag), and at once when the window closes or
+// hides. A mailbox's window (mdi) keeps key/geometry and key/maximized; the
+// main window keeps saveGeometry() in key.
+class PlaceMemory : public QObject {
+ public:
+  PlaceMemory(QWidget *window, const QString &key, bool mdi)
+      : QObject(window), window_(window), key_(key), mdi_(mdi) {
+    timer_.setSingleShot(true);
+    timer_.setInterval(500);
+    QObject::connect(&timer_, &QTimer::timeout, this, [this] { flush(); });
+    window->installEventFilter(this);
+  }
+  ~PlaceMemory() override { flush(); }
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    switch (event->type()) {
+      case QEvent::Move:
+      case QEvent::Resize:
+      case QEvent::WindowStateChange:
+        if (window_->isVisible() && !window_->isMinimized()) {
+          note();
+          timer_.start();
+        }
+        break;
+      case QEvent::Close:
+      case QEvent::Hide:
+        flush();
+        break;
+      default:
+        break;
+    }
+    return QObject::eventFilter(object, event);
+  }
+
+ private:
+  void note() {
+    if (mdi_) {
+      maximized_ = window_->isMaximized();
+      if (!maximized_) geometry_ = window_->geometry();
+    } else {
+      bytes_ = window_->saveGeometry();
+    }
+    dirty_ = true;
+  }
+  void flush() {
+    timer_.stop();
+    if (!dirty_) return;
+    dirty_ = false;
+    QSettings o("GrumpyDove", "GrumpyDove");
+    if (!mdi_) {
+      o.setValue(key_, bytes_);
+      return;
+    }
+    o.setValue(key_ + "/maximized", maximized_);
+    if (geometry_.isValid()) o.setValue(key_ + "/geometry", geometry_);
+  }
+
+  QWidget *window_;
+  QString key_;
+  bool mdi_;
+  QTimer timer_;
+  bool dirty_ = false, maximized_ = false;
+  QRect geometry_;
+  QByteArray bytes_;
+};
+
 QString menuLabel(QString name) { return name.replace('&', "&&"); }
 
 const char *const empty_signature = "Standard";
@@ -835,6 +917,8 @@ class Interface {
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
     window_.setWindowTitle("GrumpyDove");
     window_.resize(1100, 720);
+    window_.restoreGeometry(
+        QSettings("GrumpyDove", "GrumpyDove").value("main/geometry").toByteArray());
     window_.setCentralWidget(&mdi_);
     mdi_.setBackground(QColor(128, 128, 128));
     QObject::connect(&mdi_, &QMdiArea::subWindowActivated, &window_,
@@ -857,14 +941,20 @@ class Interface {
     buildToolBar();
     applyDisplay();
     close_guard_ = new CloseGuard(&window_);
-    close_guard_->allow = [this] { return mayQuit(); };
+    close_guard_->allow = [this] {
+      if (!mayQuit()) return false;
+      keepOpen();
+      return true;
+    };
     window_.installEventFilter(close_guard_);
     openIn();
+    reopen();
     auto_check_ = new QTimer(&window_);
     QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] { autoCheck(); });
     auto_check_->start(60 * 1000);
     window_.statusBar()->showMessage("For Help, press F1");
     window_.show();
+    new PlaceMemory(&window_, "main/geometry", false);
     if (view_) view_->table->setFocus();
   }
 
@@ -6186,6 +6276,29 @@ class Interface {
     openNamed("In");
   }
 
+  // The mailboxes open at exit, bottom to top, by their place in the tree,
+  // for the next start.
+  void keepOpen() {
+    QStringList open;
+    for (QMdiSubWindow *sub : mdi_.subWindowList(QMdiArea::StackingOrder))
+      for (const auto &entry : views_)
+        if (entry.second.sub == sub) open << folderPath(entry.first);
+    QSettings("GrumpyDove", "GrumpyDove").setValue("box/open", open);
+  }
+
+  // At start, the mailboxes open at the last exit, each where it was, the
+  // one on top last; a mailbox gone since is skipped.
+  void reopen() {
+    const QStringList open =
+        QSettings("GrumpyDove", "GrumpyDove").value("box/open").toStringList();
+    for (const QString &path : open)
+      for (int i : shown)
+        if (folderPath(i) == path) {
+          openMailbox(i);
+          break;
+        }
+  }
+
   void openNamed(const QString &name) {
     for (int i : shown)
       if (folders[i].name == name) {
@@ -6352,6 +6465,20 @@ class Interface {
     });
     sub->setWindowTitle(folders[folder].name);
     sub->resize(820, 520);
+    const QString memory =
+        "box/window/" + QString::fromLatin1(QUrl::toPercentEncoding(folderPath(folder)));
+    {
+      const QSettings o("GrumpyDove", "GrumpyDove");
+      QRect place = o.value(memory + "/geometry").toRect();
+      // Inside the area as it is now: the main window may have shrunk.
+      const QRect area = mdi_.viewport()->rect();
+      if (place.isValid() && window_.isVisible() && !area.isEmpty()) {
+        place.setSize(place.size().boundedTo(area.size()));
+        place.moveTo(qBound(area.left(), place.left(), area.right() - place.width() + 1),
+                     qBound(area.top(), place.top(), area.bottom() - place.height() + 1));
+      }
+      if (place.isValid()) sub->setGeometry(place);
+    }
     View &view = views_[folder];
     view = View{sub, table, model, counter, preview, read_timer};
     QObject::connect(table->selectionModel(), &QItemSelectionModel::selectionChanged,
@@ -6384,7 +6511,11 @@ class Interface {
     });
     applyMailbox(view);
     view_ = &view;
-    sub->show();
+    if (QSettings("GrumpyDove", "GrumpyDove").value(memory + "/maximized").toBool())
+      sub->showMaximized();
+    else
+      sub->show();
+    new PlaceMemory(sub, memory, true);
 
     if (rows > 0) {
       table->selectRow(rows - 1);
