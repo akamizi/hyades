@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc6.
+This is a release candidate: version 1.0.0-rc7.
 
 ## Getting a package
 
@@ -220,7 +220,7 @@ moves among them; onto the free part of the main window's area or onto
 the status bar, it becomes a window of its own. A group left with no
 tool goes. Closing a group hides all its tools; the Tools menu brings
 each back where it was. The groups are kept from one run to the next.
-The first arrangement is Eudora 7's: Mailboxes, Stationery, Signatures
+The first arrangement is Eudora 7's: Mailboxes, File Browser, Stationery, Signatures
 and Personalities docked on the left, Task Status and Task Errors docked
 at the bottom with their tabs on the left, the Address Book and Filter
 Report as tabs of one window inside the main one.
@@ -231,6 +231,15 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+The File Browser (Tools > File Browser, a tab beside Mailboxes) shows the
+files of your home folder: double-click a text file to open it in a text
+window, any other to open it with the desktop's program once you agree;
+right-click one to attach it to the message being written. File > New
+Text File and Open File make the same text windows, which File > Save
+writes back, asking before a window with changes closes. File > Print
+Setup chooses the printer and the page for Print and for Print One, which
+prints at once, without asking.
 
 Edit > Find > Find Messages looks through the mailboxes, a folder taking
 in every mailbox inside it, with one or two conditions on From, To, Cc,

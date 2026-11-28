@@ -1215,18 +1215,175 @@ class Interface {
     say(button->text() + (button->isChecked() ? ": on" : ": off"));
   }
 
-  void printActive() {
+  // Ask: the print dialog first; Print One goes straight to the printer of
+  // Print Setup, as Eudora's.
+  void printActive(bool ask = true) {
     QPlainTextEdit *text = activeText();
     QTextEdit *sheet = activeSheet();
+    if (const auto found = text_files_.find(mdi_.activeSubWindow()); found != text_files_.end())
+      text = found->edit;
     if (!text && !sheet) {
       say("Open a message to print it");
       return;
     }
-    QPrinter printer;
-    QPrintDialog dialog(&printer, &window_);
-    if (dialog.exec() != QDialog::Accepted) return;
-    if (text) text->print(&printer);
-    else sheet->print(&printer);
+    if (ask) {
+      QPrintDialog dialog(&printer_, &window_);
+      if (dialog.exec() != QDialog::Accepted) return;
+    }
+    if (text) text->print(&printer_);
+    else sheet->print(&printer_);
+    if (!ask) say("Printed on " + printer_.printerName());
+  }
+
+  // File > Save: a text file in front is written back; else the message
+  // being written is saved, as before.
+  void saveActive() {
+    const auto found = text_files_.find(mdi_.activeSubWindow());
+    if (found == text_files_.end()) {
+      submit(false);
+      return;
+    }
+    saveTextFile(mdi_.activeSubWindow());
+  }
+
+  // Eudora's text windows: File > New Text File and Open File, a plain text
+  // to write and save; the File Browser opens them too.
+  void openTextFile(const QString &path) {
+    for (auto it = text_files_.begin(); it != text_files_.end(); ++it)
+      if (!path.isEmpty() && it->path == path) {
+        mdi_.setActiveSubWindow(it.key());
+        return;
+      }
+    QString content;
+    if (!path.isEmpty()) {
+      QFile file(path);
+      if (file.size() > 8 * 1024 * 1024) {
+        say("Too big to open as text: " + path);
+        return;
+      }
+      if (!file.open(QIODevice::ReadOnly)) {
+        say("Cannot read " + path);
+        return;
+      }
+      content = QString::fromUtf8(file.readAll());
+    }
+    auto *edit = new QPlainTextEdit;
+    edit->setFont(sheetFont());
+    edit->setPlainText(content);
+    edit->document()->setModified(false);
+    QMdiSubWindow *sub = child(edit, path.isEmpty() ? QString("Untitled") : QFileInfo(path).fileName(), edit);
+    sub->resize(windowSize());
+    text_files_[sub] = TextFile{edit, path};
+    auto *guard = new CloseGuard(sub);
+    sub->installEventFilter(guard);
+    guard->allow = [this, sub] {
+      const auto found = text_files_.find(sub);
+      if (found == text_files_.end() || !found->edit->document()->isModified()) return true;
+      const auto answer = QMessageBox::question(
+          &window_, "Save", "Save the changes to " + sub->windowTitle() + "?",
+          QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+      if (answer == QMessageBox::Cancel) return false;
+      return answer == QMessageBox::Discard || saveTextFile(sub);
+    };
+    QObject::connect(edit->document(), &QTextDocument::modificationChanged, sub,
+                     [sub](bool changed) {
+      QString title = sub->windowTitle();
+      if (title.endsWith(" *")) title.chop(2);
+      sub->setWindowTitle(changed ? title + " *" : title);
+    });
+    QObject::connect(sub, &QObject::destroyed, &window_, [this, sub] { text_files_.remove(sub); });
+  }
+
+  bool saveTextFile(QMdiSubWindow *sub) {
+    auto found = text_files_.find(sub);
+    if (found == text_files_.end()) return false;
+    QString path = found->path;
+    if (path.isEmpty()) {
+      path = QFileDialog::getSaveFileName(&window_, "Save Text File");
+      if (path.isEmpty()) return false;
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) ||
+        file.write(found->edit->toPlainText().toUtf8()) < 0 || !file.commit()) {
+      say("Cannot write " + path);
+      return false;
+    }
+    found->path = path;
+    found->edit->document()->setModified(false);
+    sub->setWindowTitle(QFileInfo(path).fileName());
+    say("Saved " + path);
+    return true;
+  }
+
+  // Eudora's File Browser: the files of the home folder, in a Wazoo tab.
+  // Double-click a text file to open it in a text window, another to open it
+  // with the desktop's program once you agree; right-click to attach it to
+  // the message being written.
+  void buildFileBrowser() {
+    files_model_ = new QFileSystemModel(&window_);
+    files_model_->setRootPath(QDir::homePath());
+    files_model_->setFilter(QDir::AllDirs | QDir::Files | QDir::NoDotAndDotDot);
+    auto *tree = new QTreeView;
+    tree->setModel(files_model_);
+    tree->setRootIndex(files_model_->index(QDir::homePath()));
+    for (int column = 1; column < files_model_->columnCount(); ++column) tree->hideColumn(column);
+    tree->setHeaderHidden(true);
+    tree->setDragEnabled(true);
+    tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(tree, &QTreeView::activated, &window_, [this](const QModelIndex &index) {
+      if (files_model_->isDir(index)) return;
+      openBrowsedFile(files_model_->filePath(index));
+    });
+    QObject::connect(tree, &QWidget::customContextMenuRequested, &window_,
+                     [this, tree](const QPoint &at) {
+      const QModelIndex index = tree->indexAt(at);
+      if (!index.isValid() || files_model_->isDir(index)) return;
+      const QString path = files_model_->filePath(index);
+      QMenu menu;
+      QAction *open = menu.addAction("Open");
+      QAction *attach = menu.addAction("Attach to the Message Being Written");
+      attach->setEnabled(activeComposer() != nullptr || !composers_.isEmpty());
+      QAction *chosen = menu.exec(tree->viewport()->mapToGlobal(at));
+      if (chosen == open) openBrowsedFile(path);
+      else if (chosen == attach) attachPath(path);
+    });
+    wazoo_.add("files", "File Browser", tree, left_group_);
+  }
+
+  void openBrowsedFile(const QString &path) {
+    const QMimeType type = QMimeDatabase().mimeTypeForFile(path);
+    if (type.inherits("text/plain") && QFileInfo(path).size() <= 8 * 1024 * 1024) {
+      openTextFile(path);
+      return;
+    }
+    if (QMessageBox::question(&window_, "Open File",
+                              "Open this file with the desktop's program for " +
+                                  type.comment() + "?\n\n" + path) == QMessageBox::Yes)
+      QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+  }
+
+  // The file on the Attached line of the message being written (the one in
+  // front, else one of those open).
+  void attachPath(const QString &path) {
+    Composer *c = activeComposer();
+    if (!c && !composers_.isEmpty()) c = &composers_.begin().value();
+    if (!c) {
+      say("No message being written");
+      return;
+    }
+    QTextDocument *doc = c->text->document();
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+      if (block.text().trimmed().isEmpty()) break;
+      if (block.text().startsWith("Attached:", Qt::CaseInsensitive)) {
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::EndOfBlock);
+        const bool empty = block.text().trimmed().size() == 9;
+        cursor.insertText((empty ? "" : "; ") + path);
+        say("Attached " + QFileInfo(path).fileName());
+        return;
+      }
+    }
+    say("The sheet has no Attached line");
   }
 
   // A message's file as it arrived, or nothing if it cannot be read.
@@ -1724,12 +1881,22 @@ class Interface {
     offline_action_->setCheckable(true);
     offline_action_->setChecked(offline_);
     file->addSeparator();
-    add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { submit(false); });
+    add(file, "&New Text File", {}, [this] { openTextFile(QString()); });
+    add(file, "Op&en File...", {}, [this] {
+      const QString path = QFileDialog::getOpenFileName(&window_, "Open File");
+      if (!path.isEmpty()) openTextFile(path);
+    });
+    add(file, "&Save", Qt::CTRL | Qt::Key_S, [this] { saveActive(); });
     add(file, "Save &As...", {}, [this] { saveAs(); });
     add(file, "Save As S&tationery...", {}, [this] { saveStationery(); });
     add(file, "&Import...", {}, [this] { importDialog(); });
     add(file, "Open Attac&hment...", {}, [this] { openAttachmentOfCurrent(); });
+    add(file, "Print Set&up...", {}, [this] {
+      QPageSetupDialog setup(&printer_, &window_);
+      setup.exec();
+    });
     add(file, "&Print...", Qt::CTRL | Qt::Key_P, [this] { printActive(); });
+    add(file, "P&rint One", {}, [this] { printActive(false); });
     add(file, "Print Pre&view", {}, [this] { previewActive(); });
     file->addSeparator();
     add(file, "E&xit", Qt::CTRL | Qt::Key_Q, [this] { window_.close(); });
@@ -1929,6 +2096,7 @@ class Interface {
              : "Filters off: new mail stays in In");
     });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
+    add(tools, "File &Browser", {}, [this] { wazoo_.show("files"); });
     add(tools, "Statio&nery", {}, [this] { wazoo_.show("stationery"); });
     add(tools, "Si&gnatures", {}, [this] { wazoo_.show("signatures"); });
     add(tools, "&Signature: Standard...", {},
@@ -3124,6 +3292,7 @@ class Interface {
     // Report one MDI window the size of the area, hidden.
     left_group_ = wazoo_.addGroup(wazoo::Mode::Docked);
     wazoo_.add("mailboxes", "Mailboxes", tree, left_group_);
+    buildFileBrowser();
     buildStationery();  // as Eudora's left bar: Mailboxes, Stationery, Signatures, Personalities
     buildSignatures();
     buildPersonalities();
@@ -8980,6 +9149,13 @@ class Interface {
   QListWidget *sig_list_ = nullptr;   // the Signatures window
   QListWidget *stat_list_ = nullptr;  // the Stationery window
   QTextCharFormat painter_;           // Format Painter's styles
+  QPrinter printer_;                  // Print Setup's, for Print and Print One
+  QFileSystemModel *files_model_ = nullptr;  // the File Browser
+  struct TextFile {
+    QPlainTextEdit *edit;
+    QString path;  // empty: not saved yet
+  };
+  QHash<QMdiSubWindow *, TextFile> text_files_;
   bool painting_ = false;
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
   QAction *menu_in_ = nullptr;           // Mailbox > In
