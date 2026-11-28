@@ -444,8 +444,15 @@ class Edit : public QTextEdit {
 // The commands of Eudora's Edit > Text submenu and formatting toolbar.
 enum Command {
   Bold, Italic, Underline, Color, Typewriter, Left, Center, Right,
-  IndentIn, IndentOut, Bullets, Link, Rule, Clear
+  IndentIn, IndentOut, Bullets, Link, Rule, Clear,
+  Plain, Strikeout, QuoteIn, QuoteOut, LastColor, Margins
 };
+
+// The colour last chosen with Color, for Last Text Color.
+inline QColor &lastColor() {
+  static QColor last(Qt::red);
+  return last;
+}
 
 inline bool apply(Edit *e, Command what, QWidget *parent);
 
@@ -508,10 +515,48 @@ inline bool apply(Edit *e, Command what, QWidget *parent) {
                                                          : QColor(Qt::black),
           parent, "Color");
       if (!chosen.isValid()) break;
+      lastColor() = chosen;
       f.setForeground(chosen);
       e->mergeCurrentCharFormat(f);
       break;
     }
+    case LastColor:
+      f.setForeground(lastColor());
+      e->mergeCurrentCharFormat(f);
+      break;
+    case Strikeout:
+      f.setFontStrikeOut(!now.fontStrikeOut());
+      e->mergeCurrentCharFormat(f);
+      break;
+    case Plain: {
+      // The text's own styles go, its paragraphs stay as they are.
+      if (c.hasSelection()) {
+        c.setCharFormat(QTextCharFormat());
+        e->setTextCursor(c);
+      }
+      e->setCurrentCharFormat(QTextCharFormat());
+      break;
+    }
+    case QuoteIn:
+    case QuoteOut:
+      c.beginEditBlock();
+      for (const QTextBlock &b : touched(c)) {
+        QTextCursor one(b);
+        setDepth(one, qMax(0, depthOf(b) + (what == QuoteIn ? 1 : -1)));
+      }
+      c.endEditBlock();
+      break;
+    case Margins:
+      c.beginEditBlock();
+      for (const QTextBlock &b : touched(c)) {
+        QTextCursor one(b);
+        QTextBlockFormat bf = one.blockFormat();
+        bf.setIndent(0);
+        bf.setAlignment(Qt::AlignLeft);
+        one.setBlockFormat(bf);
+      }
+      c.endEditBlock();
+      break;
     case Typewriter: {
       const bool on = !now.fontFixedPitch();
       f.setFontFixedPitch(on);

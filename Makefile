@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~rc4
+VERSION := 1.0.0~rc5
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so
@@ -30,6 +30,10 @@ check:
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/wazoo_test.cpp \
 		-o obj/wazoo_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/wazoo_test
+	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
+		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/styled_test.cpp \
+		-o obj/styled_test -lQt6Widgets -lQt6Gui -lQt6Core
+	QT_QPA_PLATFORM=offscreen ./obj/styled_test
 
 # What building needs, on Debian.
 deps:

@@ -1745,6 +1745,7 @@ class Interface {
     add(special_paste, "&Without Formatting", Qt::CTRL | Qt::SHIFT | Qt::Key_V,
         [this] { pasteSpecial(true); });
     add(special_paste, "As &Styled Text (HTML)", {}, [this] { pasteSpecial(false); });
+    add(edit, "Cl&ear", {}, [this] { clearSelection(); });
     add(edit, "Select &All", Qt::CTRL | Qt::Key_A, [] { editCommand("selectAll"); });
     edit->addSeparator();
     QMenu *find = edit->addMenu("&Find");
@@ -1765,7 +1766,10 @@ class Interface {
     add(text_menu, "&Italic", {}, [this] { styleCommand(styled::Italic); });
     add(text_menu, "&Underline", Qt::CTRL | Qt::Key_U,
         [this] { styleCommand(styled::Underline); });
+    add(text_menu, "Stri&keout", {}, [this] { styleCommand(styled::Strikeout); });
+    add(text_menu, "&Plain", {}, [this] { styleCommand(styled::Plain); });
     add(text_menu, "&Color...", {}, [this] { styleCommand(styled::Color); });
+    add(text_menu, "Last Te&xt Color", {}, [this] { styleCommand(styled::LastColor); });
     add(text_menu, "&Typewriter", {}, [this] { styleCommand(styled::Typewriter); });
     text_menu->addSeparator();
     add(text_menu, "&Left", {}, [this] { styleCommand(styled::Left); });
@@ -1774,12 +1778,31 @@ class Interface {
     add(text_menu, "Indent I&n", {}, [this] { styleCommand(styled::IndentIn); });
     add(text_menu, "Indent &Out", {}, [this] { styleCommand(styled::IndentOut); });
     add(text_menu, "Bulleted Lis&t", {}, [this] { styleCommand(styled::Bullets); });
+    add(text_menu->addMenu("Mar&gins"), "&Normal", {}, [this] { styleCommand(styled::Margins); });
+    add(text_menu, "Add &Quote Level", {}, [this] { styleCommand(styled::QuoteIn); });
+    add(text_menu, "Remo&ve Quote Level", {}, [this] { styleCommand(styled::QuoteOut); });
     text_menu->addSeparator();
     add(text_menu, "Make &Hyperlink...", {}, [this] { styleCommand(styled::Link); });
     add(text_menu, "Horizontal Li&ne", {}, [this] { styleCommand(styled::Rule); });
     add(text_menu, "Cle&ar Formatting", {}, [this] { styleCommand(styled::Clear); });
+    add(text_menu, "For&mat Painter", {}, [this] { formatPainter(); });
+    QMenu *insert = edit->addMenu("I&nsert");
+    QMenu *emoticons = insert->addMenu("&Emoticon");
+    const QList<QPair<QString, QString>> faces = {
+        {QString::fromUtf8("\U0001F642"), "Smile"},      {QString::fromUtf8("\U0001F600"), "Grin"},
+        {QString::fromUtf8("\U0001F609"), "Wink"},       {QString::fromUtf8("\U0001F61B"), "Tongue"},
+        {QString::fromUtf8("\U0001F622"), "Sad"},        {QString::fromUtf8("\U0001F620"), "Angry"},
+        {QString::fromUtf8("\U0001F62E"), "Surprised"},  {QString::fromUtf8("\U0001F615"), "Confused"},
+        {QString::fromUtf8("\U0001F44D"), "Thumbs Up"},  {QString::fromUtf8("\u2764\uFE0F"), "Heart"},
+    };
+    for (const auto &face : faces) {
+      const QString glyph = face.first;
+      add(emoticons, glyph + "  " + face.second, {}, [this, glyph] { insertText(glyph); });
+    }
     recipientMenu(edit->addMenu("Insert &Recipient"),
                   [this](int i) { insertRecipient(i); });
+    add(edit, "Finish Address &Book Entry", Qt::CTRL | Qt::Key_Comma,
+        [this] { finishEntry(); });
     add(edit, "Check Spe&lling", Qt::CTRL | Qt::Key_6, [this] { checkSpelling(); });
     QMenu *sort = edit->addMenu("S&ort");
     const QList<QPair<QString, int>> sorts = {
@@ -8294,6 +8317,100 @@ class Interface {
     return c ? c->text : nullptr;
   }
 
+  // Edit > Text > Format Painter, as Eudora's: the first time it takes the
+  // styles where the cursor is, the second gives them to the text chosen.
+  void formatPainter() {
+    styled::Edit *e = activeStyled();
+    if (!e || e->inHeader(e->textCursor())) {
+      say("Format Painter works in the body of a message being written");
+      return;
+    }
+    QTextCursor c = e->textCursor();
+    if (!painting_ || !c.hasSelection()) {
+      painter_ = c.charFormat();
+      painting_ = true;
+      say("Styles taken: choose the text, then Format Painter again");
+      return;
+    }
+    c.setCharFormat(painter_);
+    e->setTextCursor(c);
+    painting_ = false;
+    say("Styles given");
+  }
+
+  // Edit > Clear: the text chosen goes, without passing by the clipboard.
+  void clearSelection() {
+    QWidget *w = QApplication::focusWidget();
+    if (auto *line = qobject_cast<QLineEdit *>(w)) {
+      line->del();
+    } else if (auto *text = qobject_cast<QTextEdit *>(w)) {
+      if (!text->isReadOnly()) text->textCursor().removeSelectedText();
+    } else if (auto *plain = qobject_cast<QPlainTextEdit *>(w)) {
+      if (!plain->isReadOnly()) plain->textCursor().removeSelectedText();
+    }
+  }
+
+  void insertText(const QString &text) {
+    QWidget *w = QApplication::focusWidget();
+    if (auto *line = qobject_cast<QLineEdit *>(w)) {
+      line->insert(text);
+      return;
+    }
+    styled::Edit *e = activeStyled();
+    if (!e) {
+      say("Insert works where text is written");
+      return;
+    }
+    e->textCursor().insertText(text);
+    e->setFocus();
+  }
+
+  // Edit > Finish Address Book Entry (Ctrl+,): on a To, Cc or Bcc line, the
+  // name begun before the cursor becomes the entry it is the start of, if
+  // only one; otherwise the candidates are told.
+  void finishEntry() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Finish Address Book Entry works in a message being written");
+      return;
+    }
+    QTextCursor cursor = c->text->textCursor();
+    const QString line = cursor.block().text();
+    const QString field = line.section(':', 0, 0).trimmed().toLower();
+    if (!c->text->inHeader(cursor) || (field != "to" && field != "cc" && field != "bcc")) {
+      say("Finish Address Book Entry works on a To, Cc or Bcc line");
+      return;
+    }
+    const int at = cursor.positionInBlock();
+    const int start = qMax(line.lastIndexOf(',', at - 1), line.indexOf(':')) + 1;
+    const QString begun = line.mid(start, at - start).trimmed();
+    if (begun.isEmpty()) return;
+    loadBook();
+    QList<int> found;
+    for (int i = 0; i < contacts_.size(); ++i) {
+      const Contact &k = contacts_[i];
+      if (k.nickname.startsWith(begun, Qt::CaseInsensitive) ||
+          k.name.startsWith(begun, Qt::CaseInsensitive) ||
+          k.address.startsWith(begun, Qt::CaseInsensitive))
+        found << i;
+    }
+    if (found.size() != 1) {
+      QStringList names;
+      for (int i : found.mid(0, 5)) names << entryText(contacts_[i]);
+      say(found.isEmpty() ? "No address book entry begins with " + begun
+                          : QString("%1 entries begin with %2: %3%4")
+                                .arg(found.size())
+                                .arg(begun, names.join(", "),
+                                     found.size() > 5 ? QString("...") : QString()));
+      return;
+    }
+    const int leading = line.mid(start, at - start).size() - line.mid(start, at - start).trimmed().size();
+    cursor.setPosition(cursor.block().position() + start + leading);
+    cursor.setPosition(cursor.block().position() + at, QTextCursor::KeepAnchor);
+    cursor.insertText(entryText(contacts_[found.first()]));
+    c->text->setTextCursor(cursor);
+  }
+
   void styleCommand(styled::Command command) {
     styled::Edit *e = activeStyled();
     if (!e) {
@@ -8718,6 +8835,8 @@ class Interface {
   QTreeWidget *mail_tree_ = nullptr;
   QListWidget *sig_list_ = nullptr;   // the Signatures window
   QListWidget *stat_list_ = nullptr;  // the Stationery window
+  QTextCharFormat painter_;           // Format Painter's styles
+  bool painting_ = false;
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
   QAction *menu_in_ = nullptr;           // Mailbox > In
   QHash<int, QAction *> menu_boxes_;     // the Mailbox menu's other lines

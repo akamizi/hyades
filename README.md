@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc4.
+This is a release candidate: version 1.0.0-rc5.
 
 ## Getting a package
 
@@ -263,6 +263,17 @@ styles goes as plain text, as always. A reply to a styled message quotes it
 as an excerpt with a bar, as Eudora did. Images never come in, neither
 pasted nor quoted, and none go out. The Alternate signature may have
 styles too.
+
+Edit > Text also has Eudora's Strikeout, Plain (the styles of the text
+chosen go), Last Text Color, Margins > Normal, Add and Remove Quote Level
+(the `>` of a quotation, one level at a time) and Format Painter: the
+first time it takes the styles where the cursor is, the second gives them
+to the text chosen. Edit > Insert > Emoticon puts in a face, as a Unicode
+character every program shows. Edit > Clear removes the text chosen
+without the clipboard. Edit > Finish Address Book Entry (Ctrl+,), on a
+To, Cc or Bcc line, completes the name begun there into its address book
+entry, or tells the entries it could be. Eudora's Insert Picture is not
+here: GrumpyDove sends no images.
 
 Signatures are as many as you like, each with its name, in the Signatures
 window (Tools > Signatures, a tab beside Mailboxes): double-click one to
