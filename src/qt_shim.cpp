@@ -798,13 +798,35 @@ void saveTheme(const QString &theme) {
                  qPrintable(settings.fileName()));
 }
 
+// Style sheets (.qss) laid over the style: any file under this folder,
+// in subfolders as the Themes > Style Sheets menu shows them.
+QString sheetsDir() {
+  return QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/themes";
+}
+
+// The sheet at this path under sheetsDir(), or none for an empty one.
+bool applySheet(const QString &relative) {
+  if (relative.isEmpty()) {
+    qApp->setStyleSheet(QString());
+    return true;
+  }
+  QFile file(sheetsDir() + "/" + relative);
+  if (!file.open(QIODevice::ReadOnly)) {
+    logf("ERR theme: cannot read the style sheet %s", qPrintable(file.fileName()));
+    return false;
+  }
+  qApp->setStyleSheet(QString::fromUtf8(file.readAll()));
+  return true;
+}
+
 void restoreTheme() {
-  const QString saved =
-      QSettings("GrumpyDove", "GrumpyDove").value("theme", "Windows").toString();
-  if (applyTheme(saved)) return;
-  logf("ERR theme: no style called %s, using Windows\n",
-               qPrintable(saved));
-  applyTheme("Windows");
+  const QSettings settings("GrumpyDove", "GrumpyDove");
+  const QString saved = settings.value("theme", "Windows").toString();
+  if (!applyTheme(saved)) {
+    logf("ERR theme: no style called %s, using Windows\n", qPrintable(saved));
+    applyTheme("Windows");
+  }
+  applySheet(settings.value("stylesheet").toString());
 }
 
 // Eudora's manual, p. 157: a summary dragged onto any mailbox of the tree.
@@ -2190,6 +2212,49 @@ class Interface {
         if (applyTheme(theme)) saveTheme(theme);
       });
     }
+    themes->addSeparator();
+    // Themes > Style Sheets: the .qss files under sheetsDir(), a submenu per
+    // subfolder; None takes the sheet away.
+    QMenu *sheets = themes->addMenu("&Style Sheets");
+    QObject::connect(sheets, &QMenu::aboutToShow, &window_, [sheets] {
+      sheets->clear();
+      const QString chosen =
+          QSettings("GrumpyDove", "GrumpyDove").value("stylesheet").toString();
+      auto *group = new QActionGroup(sheets);
+      const auto choice = [&](QMenu *in, const QString &label, const QString &relative) {
+        QAction *action = in->addAction(menuLabel(label));
+        action->setCheckable(true);
+        action->setChecked(relative == chosen);
+        group->addAction(action);
+        QObject::connect(action, &QAction::triggered, sheets, [relative] {
+          if (!applySheet(relative)) return;
+          QSettings("GrumpyDove", "GrumpyDove").setValue("stylesheet", relative);
+        });
+      };
+      choice(sheets, "None", QString());
+      const QDir root(sheetsDir());
+      QMap<QString, QMenu *> menus;  // a subfolder's path, and its menu
+      QDirIterator it(root.path(), {"*.qss"}, QDir::Files, QDirIterator::Subdirectories);
+      QStringList found;
+      while (it.hasNext()) found << root.relativeFilePath(it.next());
+      found.sort(Qt::CaseInsensitive);
+      if (found.isEmpty()) {
+        QAction *none = sheets->addAction("(no .qss files in " + sheetsDir() + ")");
+        none->setEnabled(false);
+      }
+      for (const QString &relative : found) {
+        QMenu *in = sheets;
+        QString path;
+        const QStringList parts = relative.split('/');
+        for (int i = 0; i + 1 < parts.size(); ++i) {
+          path += parts[i] + "/";
+          if (!menus.contains(path))
+            menus[path] = in->addMenu(menuLabel(QString(parts[i]).replace('_', ' ')));
+          in = menus[path];
+        }
+        choice(in, QFileInfo(relative).completeBaseName().replace('_', ' '), relative);
+      }
+    });
 
     QMenu *windows = bar->addMenu("&Window");
     add(windows, "&Cascade", {}, [this] { mdi_.cascadeSubWindows(); });

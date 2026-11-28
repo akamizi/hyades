@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc14.
+This is a release candidate: version 1.0.0-rc15.
 
 ## Getting a package
 
@@ -343,6 +343,12 @@ New, Edit (File > Save As Stationery keeps the changes, its name already
 there), Rename and Delete. Message > New Message With and Reply With list
 them too, and Tools > Options > Composing Mail may make one the default
 for every new message.
+
+The Themes menu chooses the Qt style (Windows, Fusion...). Themes > Style
+Sheets lays a Qt style sheet over it: any `.qss` file under
+`~/.local/share/GrumpyDove/themes/`, its subfolders as submenus; None
+takes it away. GrumpyDove ships none: collections of `.qss` files made
+for Qt or PyQt applications work as they are.
 
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
