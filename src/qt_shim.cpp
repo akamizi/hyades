@@ -969,6 +969,17 @@ class Interface {
                                    : "none");
                        for (auto &entry : views_)
                          if (entry.second.sub == active) view_ = &entry.second;
+                       // Each window's system menu has its own Close on
+                       // Ctrl+W, which makes Window > Close's Ctrl+W
+                       // ambiguous: then neither works. Theirs lose it.
+                       const QKeySequence ctrl_w(Qt::CTRL | Qt::Key_W);
+                       for (QMdiSubWindow *sub : mdi_.subWindowList()) {
+                         if (!sub->systemMenu()) continue;
+                         for (QAction *action : sub->systemMenu()->actions()) {
+                           QList<QKeySequence> keys = action->shortcuts();
+                           if (keys.removeAll(ctrl_w) > 0) action->setShortcuts(keys);
+                         }
+                       }
                      });
     step("main window");
     loadOptions();
