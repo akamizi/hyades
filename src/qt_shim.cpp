@@ -1343,8 +1343,32 @@ class Interface {
   // Double-click a text file to open it in a text window, another to open it
   // with the desktop's program once you agree; right-click to attach it to
   // the message being written.
+  // The File Browser's icons: one for folders, one for files, from the
+  // images built into Qt. Qt's own provider asks the icon theme for every
+  // entry, and each name is searched through every folder the themes list
+  // (thousands in ~/.icons, again and again for a name they lack): seconds
+  // at start. The theme is not asked at all.
+  static QIcon builtInIcon(const char *name) {
+    const QString base = QString(":/qt-project.org/styles/commonstyle/images/") + name;
+    QIcon icon;
+    for (const char *size : {"-16.png", "-32.png", "-128.png"}) icon.addFile(base + size);
+    return icon;
+  }
+  struct PlainFileIcons : QAbstractFileIconProvider {
+    QIcon dir_ = builtInIcon("dirclosed");
+    QIcon file_ = builtInIcon("file");
+    QIcon icon(IconType type) const override {
+      return type == File ? file_ : dir_;
+    }
+    QIcon icon(const QFileInfo &info) const override {
+      return info.isDir() ? dir_ : file_;
+    }
+  };
+
   void buildFileBrowser() {
     files_model_ = new QFileSystemModel(&window_);
+    static PlainFileIcons plain_icons;
+    files_model_->setIconProvider(&plain_icons);
     files_model_->setRootPath(QDir::homePath());
     files_model_->setFilter(QDir::AllDirs | QDir::Files | QDir::NoDotAndDotDot);
     auto *tree = new QTreeView;
