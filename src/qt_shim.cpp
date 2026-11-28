@@ -1873,6 +1873,8 @@ class Interface {
              : "Filters off: new mail stays in In");
     });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
+    add(tools, "S&tationery", {}, [this] { wazoo_.show("stationery"); });
+    add(tools, "Si&gnatures", {}, [this] { wazoo_.show("signatures"); });
     add(tools, "&Signature: Standard...", {},
         [this] { editSignature("standard"); });
     add(tools, "Signature: A&lternate...", {},
@@ -2280,7 +2282,7 @@ class Interface {
     stationery->addItems(QDir(dataPath("stationery")).entryList(QDir::Files, QDir::Name));
     if (!default_stationery_.isEmpty()) stationery->setCurrentText(default_stationery_);
     auto *default_sig = new QComboBox;
-    default_sig->addItems({"Standard", "Alternate", "None"});
+    default_sig->addItems(signatureNames() << "None");
     default_sig->setCurrentText(default_sig_);
     f->addRow("Default Stationery:", stationery);
     f->addRow("Default signature:", default_sig);
@@ -3066,6 +3068,8 @@ class Interface {
     // Report one MDI window the size of the area, hidden.
     left_group_ = wazoo_.addGroup(wazoo::Mode::Docked);
     wazoo_.add("mailboxes", "Mailboxes", tree, left_group_);
+    buildStationery();  // as Eudora's left bar: Mailboxes, Stationery, Signatures, Personalities
+    buildSignatures();
     buildPersonalities();
     wazoo_.show("personalities");
     wazoo_.show("mailboxes");  // last, so it is the tab in front
@@ -3073,6 +3077,119 @@ class Interface {
     // On Wayland a floating dock cannot be dragged back: the Tools menu docks it.
     wazoo_.dock_floating_on_show = QGuiApplication::platformName().startsWith("wayland");
     buildTools();
+  }
+
+  // Eudora's Signatures window: every signature; double-click to edit, and
+  // New, Rename, Delete from its menu (Standard and Alternate stay).
+  void buildSignatures() {
+    sig_list_ = new QListWidget;
+    sig_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    refreshSignatures();
+    QObject::connect(sig_list_, &QListWidget::itemActivated, &window_,
+                     [this](QListWidgetItem *item) { editSignature(item->text()); });
+    QObject::connect(sig_list_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) {
+      QListWidgetItem *item = sig_list_->itemAt(at);
+      const QString name = item ? item->text() : QString();
+      const bool own = item && name != "Standard" && name != "Alternate";
+      QMenu menu;
+      QAction *fresh = menu.addAction("New...");
+      QAction *edit = menu.addAction("Edit");
+      edit->setEnabled(item != nullptr);
+      QAction *rename = menu.addAction("Rename...");
+      rename->setEnabled(own);
+      QAction *remove = menu.addAction("Delete");
+      remove->setEnabled(own);
+      QAction *chosen = menu.exec(sig_list_->viewport()->mapToGlobal(at));
+      if (chosen == fresh) newSignature();
+      else if (chosen == edit) editSignature(name);
+      else if (chosen == rename) renameSignature(name);
+      else if (chosen == remove) deleteSignature(name);
+    });
+    auto *del = new QShortcut(Qt::Key_Delete, sig_list_);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_, [this] {
+      if (QListWidgetItem *item = sig_list_->currentItem()) deleteSignature(item->text());
+    });
+    wazoo_.add("signatures", "Signatures", sig_list_, left_group_);
+  }
+
+  // The list, and the choice of signature in the messages being written.
+  void refreshSignatures() {
+    const QStringList names = signatureNames();
+    if (sig_list_) {
+      const QString current = sig_list_->currentItem() ? sig_list_->currentItem()->text() : QString();
+      sig_list_->clear();
+      sig_list_->addItems(names);
+      const auto found = sig_list_->findItems(current, Qt::MatchExactly);
+      if (!found.isEmpty()) sig_list_->setCurrentItem(found.first());
+    }
+    QStringList items = names;
+    items.insert(1, "None");
+    for (Composer &c : composers_) {
+      const QString chosen = c.signature->currentText();
+      c.signature->clear();
+      c.signature->addItems(items);
+      c.signature->setCurrentText(items.contains(chosen) ? chosen : QString("None"));
+    }
+  }
+
+  void newSignature() {
+    bool ok = false;
+    const QString name =
+        QInputDialog::getText(&window_, "New Signature", "Name:", QLineEdit::Normal, {}, &ok)
+            .trimmed();
+    if (!ok) return;
+    if (const QString why = badSignatureName(name); !why.isEmpty()) {
+      say(why);
+      return;
+    }
+    QDir().mkpath(dataPath("signatures"));
+    writeFile(signaturePath(name), QString());
+    refreshSignatures();
+    editSignature(name);
+  }
+
+  void renameSignature(const QString &name) {
+    bool ok = false;
+    const QString to = QInputDialog::getText(&window_, "Rename Signature", "New name:",
+                                             QLineEdit::Normal, name, &ok)
+                           .trimmed();
+    if (!ok || to == name) return;
+    if (const QString why = badSignatureName(to); !why.isEmpty()) {
+      say(why);
+      return;
+    }
+    const QString from = signaturePath(name);
+    if (!QFile::rename(from, signaturePath(to))) {
+      say("Cannot rename " + name);
+      return;
+    }
+    if (QFile::exists(from + ".html")) QFile::rename(from + ".html", signaturePath(to) + ".html");
+    if (default_sig_ == name) {
+      default_sig_ = to;
+      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/signature", to);
+    }
+    for (Composer &c : composers_)
+      if (c.signature->currentText() == name) {
+        refreshSignatures();
+        c.signature->setCurrentText(to);
+      }
+    refreshSignatures();
+  }
+
+  void deleteSignature(const QString &name) {
+    if (name == "Standard" || name == "Alternate") return;
+    if (QMessageBox::question(&window_, "Delete Signature",
+                              "Delete the signature " + name + "?") != QMessageBox::Yes)
+      return;
+    QFile::remove(signaturePath(name));
+    QFile::remove(signaturePath(name) + ".html");
+    if (default_sig_ == name) {
+      default_sig_ = "Standard";
+      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/signature", default_sig_);
+    }
+    refreshSignatures();
   }
 
   // Task Status, Filter Report and Address Book: their pages are made once,
@@ -7008,8 +7125,9 @@ class Interface {
 
   // The Alternate signature may have styles, kept beside it as HTML.
   QString signatureHtml(const QString &choice) const {
-    return choice.toLower() == "alternate" ? fileText(dataPath("signature-alternate.html"))
-                                           : QString();
+    if (choice.isEmpty() || choice.toLower() == "none" || choice.toLower() == "standard")
+      return QString();
+    return fileText(signaturePath(choice) + ".html");
   }
 
   // "-- " and the signature at the end of a body: with its styles if the
@@ -7038,14 +7156,16 @@ class Interface {
     }
   }
 
-  // Tools > Signature: Alternate is written with styles, as Eudora's text
-  // files and signatures may be; Standard stays plain.
+  // Tools > Signature: Alternate and the named ones are written with
+  // styles, as Eudora's text files and signatures may be; Standard stays
+  // plain.
   void editSignature(const QString &name) {
     bool ok = false;
-    const QString path = dataPath("signature-" + name);
-    if (name == "alternate") {
+    const QString path = signaturePath(name);
+    if (name.toLower() != "standard") {
+      QDir().mkpath(dataPath("signatures"));
       QDialog dialog(&window_);
-      dialog.setWindowTitle("Signature: Alternate");
+      dialog.setWindowTitle("Signature: " + (name.toLower() == "alternate" ? QString("Alternate") : name));
       dialog.resize(600, 360);
       auto *layout = new QVBoxLayout(&dialog);
       auto *edit = new styled::Edit(false);
@@ -7089,6 +7209,7 @@ class Interface {
     QComboBox *signature;
     QComboBox *priority;
     QComboBox *encoding;
+    QString stationery = {};  // opened from the Stationery window, to be saved back
   };
 
   Composer *activeComposer() {
@@ -7720,9 +7841,36 @@ class Interface {
       if (auto *h = entry.text->document()->findChild<QSyntaxHighlighter *>()) h->rehighlight();
   }
 
-  QString signatureText(const QString &choice) const {
+  // Standard and Alternate where they always were; the others, named by
+  // the user as in Eudora's Signatures window, one file each in signatures/.
+  QString signaturePath(const QString &choice) const {
     const QString name = choice.toLower();
-    return name == "none" ? QString() : fileText(dataPath("signature-" + name));
+    if (name == "standard" || name == "alternate") return dataPath("signature-" + name);
+    return dataPath("signatures/") + choice;
+  }
+
+  QString signatureText(const QString &choice) const {
+    if (choice.isEmpty() || choice.toLower() == "none") return QString();
+    return fileText(signaturePath(choice));
+  }
+
+  // Every signature, Standard and Alternate first, then the named ones.
+  QStringList signatureNames() const {
+    QStringList names{"Standard", "Alternate"};
+    for (const QString &file : QDir(dataPath("signatures")).entryList(QDir::Files, QDir::Name))
+      if (!file.endsWith(".html") && !file.startsWith('.')) names << file;
+    return names;
+  }
+
+  // A name for a new signature, or why not.
+  QString badSignatureName(const QString &name) const {
+    if (name.isEmpty()) return "A signature needs a name";
+    if (name.size() > 64) return "At most 64 characters";
+    if (name.contains('/') || name.startsWith('.') || name.endsWith(".html"))
+      return "No /, no . at the start, no .html at the end";
+    for (const QString &taken : signatureNames() << "None")
+      if (taken.compare(name, Qt::CaseInsensitive) == 0) return "There is a signature " + taken;
+    return {};
   }
 
   // Options > Composing Mail, "Word wrap": lines of the body over 76
@@ -7870,8 +8018,17 @@ class Interface {
     }
     bool ok = false;
     const QString name = QInputDialog::getText(
-        &window_, "Save As Stationery", "Name:", QLineEdit::Normal, "", &ok);
-    if (!ok || name.trimmed().isEmpty() || name.contains('/')) return;
+        &window_, "Save As Stationery", "Name:", QLineEdit::Normal, c->stationery, &ok);
+    if (!ok || name.trimmed().isEmpty() || name.contains('/') || name.trimmed().startsWith('.'))
+      return;
+    if (name.trimmed() != c->stationery && QFile::exists(dataPath("stationery/" + name.trimmed())) &&
+        QMessageBox::question(&window_, "Save As Stationery",
+                              "There is a stationery " + name.trimmed() + ": replace it?") !=
+            QMessageBox::Yes)
+      return;
+    QDir().mkpath(dataPath("stationery"));
+    QDir().mkpath(dataPath("stationery-html"));
+    c->stationery = name.trimmed();
     QTextDocument *doc = c->text->document();
     QString heads;
     for (QTextBlock b = doc->begin(); b.isValid() && !b.text().trimmed().isEmpty(); b = b.next())
@@ -7885,25 +8042,143 @@ class Interface {
     else
       QFile::remove(styles);
     say("Stationery saved: " + name.trimmed());
+    refreshStationery();
+  }
+
+  QStringList stationeryNames() const {
+    QStringList out;
+    for (const QString &name : QDir(dataPath("stationery")).entryList(QDir::Files, QDir::Name))
+      if (!name.startsWith('.')) out << name;
+    return out;
+  }
+
+  // A message from the stationery, or a reply with it.
+  void useStationery(const QString &name, bool as_reply) {
+    const QString sheet = fileText(dataPath("stationery/" + name));
+    logf("stationery: %s", qPrintable(name));
+    if (as_reply)
+      reply(false, "\n" + sheet.section("\n\n", 1));
+    else
+      compose("", "", "", 0, -1, -1, -1, sheet, "", 3,
+              fileText(dataPath("stationery-html/" + name)));
+  }
+
+  // Eudora's Stationery window: double-click starts a message with one;
+  // right-click to write a new one, change, rename or delete it.
+  void buildStationery() {
+    stat_list_ = new QListWidget;
+    stat_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    refreshStationery();
+    QObject::connect(stat_list_, &QListWidget::itemActivated, &window_,
+                     [this](QListWidgetItem *item) { useStationery(item->text(), false); });
+    QObject::connect(stat_list_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) {
+      QListWidgetItem *item = stat_list_->itemAt(at);
+      const QString name = item ? item->text() : QString();
+      QMenu menu;
+      QAction *with = menu.addAction("New Message With");
+      QAction *reply_with = menu.addAction("Reply With");
+      menu.addSeparator();
+      QAction *fresh = menu.addAction("New...");
+      QAction *edit = menu.addAction("Edit");
+      QAction *rename = menu.addAction("Rename...");
+      QAction *remove = menu.addAction("Delete");
+      for (QAction *a : {with, reply_with, edit, rename, remove}) a->setEnabled(item != nullptr);
+      QAction *chosen = menu.exec(stat_list_->viewport()->mapToGlobal(at));
+      if (chosen == with) useStationery(name, false);
+      else if (chosen == reply_with) useStationery(name, true);
+      else if (chosen == fresh) newStationery();
+      else if (chosen == edit) editStationery(name);
+      else if (chosen == rename) renameStationery(name);
+      else if (chosen == remove) deleteStationery(name);
+    });
+    auto *del = new QShortcut(Qt::Key_Delete, stat_list_);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_, [this] {
+      if (QListWidgetItem *item = stat_list_->currentItem()) deleteStationery(item->text());
+    });
+    wazoo_.add("stationery", "Stationery", stat_list_, left_group_);
+  }
+
+  void refreshStationery() {
+    if (!stat_list_) return;
+    const QString current = stat_list_->currentItem() ? stat_list_->currentItem()->text() : QString();
+    stat_list_->clear();
+    stat_list_->addItems(stationeryNames());
+    const auto found = stat_list_->findItems(current, Qt::MatchExactly);
+    if (!found.isEmpty()) stat_list_->setCurrentItem(found.first());
+  }
+
+  // A message to write as the stationery, saved back with File > Save As
+  // Stationery, its name already there.
+  void editStationery(const QString &name) {
+    useStationery(name, false);
+    if (Composer *c = activeComposer()) c->stationery = name;
+    say("Writing stationery " + name + ": File > Save As Stationery keeps it");
+  }
+
+  void newStationery() {
+    bool ok = false;
+    const QString name =
+        QInputDialog::getText(&window_, "New Stationery", "Name:", QLineEdit::Normal, {}, &ok)
+            .trimmed();
+    if (!ok || name.isEmpty()) return;
+    if (name.contains('/') || name.startsWith('.') || stationeryNames().contains(name)) {
+      say(name.contains('/') || name.startsWith('.') ? "No / and no . at the start"
+                                                     : "There is a stationery " + name);
+      return;
+    }
+    compose("", "", "");
+    if (Composer *c = activeComposer()) c->stationery = name;
+    say("Write the stationery, then File > Save As Stationery");
+  }
+
+  void renameStationery(const QString &name) {
+    bool ok = false;
+    const QString to = QInputDialog::getText(&window_, "Rename Stationery", "New name:",
+                                             QLineEdit::Normal, name, &ok)
+                           .trimmed();
+    if (!ok || to.isEmpty() || to == name) return;
+    if (to.contains('/') || to.startsWith('.') || stationeryNames().contains(to)) {
+      say(stationeryNames().contains(to) ? "There is a stationery " + to
+                                         : "No / and no . at the start");
+      return;
+    }
+    if (!QFile::rename(dataPath("stationery/" + name), dataPath("stationery/" + to))) {
+      say("Cannot rename " + name);
+      return;
+    }
+    QFile::rename(dataPath("stationery-html/" + name), dataPath("stationery-html/" + to));
+    if (default_stationery_ == name) {
+      default_stationery_ = to;
+      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/stationery", to);
+    }
+    for (Composer &c : composers_)
+      if (c.stationery == name) c.stationery = to;
+    refreshStationery();
+  }
+
+  void deleteStationery(const QString &name) {
+    if (QMessageBox::question(&window_, "Delete Stationery",
+                              "Delete the stationery " + name + "?") != QMessageBox::Yes)
+      return;
+    QFile::remove(dataPath("stationery/" + name));
+    QFile::remove(dataPath("stationery-html/" + name));
+    if (default_stationery_ == name) {
+      default_stationery_.clear();
+      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/stationery", QString());
+    }
+    refreshStationery();
   }
 
   void fillStationery(QMenu *menu, bool as_reply) {
     menu->clear();
-    const QDir dir(dataPath("stationery"));
-    const QStringList names = dir.entryList(QDir::Files, QDir::Name);
+    const QStringList names = stationeryNames();
     if (names.isEmpty()) menu->addAction("(no stationery)")->setEnabled(false);
     for (const QString &name : names) {
       QAction *action = menu->addAction(menuLabel(name));
       QObject::connect(action, &QAction::triggered, &window_,
-                       [this, name, as_reply] {
-        const QString sheet = fileText(dataPath("stationery/" + name));
-        logf("stationery: %s", qPrintable(name));
-        if (as_reply)
-          reply(false, "\n" + sheet.section("\n\n", 1));
-        else
-          compose("", "", "", 0, -1, -1, -1, sheet, "", 3,
-                  fileText(dataPath("stationery-html/" + name)));
-      });
+                       [this, name, as_reply] { useStationery(name, as_reply); });
     }
   }
 
@@ -7925,7 +8200,9 @@ class Interface {
     };
     QComboBox *priority_box = choice({"Highest", "High", "Normal", "Low", "Lowest"});
     priority_box->setCurrentIndex(qBound(1, priority, 5) - 1);
-    QComboBox *signature = choice({"Standard", "None", "Alternate"});
+    QStringList signatures = signatureNames();
+    signatures.insert(1, "None");  // Standard, None, Alternate, then the named ones
+    QComboBox *signature = choice(signatures);
     signature->setCurrentText(kind == 1 && !reply_sig_ ? QString("None") : default_sig_);
     QComboBox *encoding = choice({"MIME", "Uuencode"});
     encoding->setCurrentIndex(uuencode_ ? 1 : 0);
@@ -8112,6 +8389,8 @@ class Interface {
   QString as_from_;
   QList<Batch> batches_;
   QTreeWidget *mail_tree_ = nullptr;
+  QListWidget *sig_list_ = nullptr;   // the Signatures window
+  QListWidget *stat_list_ = nullptr;  // the Stationery window
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
   QAction *menu_in_ = nullptr;           // Mailbox > In
   QHash<int, QAction *> menu_boxes_;     // the Mailbox menu's other lines

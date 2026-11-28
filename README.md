@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta15.
+This is a beta: version 1.0.0-beta16.
 
 ## Getting a package
 
@@ -233,6 +233,22 @@ styles goes as plain text, as always. A reply to a styled message quotes it
 as an excerpt with a bar, as Eudora did. Images never come in, neither
 pasted nor quoted, and none go out. The Alternate signature may have
 styles too.
+
+Signatures are as many as you like, each with its name, in the Signatures
+window (Tools > Signatures, a tab beside Mailboxes): double-click one to
+write it, right-click for New, Rename and Delete. Standard and Alternate
+are always there; the others may have styles, as Alternate. A message
+being written chooses among all of them, and so does Tools > Options >
+Composing Mail for new ones.
+
+Stationery is a message kept to start others from: File > Save As
+Stationery keeps the one being written, styles and all. The Stationery
+window (Tools > Stationery, a tab beside Mailboxes) lists them:
+double-click one for a new message with it; right-click for Reply With,
+New, Edit (File > Save As Stationery keeps the changes, its name already
+there), Rename and Delete. Message > New Message With and Reply With list
+them too, and Tools > Options > Composing Mail may make one the default
+for every new message.
 
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`
