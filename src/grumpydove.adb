@@ -85,7 +85,8 @@ begin
       Images      => Mail_Boxes.Images_Of'Access,
       Attachments => Mail_Boxes.Attachments_Of'Access,
       Path        => Mail_Boxes.Path_Of'Access,
-      Unread      => Mail_Boxes.Unread'Access);
+      Unread      => Mail_Boxes.Unread'Access,
+      Status      => Mail_Boxes.Set_Status'Access);
    Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
    Mail_Import.Cancel;

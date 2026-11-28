@@ -116,6 +116,7 @@ struct Callbacks {
   gd_text_fn attachments;
   gd_text_fn path;
   gd_can_hold_fn unread;
+  gd_set_fn status;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -608,6 +609,12 @@ class MailModel : public QAbstractTableModel {
   void setLabel(int row, int value) {
     cb_.label(folder_, row, value);
     emit dataChanged(index(row, Label), index(row, Label));
+  }
+
+  void setStatus(int row, int value) {
+    cb_.status(folder_, row, value);
+    emit dataChanged(index(row, 0), index(row, Columns - 1));
+    if (read_changed) read_changed(folder_);
   }
 
   int folder() const { return folder_; }
@@ -1831,9 +1838,17 @@ class Interface {
     for (int value = 1; value <= 7; ++value)
       label_actions_ << add(label, menuLabel(label_names[value - 1]), {},
                             [this, value] { setLabel(value); });
+    // Eudora's statuses: those of a message received, then those of one
+    // written here, in Out; Set_Status refuses to cross from one to the other.
     QMenu *status = change->addMenu("&Status");
     add(status, "&Unread", {}, [this] { markSelected(false); });
     add(status, "&Read", {}, [this] { markSelected(true); });
+    add(status, "R&eplied", {}, [this] { setStatus(2); });
+    add(status, "&Forwarded", {}, [this] { setStatus(3); });
+    status->addSeparator();
+    add(status, "&Queued", {}, [this] { setStatus(4); });
+    add(status, "U&nsendable", {}, [this] { setStatus(5); });
+    add(status, "&Sent", {}, [this] { setStatus(6); });
 
     transfer_menu_ = bar->addMenu("&Transfer");
     fillFolderMenus();
@@ -3630,6 +3645,17 @@ class Interface {
 
   void setLabel(int value) {
     for (int row : selectedRows()) view_->model->setLabel(row, value);
+  }
+
+  void setStatus(int value) {
+    if (!view_) return;
+    const bool out = view_->model->folder() == folderNamed("Out");
+    if ((value >= 4) != out) {
+      say(value >= 4 ? "Queued, Unsendable and Sent are for messages in Out"
+                     : "Unread, Read, Replied and Forwarded are for messages received");
+      return;
+    }
+    for (int row : selectedRows()) view_->model->setStatus(row, value);
   }
 
   void markSelected(bool read) {
@@ -8568,7 +8594,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
-           gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread) {
+           gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread,
+                      gd_set_fn status) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -8601,7 +8628,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
                   has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
-                  unread});
+                  unread, status});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

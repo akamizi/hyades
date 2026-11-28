@@ -166,7 +166,8 @@ package Qt_Bridge is
       Images      : Text_Fn;
       Attachments : Text_Fn;
       Path        : Text_Fn;
-      Unread      : Can_Hold_Fn) return int
+      Unread      : Can_Hold_Fn;
+      Status      : Set_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

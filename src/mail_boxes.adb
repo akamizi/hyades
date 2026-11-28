@@ -1064,6 +1064,86 @@ package body Mail_Boxes is
          Report (Ada.Exceptions.Exception_Information (Error));
    end Set_Label;
 
+   procedure Set_Status (Folder, Row, Value : int) is
+      use Ada.Strings.Fixed;
+   begin
+      if Value not in 0 .. 6 then
+         return;
+      end if;
+      declare
+         B    : constant Box_Access := Boxes (Folder);
+         Id   : constant Positive := B.Order (Positive (Row + 1));
+         M    : Message := B.Messages (Id);
+         Was  : constant String := To_String (M.Path);
+         Name : constant String := File_Part (Was);
+         Mark : constant Natural := Index (Name, ":2,");
+         Old  : constant String :=
+           (if Mark = 0 then "" else Name (Mark + 3 .. Name'Last));
+         Written : constant Boolean :=
+           Index (Old, "q") /= 0 or else Index (Old, "D") /= 0
+           or else Index (Old, "s") /= 0;
+         Kept : Unbounded_String;
+      begin
+         if Index (Old, "z") /= 0 then
+            Report ("Set_Status: being sent, left as it is: " & Was);
+            return;
+         elsif Written /= (Value >= 4) then
+            Report ("Set_Status: status" & Value'Image & " is not for " & Was);
+            return;
+         end if;
+         for C of Old loop
+            if C not in 'S' | 'R' | 'P' | 'q' | 'D' | 's' then
+               Append (Kept, C);
+            end if;
+         end loop;
+         case Value is
+            when 1 => Append (Kept, "S");
+            when 2 => Append (Kept, "RS");
+            when 3 => Append (Kept, "PS");
+            when 4 => Append (Kept, "q");
+            when 5 => Append (Kept, "D");
+            when 6 => Append (Kept, "s");
+            when others => null;
+         end case;
+         declare
+            Merged : String := To_String (Kept);
+         begin
+            for I in Merged'Range loop  -- Maildir wants the flags in order
+               for J in I + 1 .. Merged'Last loop
+                  if Merged (J) < Merged (I) then
+                     declare
+                        T : constant Character := Merged (I);
+                     begin
+                        Merged (I) := Merged (J);
+                        Merged (J) := T;
+                     end;
+                  end if;
+               end loop;
+            end loop;
+            declare
+               Now : constant String :=
+                 Maildir_Of (Was) & "/cur/" & Base_Of (Name) & ":2," & Merged;
+            begin
+               if Now = Was then
+                  return;
+               end if;
+               if Renamed (Was, Now) then
+                  M.Path := To_Unbounded_String (Now);
+                  M.Status := Status_Of (File_Part (Now), False);
+                  B.Messages.Replace_Element (Id, M);
+                  if not Written then
+                     Mail_Pending.Note_Seen (Now, Value /= 0);
+                  end if;
+                  Mail_Log.Write ("status" & Value'Image & ": " & Now);
+               end if;
+            end;
+         end;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+   end Set_Status;
+
    function Move (Folder, Id, Target : int) return int is
    begin
       declare

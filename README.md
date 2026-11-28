@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc1.
+This is a release candidate: version 1.0.0-rc2.
 
 ## Getting a package
 
@@ -224,6 +224,13 @@ The first arrangement is Eudora 7's: Mailboxes, Stationery, Signatures
 and Personalities docked on the left, Task Status and Task Errors docked
 at the bottom with their tabs on the left, the Address Book and Filter
 Report as tabs of one window inside the main one.
+
+Message > Change > Status sets a message's status by hand, as Eudora's:
+Unread, Read, Replied or Forwarded for a message received; Queued,
+Unsendable (kept as a draft) or Sent for one written here, in Out. The two
+kinds never mix: a message received cannot be queued, so it can never be
+sent by mistake, and a message being sent is left as it is. Read and
+Unread reach the server too; Replied and Forwarded stay here.
 
 Task Errors (Tools > Task Errors) keeps what went wrong in the
 background, checking mail, sending, the address books: when, in which

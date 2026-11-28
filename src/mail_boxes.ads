@@ -101,6 +101,13 @@ package Mail_Boxes is
    procedure Set_Label (Folder, Row, Value : int)
    with Convention => C;
 
+   --  Message > Change > Status, as Eudora's: 0 Unread, 1 Read, 2 Replied,
+   --  3 Forwarded for a message received; 4 Queued, 5 Unsendable (a draft),
+   --  6 Sent for one written here. A message is never moved between the two
+   --  kinds (a received one queued would be sent), nor while being sent.
+   procedure Set_Status (Folder, Row, Value : int)
+   with Convention => C;
+
    --  Moves message Id to the Maildir of Target; 1 if it moved. After a run of
    --  moves, Commit updates the rows of both mailboxes.
    function Move (Folder, Id, Target : int) return int
