@@ -169,7 +169,8 @@ package Qt_Bridge is
       Unread      : Can_Hold_Fn;
       Status      : Set_Fn;
       Send_At     : Set_Fn;
-      Due         : Place_Fn) return int
+      Due         : Place_Fn;
+      Purge       : Row_Of_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

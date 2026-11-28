@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc3.
+This is a release candidate: version 1.0.0-rc4.
 
 ## Getting a package
 
@@ -231,6 +231,16 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Deleting moves a message to Trash, and GrumpyDove notes where it came
+from: Message > Undelete puts the messages chosen in Trash back there.
+Special > Purge Messages removes the ones chosen in Trash for good, as
+Empty Trash removes them all. Special > Compact Mailboxes is Eudora's, for
+Maildir: there are no gaps to close, so it removes what a program that
+died left half-written in a mailbox's `tmp/` for more than 36 hours.
+Special > Forget Passwords takes the personalities' passwords out of
+memory and makes gpg-agent forget the passphrase of the accounts file:
+the next task that needs them asks for it again.
 
 Message > Change > Queueing chooses when queued messages go, as Eudora's:
 with the next Send Queued, or on or after a date and time. A message

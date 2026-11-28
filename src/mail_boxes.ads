@@ -132,6 +132,11 @@ package Mail_Boxes is
    function Empty (Folder : int) return int
    with Convention => C;
 
+   --  Special > Purge Messages: unlinks message Id alone; 1 if it went.
+   --  After a run of them, Commit updates the rows.
+   function Purge (Folder, Id : int) return int
+   with Convention => C;
+
    function Id_Of (Folder, Row : int) return int
    with Convention => C;
 

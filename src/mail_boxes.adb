@@ -1245,6 +1245,30 @@ package body Mail_Boxes is
          return Count;
    end Empty;
 
+   function Purge (Folder, Id : int) return int is
+      B    : constant Box_Access := Boxes (Folder);
+      M    : Message := B.Messages (Positive (Id));
+      Done : Boolean;
+   begin
+      if M.Gone then
+         return 0;
+      end if;
+      GNAT.OS_Lib.Delete_File (To_String (M.Path), Done);
+      if not Done then
+         Report ("unlink failed " & To_String (M.Path));
+         return 0;
+      end if;
+      Mail_Log.Write ("purge " & To_String (M.Path));
+      B.Total := B.Total - long (M.Size_K);
+      M.Gone := True;
+      B.Messages.Replace_Element (Positive (Id), M);
+      return 1;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Purge;
+
    Sequence : Natural := 0;
 
    function Fresh_Name return String is

@@ -119,6 +119,7 @@ struct Callbacks {
   gd_set_fn status;
   gd_set_fn send_at;
   gd_place_fn due;
+  gd_row_of_fn purge;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -1829,6 +1830,7 @@ class Interface {
     applySendKeys();
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
+    add(message, "&Undelete", {}, [this] { undeleteSelected(); });
     add(message, "&Junk", Qt::CTRL | Qt::SHIFT | Qt::Key_J, [this] { junkSelected(true); });
     add(message, "&Not Junk", {}, [this] { junkSelected(false); });
     QMenu *change = message->addMenu("&Change");
@@ -1873,8 +1875,11 @@ class Interface {
     });
     special->addSeparator();
     add(special, "&Empty Trash", {}, [this] { emptyTrash(); });
+    add(special, "Purge &Messages", {}, [this] { purgeSelected(); });
+    add(special, "&Compact Mailboxes", {}, [this] { compactMailboxes(); });
     special->addSeparator();
     add(special, "Change &Password...", {}, [this] { changePassword(); });
+    add(special, "F&orget Passwords", {}, [this] { forgetPasswords(); });
 
     QMenu *tools = bar->addMenu("T&ools");
     add(tools, "&Mailboxes", {}, [this] { wazoo_.show("mailboxes"); });
@@ -3461,6 +3466,7 @@ class Interface {
                                     .arg(queued)) != QMessageBox::Yes)
         return;
     }
+    noteOrigins(folderOf(view_));
     moveSelected(trash);
   }
 
@@ -3733,6 +3739,140 @@ class Interface {
     for (int row : selectedRows()) view_->model->setRead(row, read);
   }
 
+  // Where each message sent to Trash came from, by the name of its file,
+  // for Undelete; forgotten when Trash is emptied.
+  QString originsPath() const { return dataPath("trash-origins.ini"); }
+
+  QString baseName(int folder, int id) {
+    char where[4096];
+    const int n = cb_.path(folder, id, where, sizeof where);
+    if (n <= 0) return {};
+    return QFileInfo(QString::fromUtf8(where, n)).fileName().section(":2,", 0, 0);
+  }
+
+  void noteOrigins(int folder) {
+    if (!view_ || folder < 0) return;
+    QSettings origins(originsPath(), QSettings::IniFormat);
+    const QString from = folderPath(folder);
+    for (int row : selectedRows()) {
+      const QString base = baseName(folder, view_->model->id(row));
+      if (!base.isEmpty())
+        origins.setValue("from/" + QString::fromLatin1(QUrl::toPercentEncoding(base)), from);
+    }
+  }
+
+  // Message > Undelete: the messages chosen in Trash go back where they were
+  // deleted from; those whose mailbox is unknown, or gone, stay.
+  void undeleteSelected() {
+    const int trash = folderNamed("Trash");
+    if (!view_ || folderOf(view_) != trash) {
+      say("Undelete works on messages in Trash");
+      return;
+    }
+    QSettings origins(originsPath(), QSettings::IniFormat);
+    QMap<int, QList<int>> back;  // mailbox -> ids
+    int unknown = 0;
+    for (int row : selectedRows()) {
+      const int id = view_->model->id(row);
+      const QString key =
+          "from/" + QString::fromLatin1(QUrl::toPercentEncoding(baseName(trash, id)));
+      const QString from = origins.value(key).toString();
+      int target = -1;
+      for (int i : shown)
+        if (!from.isEmpty() && folderPath(i) == from && cb_.can_hold(i)) target = i;
+      if (target < 0 || target == trash) {
+        ++unknown;
+        continue;
+      }
+      back[target] << id;
+      origins.remove(key);
+    }
+    int moved = 0;
+    for (auto it = back.cbegin(); it != back.cend(); ++it) {
+      for (int id : it.value()) moved += cb_.move(trash, id, it.key());
+      refresh(it.key());
+    }
+    refresh(trash);
+    say(unknown == 0 ? QString("%1 messages back where they were").arg(moved)
+                     : QString("%1 messages back; %2 stay: where they came from is unknown")
+                           .arg(moved)
+                           .arg(unknown));
+  }
+
+  // Special > Purge Messages: the messages chosen in Trash go for good.
+  void purgeSelected() {
+    const int trash = folderNamed("Trash");
+    if (!view_ || folderOf(view_) != trash) {
+      say("Purge Messages works on messages in Trash");
+      return;
+    }
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) return;
+    if (QMessageBox::question(&window_, "Purge Messages",
+                              QString("Remove %1 messages for good?").arg(rows.size())) !=
+        QMessageBox::Yes)
+      return;
+    QSettings origins(originsPath(), QSettings::IniFormat);
+    QVector<int> ids;
+    for (int row : rows) ids << view_->model->id(row);
+    int gone = 0;
+    for (int id : ids) {
+      origins.remove("from/" + QString::fromLatin1(QUrl::toPercentEncoding(baseName(trash, id))));
+      gone += cb_.purge(trash, id);
+    }
+    cb_.commit(trash);
+    refresh(trash);
+    say(QString("%1 messages removed for good").arg(gone));
+    logf("purge: %d of %d", gone, int(ids.size()));
+  }
+
+  // Special > Compact Mailboxes: a Maildir has no gaps to close, as
+  // Eudora's files had; what it may keep is files left half-written in tmp/
+  // by a program that died, gone after 36 hours as the Maildir rules say.
+  void compactMailboxes() {
+    const QString root = qEnvironmentVariableIsSet("GRUMPYDOVE_MAIL")
+                             ? qEnvironmentVariable("GRUMPYDOVE_MAIL")
+                             : QDir::homePath() + "/Mail";
+    const QDateTime old = QDateTime::currentDateTime().addSecs(-36 * 3600);
+    int removed = 0;
+    QDirIterator dirs(root, QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+                      QDirIterator::Subdirectories);
+    while (dirs.hasNext()) {
+      const QString dir = dirs.next();
+      if (QFileInfo(dir).fileName() != "tmp") continue;
+      const QDir maildir = QFileInfo(dir).dir();
+      if (!maildir.exists("cur") || !maildir.exists("new")) continue;
+      for (const QFileInfo &f : QDir(dir).entryInfoList(QDir::Files | QDir::NoSymLinks))
+        if (f.lastModified() < old && QFile::remove(f.filePath())) ++removed;
+    }
+    logf("compact: %d files left in tmp/ removed", removed);
+    say(removed == 0 ? QString("Mailboxes compact: nothing to do")
+                     : QString("Mailboxes compact: %1 half-written files removed").arg(removed));
+  }
+
+  // Special > Forget Passwords: the personalities' passwords leave memory,
+  // and gpg-agent forgets the passphrase of the accounts file: the next task
+  // that needs them asks again.
+  void forgetPasswords() {
+    if (check_timer_ && check_timer_->isActive()) {
+      say("Checking mail: forget the passwords when it is done");
+      return;
+    }
+    if (send_timer_ && send_timer_->isActive()) {
+      say("Sending: forget the passwords when it is done");
+      return;
+    }
+    for (Account &a : accounts_) {
+      a.password.clear();
+      a.smtp_password.clear();
+    }
+    account_ready_ = false;
+    const int code = QProcess::execute("gpg-connect-agent", {"reloadagent", "/bye"});
+    logf("forget passwords: gpg-agent %s", code == 0 ? "reloaded" : "not reached");
+    say(code == 0 ? "Passwords forgotten: the passphrase will be asked again"
+                  : "Passwords forgotten here; gpg-agent may still remember the passphrase");
+  }
+
   void emptyTrash() {
     const int trash = folderNamed("Trash");
     if (trash < 0) return;
@@ -3743,6 +3883,7 @@ class Interface {
       return;
     if (delete_saved_) forgetSavedAttachments(trash);
     const int removed = cb_.empty(trash);
+    QFile::remove(originsPath());
     refresh(trash);
     window_.statusBar()->showMessage(
         QString("Trash emptied: %1 messages").arg(removed), 4000);
@@ -8666,7 +8807,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
            gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread,
-                      gd_set_fn status, gd_set_fn send_at, gd_place_fn due) {
+                      gd_set_fn status, gd_set_fn send_at, gd_place_fn due,
+                      gd_row_of_fn purge) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -8699,7 +8841,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
                   has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
-                  unread, status, send_at, due});
+                  unread, status, send_at, due, purge});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

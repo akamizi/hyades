@@ -88,7 +88,8 @@ begin
       Unread      => Mail_Boxes.Unread'Access,
       Status      => Mail_Boxes.Set_Status'Access,
       Send_At     => Mail_Boxes.Set_Send_At'Access,
-      Due         => Mail_Boxes.Due_Queued'Access);
+      Due         => Mail_Boxes.Due_Queued'Access,
+      Purge       => Mail_Boxes.Purge'Access);
    Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
    Mail_Import.Cancel;
