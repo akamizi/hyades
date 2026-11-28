@@ -108,6 +108,18 @@ package Mail_Boxes is
    procedure Set_Status (Folder, Row, Value : int)
    with Convention => C;
 
+   --  Message > Change > Queueing: a queued message goes on or after Value,
+   --  in minutes since 1970 (UTC); 0 removes the time, it goes with the next
+   --  Send Queued. Kept in the private header X-GrumpyDove-Send-At, which
+   --  never goes out.
+   procedure Set_Send_At (Folder, Row, Value : int)
+   with Convention => C;
+
+   --  The Ids of the queued messages whose time has come, one per line.
+   function Due_Queued (Folder : int; Buf : System.Address; Cap : int)
+      return int
+   with Convention => C;
+
    --  Moves message Id to the Maildir of Target; 1 if it moved. After a run of
    --  moves, Commit updates the rows of both mailboxes.
    function Move (Folder, Id, Target : int) return int

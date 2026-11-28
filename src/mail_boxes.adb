@@ -1,4 +1,5 @@
 with Ada.Calendar;
+with Ada.Calendar.Formatting;
 with Ada.Characters.Handling;
 with Ada.Containers.Generic_Array_Sort;
 with Ada.Containers.Indefinite_Hashed_Maps;
@@ -1635,9 +1636,96 @@ package body Mail_Boxes is
          return int (Count);
    end Unread;
 
+   --  Minutes since 1970, UTC.
+   function Minutes_Now return Long_Long_Integer is
+      use Ada.Calendar;
+      Epoch : constant Time :=
+        Ada.Calendar.Formatting.Time_Of (1970, 1, 1, 0.0, Time_Zone => 0);
+   begin
+      return Long_Long_Integer (Clock - Epoch) / 60;
+   end Minutes_Now;
+
+   --  When a queued message may go, from its X-GrumpyDove-Send-At; 0: any time.
+   function Send_At_Of (Path : String) return Long_Long_Integer is
+      Value : constant String :=
+        Trimmed (Mail_Header.Field (Read_Head (Path), "x-grumpydove-send-at"));
+   begin
+      if Value'Length = 0 or else Value'Length > 12 then
+         return 0;
+      end if;
+      for C of Value loop
+         if C not in '0' .. '9' then
+            return 0;
+         end if;
+      end loop;
+      return Long_Long_Integer'Value (Value);
+   end Send_At_Of;
+
+   procedure Set_Send_At (Folder, Row, Value : int) is
+   begin
+      declare
+         B  : constant Box_Access := Boxes (Folder);
+         Id : constant Positive := B.Order (Positive (Row + 1));
+         M  : constant Message := B.Messages (Id);
+      begin
+         if M.Status /= 'Q' or else Value < 0 then
+            Report ("Set_Send_At: not a queued message: " & To_String (M.Path));
+            return;
+         end if;
+         Forget (M);
+         if Rewritten
+           (To_String (M.Path), "x-grumpydove-send-at",
+            (if Value = 0 then "" else "X-GrumpyDove-Send-At: " & Trimmed (Value'Image)))
+         then
+            B.Messages.Replace_Element (Id, M);
+            Remember (M);
+            Mail_Log.Write ("send at" & Value'Image & ": " & To_String (M.Path));
+         end if;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+   end Set_Send_At;
+
+   function Due_Queued (Folder : int; Buf : System.Address; Cap : int)
+      return int
+   is
+      Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
+      Used   : Natural := 0;
+      Now    : constant Long_Long_Integer := Minutes_Now;
+   begin
+      declare
+         B : constant Box_Access := Boxes (Folder);
+      begin
+         for Id in 1 .. Natural (B.Messages.Length) loop
+            if B.Messages (Id).Status = 'Q' and then not B.Messages (Id).Gone then
+               declare
+                  At_Time : constant Long_Long_Integer :=
+                    Send_At_Of (To_String (B.Messages (Id).Path));
+                  Line    : constant String :=
+                    Trimmed (Id'Image) & Character'Val (10);
+               begin
+                  if At_Time > 0 and then At_Time <= Now
+                    and then Used + Line'Length < Target'Last
+                  then
+                     Target (Used + 1 .. Used + Line'Length) := Line;
+                     Used := Used + Line'Length;
+                  end if;
+               end;
+            end if;
+         end loop;
+      end;
+      return int (Used);
+   exception
+      when Error : others =>
+         Report ("Due_Queued: " & Ada.Exceptions.Exception_Information (Error));
+         return int (Used);
+   end Due_Queued;
+
    function Claim_Queued (Folder : int; Buf : System.Address; Cap : int)
       return int
    is
+      Now    : constant Long_Long_Integer := Minutes_Now;
       Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
       Used   : Natural := 0;
    begin
@@ -1647,6 +1735,7 @@ package body Mail_Boxes is
          for Id in 1 .. Natural (B.Messages.Length) loop
             if B.Messages (Id).Status = 'Q' and then not B.Messages (Id).Gone
               and then Used + 8192 < Target'Last
+              and then Send_At_Of (To_String (B.Messages (Id).Path)) <= Now
             then
                declare
                   Now  : constant String := Reflagged (B, Id, 'q', 'z');

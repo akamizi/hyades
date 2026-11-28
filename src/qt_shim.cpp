@@ -117,6 +117,8 @@ struct Callbacks {
   gd_text_fn path;
   gd_can_hold_fn unread;
   gd_set_fn status;
+  gd_set_fn send_at;
+  gd_place_fn due;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -979,7 +981,10 @@ class Interface {
     openIn();
     reopen();
     auto_check_ = new QTimer(&window_);
-    QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] { autoCheck(); });
+    QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] {
+      autoCheck();
+      sendDue();
+    });
     auto_check_->start(60 * 1000);
     window_.statusBar()->showMessage("For Help, press F1");
     window_.show();
@@ -1849,6 +1854,7 @@ class Interface {
     add(status, "&Queued", {}, [this] { setStatus(4); });
     add(status, "U&nsendable", {}, [this] { setStatus(5); });
     add(status, "&Sent", {}, [this] { setStatus(6); });
+    add(change, "&Queueing...", {}, [this] { changeQueueing(); });
 
     transfer_menu_ = bar->addMenu("&Transfer");
     fillFolderMenus();
@@ -3645,6 +3651,71 @@ class Interface {
 
   void setLabel(int value) {
     for (int row : selectedRows()) view_->model->setLabel(row, value);
+  }
+
+  // Message > Change > Queueing, as Eudora's: the queued messages chosen in
+  // Out go with the next Send Queued, or on or after a time.
+  void changeQueueing() {
+    const int out = folderNamed("Out");
+    if (!view_ || view_->model->folder() != out) {
+      say("Queueing is for queued messages in Out");
+      return;
+    }
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) return;
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Change Queueing");
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *now = new QRadioButton("With the next Send Queued");
+    auto *later = new QRadioButton("On or after:");
+    auto *when = new QDateTimeEdit(QDateTime::currentDateTime().addSecs(3600));
+    when->setCalendarPopup(true);
+    when->setDisplayFormat(QLocale().dateTimeFormat(QLocale::ShortFormat));
+    const QString was = header(out, view_->model->id(rows.first()), "x-grumpydove-send-at");
+    bool timed = false;
+    const qint64 minutes = was.trimmed().toLongLong(&timed);
+    if (timed && minutes > 0) when->setDateTime(QDateTime::fromSecsSinceEpoch(minutes * 60));
+    (timed && minutes > 0 ? later : now)->setChecked(true);
+    when->setEnabled(later->isChecked());
+    QObject::connect(later, &QRadioButton::toggled, when, &QWidget::setEnabled);
+    layout->addWidget(now);
+    auto *row = new QHBoxLayout;
+    row->addWidget(later);
+    row->addWidget(when);
+    layout->addLayout(row);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const int value = later->isChecked() ? int(when->dateTime().toSecsSinceEpoch() / 60) : 0;
+    int changed = 0;
+    for (int r : rows) {
+      const int id = view_->model->id(r);
+      if (header(out, id, "x-grumpydove-send-at").isEmpty() && value == 0) continue;
+      cb_.send_at(out, r, value);
+      ++changed;
+    }
+    refresh(out);
+    say(value == 0 ? QString("%1 messages go with the next Send Queued").arg(changed)
+                   : QString("%1 messages go on or after %2")
+                         .arg(changed)
+                         .arg(QLocale().toString(when->dateTime(), QLocale::ShortFormat)));
+  }
+
+  // Each minute: the queued messages whose time has come go, those alone.
+  void sendDue() {
+    if (send_timer_ && send_timer_->isActive()) return;
+    const int out = folderNamed("Out");
+    if (out < 0 || !online("sending the messages queued for now", false)) return;
+    QByteArray buf(64 * 1024, 0);
+    const int got = cb_.due(out, buf.data(), buf.size());
+    QSet<int> ids;
+    for (const QByteArray &line : buf.left(qMax(0, got)).split('\n'))
+      if (!line.isEmpty()) ids.insert(line.toInt());
+    if (ids.isEmpty()) return;
+    logf("send: %d queued for now", int(ids.size()));
+    sendQueued({}, ids);
   }
 
   void setStatus(int value) {
@@ -8595,7 +8666,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
            gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread,
-                      gd_set_fn status) {
+                      gd_set_fn status, gd_set_fn send_at, gd_place_fn due) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -8628,7 +8699,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
                   has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
-                  unread, status});
+                  unread, status, send_at, due});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

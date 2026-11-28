@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc2.
+This is a release candidate: version 1.0.0-rc3.
 
 ## Getting a package
 
@@ -231,6 +231,13 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Message > Change > Queueing chooses when queued messages go, as Eudora's:
+with the next Send Queued, or on or after a date and time. A message
+queued for later stays in Out through every Send Queued until its time;
+then, while GrumpyDove is open and online, it goes by itself, alone,
+within the minute. The time is kept in a private header that never goes
+out.
 
 Task Errors (Tools > Task Errors) keeps what went wrong in the
 background, checking mail, sending, the address books: when, in which
