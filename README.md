@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta16.
+This is a release candidate: version 1.0.0-rc1.
 
 ## Getting a package
 
@@ -220,10 +220,16 @@ moves among them; onto the free part of the main window's area or onto
 the status bar, it becomes a window of its own. A group left with no
 tool goes. Closing a group hides all its tools; the Tools menu brings
 each back where it was. The groups are kept from one run to the next.
-The first arrangement is Eudora 7's: Mailboxes and Personalities docked
-on the left, Task Status docked at the bottom with its tabs on the left,
-the Address Book and Filter Report as tabs of one window inside the main
-one.
+The first arrangement is Eudora 7's: Mailboxes, Stationery, Signatures
+and Personalities docked on the left, Task Status and Task Errors docked
+at the bottom with their tabs on the left, the Address Book and Filter
+Report as tabs of one window inside the main one.
+
+Task Errors (Tools > Task Errors) keeps what went wrong in the
+background, checking mail, sending, the address books: when, in which
+task, about what, and why, until you delete it (right-click: Copy,
+Delete, Clear All). It comes to the front when something fails, unless
+Tools > Options > Background Tasks says otherwise.
 
 A message may be written with styles, from the formatting toolbar or Edit
 > Text: fonts, sizes, colours, alignment, indents, bulleted lists, links

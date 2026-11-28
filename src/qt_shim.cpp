@@ -1860,6 +1860,7 @@ class Interface {
     add(tools, "&Personalities", {}, [this] { openAccount(); });
     add(tools, "&Options...", {}, [this] { openOptions(); });
     add(tools, "&Task Status", {}, [this] { openTasks(); });
+    add(tools, "Task &Errors", {}, [this] { openTaskErrors(); });
     QAction *active = tools->addMenu("&Filters")->addAction("&Active");
     active->setCheckable(true);
     active->setChecked(filing_on_);
@@ -1873,7 +1874,7 @@ class Interface {
              : "Filters off: new mail stays in In");
     });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
-    add(tools, "S&tationery", {}, [this] { wazoo_.show("stationery"); });
+    add(tools, "Statio&nery", {}, [this] { wazoo_.show("stationery"); });
     add(tools, "Si&gnatures", {}, [this] { wazoo_.show("signatures"); });
     add(tools, "&Signature: Standard...", {},
         [this] { editSignature("standard"); });
@@ -2549,7 +2550,7 @@ class Interface {
     QCheckBox *report = check(f, "Generate filter report", filter_report_);
 
     f = page("Background Tasks", "The Task Status window.");
-    QCheckBox *front = check(f, "Bring Task Status to front on errors", task_front_);
+    QCheckBox *front = check(f, "Bring Task Errors to front on errors", task_front_);
 
     f = page("Extra Warnings", "Ask before doing these.");
     QCheckBox *w_unread = check(f, "Delete unread mail", warn_unread_);
@@ -4137,6 +4138,7 @@ class Interface {
         tasks_ << Task{0, "Address Book", "",
                        "Failed: " + QString::fromUtf8(line.mid(2))};
         refreshTasks();
+        noteTaskError("Address Book", "", QString::fromUtf8(line.mid(2)));
         say("Address book: " + QString::fromUtf8(line.mid(2)));
       } else if (line[0] == '+') {
         const QList<QByteArray> cells = line.split('\t');
@@ -5994,6 +5996,7 @@ class Interface {
         logf("ERR imap: %s", line.constData() + 2);
         tasks_ << Task{0, "Check Mail", "", "Failed: " + QString::fromUtf8(line.mid(2))};
         refreshTasks();
+        noteTaskError("Check Mail", "", QString::fromUtf8(line.mid(2)));
       } else if (line[0] == '-' && cells.size() > 2) {
         logf("imap: %s: %s is gone from the server, removed here",
              cells[1].constData(), cells[2].constData());
@@ -6023,8 +6026,8 @@ class Interface {
     markLater();  // the server's flags may have changed any mailbox
     QString state = QString("%1 new messages").arg(check_new_);
     if (check_errors_ > 0) {
-      state += QString(", %1 problems: see Task Status").arg(check_errors_);
-      if (task_front_) openTasks();
+      state += QString(", %1 problems: see Task Errors").arg(check_errors_);
+      if (task_front_) openTaskErrors();
     }
     say(state);
   }
@@ -6037,6 +6040,85 @@ class Interface {
     tasks_table_->setColumnWidth(1, 180);
     outer->addWidget(tasks_table_);
     wazoo_.add("tasks", "Task Status", page, bottom_group_);
+    buildTaskErrors();
+  }
+
+  // Eudora's Task Errors, a tab beside Task Status: what went wrong in the
+  // background, when, in which task; kept until deleted.
+  void buildTaskErrors() {
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    errors_table_ = table({"Time", "Task", "About", "Error"});
+    errors_table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    errors_table_->setColumnWidth(0, 140);
+    errors_table_->setColumnWidth(1, 110);
+    errors_table_->setColumnWidth(2, 180);
+    errors_table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(errors_table_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) {
+      QMenu menu;
+      QAction *copy = menu.addAction("Copy");
+      QAction *remove = menu.addAction("Delete");
+      QAction *clear = menu.addAction("Clear All");
+      const bool any = !errors_table_->selectionModel()->selectedRows().isEmpty();
+      copy->setEnabled(any);
+      remove->setEnabled(any);
+      clear->setEnabled(!task_errors_.isEmpty());
+      QAction *chosen = menu.exec(errors_table_->viewport()->mapToGlobal(at));
+      if (chosen == copy) copyTaskErrors();
+      else if (chosen == remove) deleteTaskErrors();
+      else if (chosen == clear) {
+        task_errors_.clear();
+        refreshTaskErrors();
+      }
+    });
+    auto *del = new QShortcut(Qt::Key_Delete, errors_table_);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_, [this] { deleteTaskErrors(); });
+    outer->addWidget(errors_table_);
+    wazoo_.add("errors", "Task Errors", page, bottom_group_);
+  }
+
+  // A task went wrong: a row of Task Errors, in front if Options say so.
+  void noteTaskError(const QString &task, const QString &about, const QString &what) {
+    task_errors_ << TaskError{QDateTime::currentDateTime(), task, about, what};
+    while (task_errors_.size() > 500) task_errors_.removeFirst();
+    refreshTaskErrors();
+  }
+
+  void refreshTaskErrors() {
+    if (!errors_table_) return;
+    errors_table_->setRowCount(task_errors_.size());
+    for (int i = 0; i < task_errors_.size(); ++i) {
+      const TaskError &e = task_errors_[i];
+      fill(errors_table_, i,
+           {QLocale().toString(e.when, QLocale::ShortFormat), e.task, e.about, e.what});
+    }
+  }
+
+  void copyTaskErrors() {
+    QStringList lines;
+    for (const QModelIndex &index : errors_table_->selectionModel()->selectedRows()) {
+      const TaskError &e = task_errors_.value(index.row());
+      lines << e.when.toString(Qt::ISODate) + '\t' + e.task + '\t' + e.about + '\t' + e.what;
+    }
+    QGuiApplication::clipboard()->setText(lines.join('\n') + '\n');
+  }
+
+  void deleteTaskErrors() {
+    QList<int> rows;
+    for (const QModelIndex &index : errors_table_->selectionModel()->selectedRows())
+      rows << index.row();
+    std::sort(rows.begin(), rows.end(), std::greater<int>());
+    for (int row : rows)
+      if (row < task_errors_.size()) task_errors_.removeAt(row);
+    refreshTaskErrors();
+  }
+
+  void openTaskErrors() {
+    refreshTaskErrors();
+    wazoo_.show("errors");
+    errors_table_->setFocus();
   }
 
   void openTasks() {
@@ -6197,7 +6279,10 @@ class Interface {
         if (trash >= 0 && cb_.move(send_folder_, id, trash)) refresh(trash);
       }
       for (Task &task : tasks_)
-        if (task.id == id) task.state = sent ? state : "Failed: " + state;
+        if (task.id == id) {
+          task.state = sent ? state : "Failed: " + state;
+          if (!sent) noteTaskError("Send", task.subject + (task.to.isEmpty() ? "" : ", to " + task.to), state);
+        }
     }
     refreshTasks();
     if (running) return;
@@ -8309,6 +8394,10 @@ class Interface {
     int id;
     QString subject, to, state;
   };
+  struct TaskError {
+    QDateTime when;
+    QString task, about, what;
+  };
   struct Alive {
     std::mutex mutex;
     bool open = true;
@@ -8401,6 +8490,8 @@ class Interface {
   bool account_ready_ = false, unlocking_ = false;
   std::shared_ptr<Alive> alive_ = std::make_shared<Alive>();
   QList<Task> tasks_;
+  QList<TaskError> task_errors_;  // Eudora's Task Errors, newest last
+  QTableWidget *errors_table_ = nullptr;
   int send_folder_ = -1;
   QTimer *send_timer_ = nullptr;
   QTimer *check_timer_ = nullptr;

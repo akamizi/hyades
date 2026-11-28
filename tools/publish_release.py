@@ -50,8 +50,11 @@ Packages, built and tried on a clean system of each:
 - Fedora {f}: `{r}` (`sudo dnf install ./{r}`)
 - Any other Linux on x86_64 as new as Debian 12 (2023): `grumpydove-{v}-x86_64.AppImage`, with Qt and bogofilter inside; it needs GnuPG installed (`chmod +x grumpydove-{v}-x86_64.AppImage` and run it).
 
-`SHA256SUMS` lists the files' checksums. This is a beta: bug reports are welcome.
-""".format(v=version, r=rpm, f=rpm.split(".fc")[-1].split(".")[0])
+`SHA256SUMS` lists the files' checksums. {stage}
+""".format(v=version, r=rpm, f=rpm.split(".fc")[-1].split(".")[0],
+           stage="This is a release candidate: bug reports are welcome." if "rc" in version
+           else "This is a beta: bug reports are welcome." if "beta" in version
+           else "Bug reports are welcome.")
 
 
 def main():
