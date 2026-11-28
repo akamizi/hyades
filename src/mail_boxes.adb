@@ -1714,10 +1714,15 @@ package body Mail_Boxes is
    function Due_Queued (Folder : int; Buf : System.Address; Cap : int)
       return int
    is
-      Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
-      Used   : Natural := 0;
-      Now    : constant Long_Long_Integer := Minutes_Now;
+      Target  : String (1 .. Natural (Cap)) with Import, Address => Buf;
+      Used    : Natural := 0;
+      Now     : constant Long_Long_Integer := Minutes_Now;
+      Total_K : long;
    begin
+      --  Out may not have been opened yet: it is read first, as Empty does.
+      if Open (Folder, Total_K) < 0 then
+         return 0;
+      end if;
       declare
          B : constant Box_Access := Boxes (Folder);
       begin

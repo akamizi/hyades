@@ -926,6 +926,14 @@ extern "C" int gd_filing_poll(char *buf, int cap, int *running);
 class Interface {
  public:
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
+    // Each step of the start that takes long goes in the log, to find why a
+    // start is slow.
+    QElapsedTimer started;
+    started.start();
+    const auto step = [&started](const char *what) {
+      const qint64 ms = started.restart();
+      if (ms >= 50) logf("start: %s took %lld ms", what, ms);
+    };
     window_.setWindowTitle("GrumpyDove");
     window_.resize(1100, 720);
     window_.restoreGeometry(
@@ -940,7 +948,9 @@ class Interface {
                        for (auto &entry : views_)
                          if (entry.second.sub == active) view_ = &entry.second;
                      });
+    step("main window");
     loadOptions();
+    step("options");
     read_changed = [this](int folder) { markLater(folder); };
     offline_label_ = new QLabel("Offline");
     window_.statusBar()->addPermanentWidget(offline_label_);
@@ -948,9 +958,12 @@ class Interface {
     // Attachments opened last time: their programs are done with them.
     QDir(openedPath()).removeRecursively();
     buildMailboxes();
+    step("tool windows");
     buildMenus();
+    step("menus");
     buildToolBar();
     applyDisplay();
+    step("toolbar and display");
     close_guard_ = new CloseGuard(&window_);
     close_guard_->allow = [this] {
       if (!mayQuit()) return false;
@@ -962,6 +975,7 @@ class Interface {
     // The tool windows as they were left, before the mailboxes open over them;
     // those whose rows are read on opening are opened, not just shown.
     wazoo_.restore(QSettings("GrumpyDove", "GrumpyDove"));
+    step("tool windows' places");
     // Right-click on a tool's tab: its Wazoo menu; elsewhere, Qt's own.
     window_.setContextMenuPolicy(Qt::CustomContextMenu);
     QObject::connect(&window_, &QWidget::customContextMenuRequested, &window_,
@@ -980,7 +994,9 @@ class Interface {
                        delete menu;
                      });
     openIn();
+    step("In");
     reopen();
+    step("mailboxes open at the last exit");
     auto_check_ = new QTimer(&window_);
     QObject::connect(auto_check_, &QTimer::timeout, &window_, [this] {
       autoCheck();
@@ -992,6 +1008,7 @@ class Interface {
         QGuiApplication::platformName() != "offscreen")
       QTimer::singleShot(800, &window_, [this] { tipOfTheDay(); });
     window_.show();
+    step("showing the main window");
     new PlaceMemory(&window_, "main/geometry", false);
     if (view_) view_->table->setFocus();
   }
@@ -8792,7 +8809,10 @@ class Interface {
     if (name.size() > 64) return "At most 64 characters";
     if (name.contains('/') || name.startsWith('.') || name.endsWith(".html"))
       return "No /, no . at the start, no .html at the end";
-    for (const QString &taken : signatureNames() << "None")
+    // A named list: a range-for over "signatureNames() << x" would walk a
+    // reference to a temporary already destroyed.
+    const QStringList taken_names = signatureNames() << "None";
+    for (const QString &taken : taken_names)
       if (taken.compare(name, Qt::CaseInsensitive) == 0) return "There is a signature " + taken;
     return {};
   }
