@@ -12,6 +12,8 @@ and only the files it lacks are uploaded, so that a run may be repeated."""
 
 import base64
 import hashlib
+import time
+import http.client
 import json
 import os
 import sys
@@ -119,9 +121,11 @@ def main():
                 with urllib.request.urlopen(url, timeout=300) as answer:
                     got = hashlib.sha256(answer.read()).hexdigest()
                 break
-            except OSError as error:
+            except (OSError, http.client.HTTPException) as error:
+                # A download cut short (IncompleteRead) is tried again too.
                 if attempt == 2:
                     fail("cannot download %s: %s" % (name, error))
+                time.sleep(10 * (attempt + 1))
         if got != digest:
             fail("%s downloaded does not match SHA256SUMS" % name)
         print("%s: OK" % name)
