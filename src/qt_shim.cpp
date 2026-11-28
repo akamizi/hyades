@@ -5,6 +5,7 @@
 #include "html_view.h"
 #include "styled_edit.h"
 #include "qt_shim.h"
+#include "wazoo.h"
 
 #include <QtDBus>
 #include <hunspell.h>
@@ -944,9 +945,30 @@ class Interface {
     close_guard_->allow = [this] {
       if (!mayQuit()) return false;
       keepOpen();
+      keepTools();
       return true;
     };
     window_.installEventFilter(close_guard_);
+    // The tool windows as they were left, before the mailboxes open over them;
+    // those whose rows are read on opening are opened, not just shown.
+    wazoo_.restore(QSettings("GrumpyDove", "GrumpyDove"));
+    // Right-click on a tool's tab: its Wazoo menu; elsewhere, Qt's own.
+    window_.setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(&window_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &) {
+                       const QPoint at = QCursor::pos();
+                       const QString key = wazoo_.keyAt(QApplication::widgetAt(at), at);
+                       if (!key.isEmpty()) {
+                         QMenu menu;
+                         wazoo_.fillMenu(&menu, key);
+                         menu.exec(at);
+                         return;
+                       }
+                       QMenu *menu = window_.createPopupMenu();
+                       if (!menu) return;
+                       menu->exec(at);
+                       delete menu;
+                     });
     openIn();
     reopen();
     auto_check_ = new QTimer(&window_);
@@ -1477,7 +1499,7 @@ class Interface {
     loadBook();
     loadRemote();
     QStringList items;
-    if (book_sub_ && mdi_.activeSubWindow() == book_sub_ && book_table_) {
+    if (wazoo_.isActive("book") && book_table_) {
       QList<int> rows;
       for (const QModelIndex &index : book_table_->selectionModel()->selectedRows())
         rows << index.row();
@@ -1834,7 +1856,7 @@ class Interface {
     add(special, "Change &Password...", {}, [this] { changePassword(); });
 
     QMenu *tools = bar->addMenu("T&ools");
-    add(tools, "&Mailboxes", {}, [this] { showDock(mail_dock_); });
+    add(tools, "&Mailboxes", {}, [this] { wazoo_.show("mailboxes"); });
     add(tools, "&Personalities", {}, [this] { openAccount(); });
     add(tools, "&Options...", {}, [this] { openOptions(); });
     add(tools, "&Task Status", {}, [this] { openTasks(); });
@@ -3006,11 +3028,7 @@ class Interface {
   }
 
   void buildMailboxes() {
-    auto *dock = new QDockWidget("Mailboxes", &window_);
-    mail_dock_ = dock;
-    dock->setFeatures(QDockWidget::DockWidgetMovable |
-                      QDockWidget::DockWidgetFloatable);
-    auto *tree = new MailboxTree(dock);
+    auto *tree = new MailboxTree(nullptr);
     tree->dropped = [this](int target) {
       // Not inside the drag, whose own loop still refers to the table's rows.
       QTimer::singleShot(0, &window_, [this, target] { moveSelected(target); });
@@ -3041,10 +3059,86 @@ class Interface {
                      [this](QTreeWidgetItem *item, int) {
                        openMailbox(item->data(0, Qt::UserRole).toInt());
                      });
-    dock->setWidget(tree);
-    dock->setMinimumWidth(170);
-    window_.addDockWidget(Qt::LeftDockWidgetArea, dock);
-    buildPersonalities(dock);
+    tree->setMinimumWidth(170);
+    // As Eudora 7 starts, three groups: Mailboxes and Personalities docked
+    // on the left, 180 wide, Mailboxes in front; Task Status docked at the
+    // bottom, 80 high, its tabs on the left, hidden; Address Book and Filter
+    // Report one MDI window the size of the area, hidden.
+    left_group_ = wazoo_.addGroup(wazoo::Mode::Docked);
+    wazoo_.add("mailboxes", "Mailboxes", tree, left_group_);
+    buildPersonalities();
+    wazoo_.show("personalities");
+    wazoo_.show("mailboxes");  // last, so it is the tab in front
+    window_.resizeDocks({wazoo_.dock("mailboxes")}, {180}, Qt::Horizontal);
+    // On Wayland a floating dock cannot be dragged back: the Tools menu docks it.
+    wazoo_.dock_floating_on_show = QGuiApplication::platformName().startsWith("wayland");
+    buildTools();
+  }
+
+  // Task Status, Filter Report and Address Book: their pages are made once,
+  // empty, and live as long as the program; Tools shows them.
+  void buildTools() {
+    wazoo_.sub_created = [this](const QString &name, QMdiSubWindow *sub) {
+      const QString memory = "wazoo/" + name;
+      const QSettings o("GrumpyDove", "GrumpyDove");
+      const QRect area = mdi_.viewport()->rect();
+      if (o.value(memory + "/geometry").toRect().isValid()) {
+        placeSub(sub, memory);
+      } else if (name == QString("window-%1").arg(mdi_group_) && !area.isEmpty()) {
+        // Eudora's first MDI group, Address Book and Filter Report, fills the area.
+        sub->setGeometry(0, 0, area.width(), std::max(area.height(), 355));
+      }
+      if (o.value(memory + "/maximized").toBool()) sub->setWindowState(Qt::WindowMaximized);
+      new PlaceMemory(sub, memory, true);
+    };
+    // A tool coming in front reads its rows; the Address Book reads its
+    // files again each time its window opens: the server's book may have
+    // changed meanwhile.
+    wazoo_.showing = [this](const QString &key, bool opened) {
+      if (key == "book") {
+        if (opened || !book_loaded_) {
+          loadBook();
+          loadRemote();
+          book_loaded_ = true;
+        }
+        refreshBook();
+      } else if (key == "report") {
+        refreshReport();
+      } else if (key == "tasks") {
+        refreshTasks();
+      } else if (key == "personalities") {
+        refreshPersonalities();
+      }
+    };
+    mdi_group_ = wazoo_.addGroup(wazoo::Mode::Mdi, Qt::LeftDockWidgetArea, QSize(900, 360));
+    bottom_group_ = wazoo_.addGroup(wazoo::Mode::Docked, Qt::BottomDockWidgetArea,
+                                    QSize(640, 420), QTabWidget::West);
+    buildTasks();
+    buildBook();  // before Filter Report: the order of their tabs, as Eudora's
+    buildReport();
+  }
+
+  // Where the MDI window kept under memory was, inside the area as it is now.
+  void placeSub(QMdiSubWindow *sub, const QString &memory) {
+    const QSettings o("GrumpyDove", "GrumpyDove");
+    QRect place = o.value(memory + "/geometry").toRect();
+    // Inside the area as it is now: the main window may have shrunk.
+    const QRect area = mdi_.viewport()->rect();
+    if (place.isValid() && window_.isVisible() && !area.isEmpty()) {
+      place.setSize(place.size().boundedTo(area.size()));
+      place.moveTo(qBound(area.left(), place.left(), area.right() - place.width() + 1),
+                   qBound(area.top(), place.top(), area.bottom() - place.height() + 1));
+    }
+    if (place.isValid()) sub->setGeometry(place);
+  }
+
+  // The arrangement of the tool windows, for the next start.
+  void keepTools() {
+    QSettings settings("GrumpyDove", "GrumpyDove");
+    wazoo_.save(settings);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+      logf("ERR wazoo: cannot write %s\n", qPrintable(settings.fileName()));
   }
 
   QToolButton *barButton(QHBoxLayout *layout, const QString &label) {
@@ -3842,7 +3936,7 @@ class Interface {
   }
 
   void refreshBook() {
-    if (!book_table_) return;
+    if (!book_table_ || !book_loaded_) return;
     const auto keys = keyring();
     book_table_->setRowCount(contacts_.size() + remote_.size());
     for (int i = 0; i < contacts_.size(); ++i) {
@@ -4231,13 +4325,7 @@ class Interface {
     say(QString("%1 %2 the Recipient List").arg(changed).arg(on ? "added to" : "removed from"));
   }
 
-  void openBook() {
-    if (book_sub_) {
-      mdi_.setActiveSubWindow(book_sub_);
-      return;
-    }
-    loadBook();
-    loadRemote();
+  void buildBook() {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
@@ -4320,13 +4408,13 @@ class Interface {
       saveBook();
       refreshBook();
     });
-    book_sub_ = child(page, "Address Book", book_table_);
-    book_sub_->resize(900, 360);
-    QObject::connect(book_sub_, &QObject::destroyed, &window_, [this] {
-      book_sub_ = nullptr;
-      book_table_ = nullptr;
-    });
+    wazoo_.add("book", "Address Book", page, mdi_group_);
+  }
+
+  void openBook() {
+    wazoo_.show("book");  // reads the book when it opens (showing)
     refreshBook();
+    book_table_->setFocus();
   }
 
   void refreshKeys() {
@@ -5122,16 +5210,8 @@ class Interface {
           QStringList{a.name, a.user + "@" + serverOf(a)}));
   }
 
-  // Dragging a floating window back cannot work on Wayland, where Qt is not
-  // told where the window is: the Tools menu puts it back in its place.
-  void showDock(QDockWidget *dock) {
-    dock->setFloating(false);
-    dock->show();
-    dock->raise();
-  }
-
   void showPersonalities() {
-    showDock(people_dock_);
+    wazoo_.show("personalities");
     refreshPersonalities();
   }
 
@@ -5217,22 +5297,15 @@ class Interface {
     else if (chosen == fresh) newAccountWizard();
   }
 
-  void buildPersonalities(QDockWidget *mailboxes) {
-    people_dock_ = new QDockWidget("Personalities", &window_);
-    people_dock_->setFeatures(QDockWidget::DockWidgetMovable |
-                              QDockWidget::DockWidgetFloatable);
-    people_list_ = new QTreeWidget(people_dock_);
+  void buildPersonalities() {
+    people_list_ = new QTreeWidget;
     people_list_->setColumnCount(2);
     people_list_->setHeaderLabels({"Persona", "Account"});
     people_list_->setRootIsDecorated(false);
     people_list_->setUniformRowHeights(true);
     people_list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     people_list_->setContextMenuPolicy(Qt::CustomContextMenu);
-    people_dock_->setWidget(people_list_);
-    window_.addDockWidget(Qt::LeftDockWidgetArea, people_dock_);
-    window_.setTabPosition(Qt::LeftDockWidgetArea, QTabWidget::South);
-    window_.tabifyDockWidget(mailboxes, people_dock_);
-    mailboxes->raise();
+    wazoo_.add("personalities", "Personalities", people_list_, left_group_);
     QObject::connect(people_list_, &QTreeWidget::itemActivated, &window_,
                      [this](QTreeWidgetItem *item, int) {
       if (QFile::exists(accountPath()) && !account_ready_) openAccount();
@@ -5351,8 +5424,10 @@ class Interface {
     r.password->setEchoMode(QLineEdit::Password);
     r.password->setPlaceholderText("the same as the login password");
     r.authenticate->setChecked(a.authenticate);
-    r.security->addItems({"STARTTLS", "SSL/TLS"});
-    r.security->setCurrentIndex(a.security == 2 ? 1 : 0);
+    // None: plain SMTP, only to a server on this machine (127.0.0.1, ::1,
+    // localhost), such as a local relay; sending refuses any other host.
+    r.security->addItems({"STARTTLS", "SSL/TLS", "None (this machine only)"});
+    r.security->setCurrentIndex(a.security == 2 ? 1 : a.security == 0 ? 2 : 0);
     // A port the user chose stays; only the two usual ones follow the choice.
     QSpinBox *port = r.port;
     QObject::connect(r.security, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -5407,7 +5482,7 @@ class Interface {
   static void readSmtp(const SmtpRows &r, Account &a) {
     a.host = r.host->text().trimmed();
     a.port = r.port->value();
-    a.security = r.security->currentIndex() == 1 ? 2 : 1;
+    a.security = r.security->currentIndex() == 1 ? 2 : r.security->currentIndex() == 2 ? 0 : 1;
     a.authenticate = r.authenticate->isChecked();
     a.smtp_user = r.user->text().trimmed();
     a.smtp_password = r.password->text();
@@ -5529,9 +5604,16 @@ class Interface {
     f_in->addRow("Incoming Server:", incoming);
     f_in->addRow("Configuration:", protocol);
     f_in->addRow("Encryption:", in_security);
-    p_in->registerField("incoming*", incoming);
+    // No incoming server: a personality that only sends, as through a
+    // relay on this machine; Check Mail passes it by.
+    incoming->setPlaceholderText("none: this personality only sends");
     p_in->check = [&, this] {
-      const bool ok = protocol->currentIndex() == 1 || !user->text().trimmed().isEmpty();
+      if (protocol->currentIndex() == 1 && incoming->text().trimmed().isEmpty()) {
+        warn("JMAP needs its server");
+        return false;
+      }
+      const bool ok = protocol->currentIndex() == 1 || incoming->text().trimmed().isEmpty() ||
+                      !user->text().trimmed().isEmpty();
       if (!ok) warn("An IMAP account needs its login name: go Back to it");
       return ok;
     };
@@ -5830,23 +5912,26 @@ class Interface {
     say(state);
   }
 
-  void openTasks() {
-    if (tasks_sub_) {
-      mdi_.setActiveSubWindow(tasks_sub_);
-      return;
-    }
+  void buildTasks() {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     tasks_table_ = table({"Subject", "To", "State"});
     tasks_table_->setColumnWidth(0, 260);
     tasks_table_->setColumnWidth(1, 180);
     outer->addWidget(tasks_table_);
-    tasks_sub_ = child(page, "Task Status", tasks_table_);
-    QObject::connect(tasks_sub_, &QObject::destroyed, &window_, [this] {
-      tasks_sub_ = nullptr;
-      tasks_table_ = nullptr;
-    });
+    wazoo_.add("tasks", "Task Status", page, bottom_group_);
+  }
+
+  void openTasks() {
     refreshTasks();
+    const bool first = !wazoo_.shown("tasks") && !tasks_sized_;
+    wazoo_.show("tasks");
+    // Eudora's height for it, the first time, unless a saved layout says.
+    if (first && wazoo_.mode("tasks") == wazoo::Mode::Docked &&
+        !QSettings("GrumpyDove", "GrumpyDove").contains("wazoo/layout"))
+      window_.resizeDocks({wazoo_.dock("tasks")}, {80}, Qt::Vertical);
+    tasks_sized_ = true;
+    tasks_table_->setFocus();
   }
 
   void refreshTasks() {
@@ -6243,11 +6328,7 @@ class Interface {
     });
   }
 
-  void openReport() {
-    if (report_sub_) {
-      mdi_.setActiveSubWindow(report_sub_);
-      return;
-    }
+  void buildReport() {
     auto *page = new QWidget;
     QVBoxLayout *outer = sheet(page);
     QHBoxLayout *bar = commandBar(outer);
@@ -6257,12 +6338,13 @@ class Interface {
     report_table_ = table({"Subject", "From", "To", "State"});
     report_table_->setColumnWidth(0, 340);
     outer->addWidget(report_table_);
-    report_sub_ = child(page, "Filter Report", report_table_);
-    QObject::connect(report_sub_, &QObject::destroyed, &window_, [this] {
-      report_sub_ = nullptr;
-      report_table_ = nullptr;
-    });
+    wazoo_.add("report", "Filter Report", page, mdi_group_);
+  }
+
+  void openReport() {
     refreshReport();
+    wazoo_.show("report");
+    report_table_->setFocus();
   }
 
 
@@ -6467,18 +6549,7 @@ class Interface {
     sub->resize(820, 520);
     const QString memory =
         "box/window/" + QString::fromLatin1(QUrl::toPercentEncoding(folderPath(folder)));
-    {
-      const QSettings o("GrumpyDove", "GrumpyDove");
-      QRect place = o.value(memory + "/geometry").toRect();
-      // Inside the area as it is now: the main window may have shrunk.
-      const QRect area = mdi_.viewport()->rect();
-      if (place.isValid() && window_.isVisible() && !area.isEmpty()) {
-        place.setSize(place.size().boundedTo(area.size()));
-        place.moveTo(qBound(area.left(), place.left(), area.right() - place.width() + 1),
-                     qBound(area.top(), place.top(), area.bottom() - place.height() + 1));
-      }
-      if (place.isValid()) sub->setGeometry(place);
-    }
+    placeSub(sub, memory);
     View &view = views_[folder];
     view = View{sub, table, model, counter, preview, read_timer};
     QObject::connect(table->selectionModel(), &QItemSelectionModel::selectionChanged,
@@ -7936,6 +8007,7 @@ class Interface {
 
   QMainWindow window_;
   QMdiArea mdi_;
+  wazoo::Host wazoo_{window_, mdi_};
   struct OpenMessage {
     int folder;
     int id;
@@ -7952,7 +8024,6 @@ class Interface {
   bool filing_asked_ = false, filing_queue_asked_ = false;
   int filing_moved_ = 0, filing_left_ = 0;
   QList<QPair<int, int>> filing_new_;   // arrivals of this check, to be filed
-  QMdiSubWindow *report_sub_ = nullptr;
   struct Batch {
     int who;
     QByteArray items;
@@ -8040,8 +8111,6 @@ class Interface {
   QList<int> send_only_;
   QString as_from_;
   QList<Batch> batches_;
-  QDockWidget *people_dock_ = nullptr;
-  QDockWidget *mail_dock_ = nullptr;
   QTreeWidget *mail_tree_ = nullptr;
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
   QAction *menu_in_ = nullptr;           // Mailbox > In
@@ -8057,7 +8126,6 @@ class Interface {
   QTimer *send_timer_ = nullptr;
   QTimer *check_timer_ = nullptr;
   int check_new_ = 0, check_errors_ = 0;
-  QMdiSubWindow *tasks_sub_ = nullptr;
   QTableWidget *tasks_table_ = nullptr;
   QMdiSubWindow *find_sub_ = nullptr;
   QTableWidget *find_table_ = nullptr;
@@ -8072,7 +8140,9 @@ class Interface {
   bool find_limited_ = false, find_rebuilding_ = false;
   QTableWidget *report_table_ = nullptr;
   QList<Contact> contacts_;
-  QMdiSubWindow *book_sub_ = nullptr;
+  int left_group_ = -1, mdi_group_ = -1, bottom_group_ = -1;  // Eudora's first groups
+  bool book_loaded_ = false;  // read the first time the Address Book shows
+  bool tasks_sized_ = false;  // Task Status was given Eudora's height
   QTableWidget *book_table_ = nullptr;
   QMdiSubWindow *keys_sub_ = nullptr;
   QTableWidget *keys_table_ = nullptr;

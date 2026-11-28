@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a beta: version 1.0.0-beta14.
+This is a beta: version 1.0.0-beta15.
 
 ## Getting a package
 
@@ -166,6 +166,13 @@ address of the server's JMAP session, and mail goes out through that
 server too, with no SMTP. Leave the login name empty to use the password
 as an API token, as Fastmail's.
 
+A personality may have no incoming server: it only sends, Check Mail
+passes it by. Its outgoing server's Encryption may then be None (this
+machine only), plain SMTP to a server on `127.0.0.1`, `::1` or
+`localhost`, such as a local relay or [mordor](https://git.keinpfusch.net/loweel/mordor)'s
+`127.0.0.1:2525`; any other server is refused, so nothing goes in the clear
+over a network.
+
 Junk mail is filtered with bogofilter (Tools > Options > Junk Mail, off
 at first): what arrives in an account's In is scored, the score shown in
 the Junk column, and junk goes to the account's junk mailbox on the
@@ -199,6 +206,24 @@ The Address Book takes nicknames and groups, as Eudora's did: a nickname
 written in To, Cc or Bcc becomes its addresses when the message is
 queued, and the entries on the Recipient List are at hand in Message >
 New Message To, Forward To, Redirect To and Edit > Insert Recipient.
+
+The tool windows, Mailboxes, Personalities, Task Status, Filter Report and
+the Address Book, are Wazoo windows as Eudora's were. They live in
+groups: a group is one window of tabs, one per tool, and it is the group
+that is docked on a side of the main window, floats, or is an ordinary
+window inside the main one. Right-click a title bar or a tab for
+Eudora's menu: Docked, Floating, MDI Child and Hide act on the whole
+group, Tab Location chooses where its tabs go, and Show Single Tab
+whether a group of one tool shows its tab. Drag a tab onto another
+group's tab or window and the tool joins it; along its own tabs, it
+moves among them; onto the free part of the main window's area or onto
+the status bar, it becomes a window of its own. A group left with no
+tool goes. Closing a group hides all its tools; the Tools menu brings
+each back where it was. The groups are kept from one run to the next.
+The first arrangement is Eudora 7's: Mailboxes and Personalities docked
+on the left, Task Status docked at the bottom with its tabs on the left,
+the Address Book and Filter Report as tabs of one window inside the main
+one.
 
 A message may be written with styles, from the formatting toolbar or Edit
 > Text: fonts, sizes, colours, alignment, indents, bulleted lists, links

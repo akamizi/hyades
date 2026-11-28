@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~beta14
+VERSION := 1.0.0~beta15
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so
@@ -16,10 +16,20 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all run clean desktop deps deb rpm-deps rpm appimage
+.PHONY: all check run clean desktop deps deb rpm-deps rpm appimage
+
+QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
 all:
-	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -XQT_INCLUDE=/usr/include/$(MULTIARCH)/qt6
+	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -XQT_INCLUDE=$(QT_INCLUDE)
+
+# The tests of the parts that stand alone, run without a screen.
+check:
+	mkdir -p obj
+	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
+		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/wazoo_test.cpp \
+		-o obj/wazoo_test -lQt6Widgets -lQt6Gui -lQt6Core
+	QT_QPA_PLATFORM=offscreen ./obj/wazoo_test
 
 # What building needs, on Debian.
 deps:

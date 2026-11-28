@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static volatile int gd_smtp_stop = 0;
 
@@ -87,13 +88,27 @@ int gd_smtp_send(const char *host, int port, const char *username,
     return CURLE_BAD_FUNCTION_ARGUMENT;
   }
 
+  /*  No encryption only to this machine: nothing, a password least of
+      all, goes in the clear over a network. */
+  if (security == 0 && strcmp(host, "127.0.0.1") != 0 && strcmp(host, "::1") != 0 &&
+      strcmp(host, "[::1]") != 0 && strcasecmp(host, "localhost") != 0) {
+    if (detail != NULL && detail_size > 0) {
+      snprintf(detail, detail_size,
+               "no encryption is only for a server on this machine (127.0.0.1, ::1, localhost)");
+    }
+    return CURLE_UNSUPPORTED_PROTOCOL;
+  }
+
   handle = curl_easy_init();
   if (handle == NULL) {
     return CURLE_FAILED_INIT;
   }
 
-  snprintf(url, sizeof url, "%s://%s:%d", security == 2 ? "smtps" : "smtp",
-           host, port);
+  /*  An IPv6 address goes in brackets in the URL. */
+  if (strchr(host, ':') != NULL && host[0] != '[')
+    snprintf(url, sizeof url, "%s://[%s]:%d", security == 2 ? "smtps" : "smtp", host, port);
+  else
+    snprintf(url, sizeof url, "%s://%s:%d", security == 2 ? "smtps" : "smtp", host, port);
 
   body.data = message;
   body.remaining = message_length;
