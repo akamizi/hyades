@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc9.
+This is a release candidate: version 1.0.0-rc10.
 
 ## Getting a package
 
@@ -231,6 +231,14 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Tools > Options > BossWatch is Eudora's: before a message is queued, it
+asks when the message goes to an address on your BossWatch list, outside
+the domains you name, inside the ones you watch, to more recipients than
+you allow, or is a Reply to All, as you choose. Tools > Statistics counts
+by day what came, went, was replied to, forwarded, redirected and
+deleted, for today, the last week, the month, the year and since the
+start; the counts stay in `~/.local/share/GrumpyDove/statistics.ini`.
 
 Mailbox > New... and Transfer > New... make a mailbox (or, from Mailbox, a
 folder) wherever you choose; from Transfer, the messages chosen go into

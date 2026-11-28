@@ -2092,6 +2092,7 @@ class Interface {
     add(tools, "&Personalities", {}, [this] { openAccount(); });
     add(tools, "&Options...", {}, [this] { openOptions(); });
     add(tools, "&Task Status", {}, [this] { openTasks(); });
+    add(tools, "Stat&istics", {}, [this] { openStatistics(); });
     add(tools, "Task &Errors", {}, [this] { openTaskErrors(); });
     QAction *active = tools->addMenu("&Filters")->addAction("&Active");
     active->setCheckable(true);
@@ -2303,6 +2304,13 @@ class Interface {
     open_new_ = o.value("opennew", false).toBool();
     filter_report_ = o.value("filterreport", true).toBool();
     task_front_ = o.value("taskfront", true).toBool();
+    boss_list_ = o.value("boss/list").toString();
+    boss_outside_ = o.value("boss/outside").toString();
+    boss_inside_ = o.value("boss/inside").toString();
+    boss_warn_outside_ = o.value("boss/warnoutside", false).toBool();
+    boss_warn_inside_ = o.value("boss/warninside", false).toBool();
+    boss_many_ = o.value("boss/many", 0).toInt();
+    boss_reply_all_ = o.value("boss/replyall", false).toBool();
     warn_unread_ = o.value("warn/unread", true).toBool();
     warn_queued_ = o.value("warn/queued", true).toBool();
     warn_trash_ = o.value("warn/trash", true).toBool();
@@ -2800,6 +2808,24 @@ class Interface {
     QCheckBox *open_box = check(f, "Open mailbox", open_new_);
     QCheckBox *report = check(f, "Generate filter report", filter_report_);
 
+    f = page("BossWatch", "Warnings before a message is queued, as Eudora's BossWatch.");
+    auto *b_list = new QLineEdit(boss_list_);
+    b_list->setPlaceholderText("boss@example.com, chief@example.com");
+    f->addRow("BossWatch list:", b_list);
+    QCheckBox *b_outside = check(f, "Warn when addressing outside these domains:", boss_warn_outside_);
+    auto *b_out_list = new QLineEdit(boss_outside_);
+    b_out_list->setPlaceholderText("example.com, example.org");
+    f->addRow("", b_out_list);
+    QCheckBox *b_inside = check(f, "Warn when addressing inside these domains:", boss_warn_inside_);
+    auto *b_in_list = new QLineEdit(boss_inside_);
+    f->addRow("", b_in_list);
+    auto *b_many = new QSpinBox;
+    b_many->setRange(0, 1000);
+    b_many->setSpecialValueText("Never");
+    b_many->setValue(boss_many_);
+    f->addRow("Warn when sending to more than:", b_many);
+    QCheckBox *b_all = check(f, "Warn when I do a Reply to All", boss_reply_all_);
+
     f = page("Background Tasks", "The Task Status window.");
     QCheckBox *front = check(f, "Bring Task Errors to front on errors", task_front_);
 
@@ -2850,6 +2876,17 @@ class Interface {
     keep("opennew", open_box, open_new_);
     keep("filterreport", report, filter_report_);
     keep("taskfront", front, task_front_);
+    keep("boss/warnoutside", b_outside, boss_warn_outside_);
+    keep("boss/warninside", b_inside, boss_warn_inside_);
+    keep("boss/replyall", b_all, boss_reply_all_);
+    boss_list_ = b_list->text().trimmed();
+    boss_outside_ = b_out_list->text().trimmed();
+    boss_inside_ = b_in_list->text().trimmed();
+    boss_many_ = b_many->value();
+    o.setValue("boss/list", boss_list_);
+    o.setValue("boss/outside", boss_outside_);
+    o.setValue("boss/inside", boss_inside_);
+    o.setValue("boss/many", boss_many_);
     keep("warn/unread", w_unread, warn_unread_);
     keep("warn/queued", w_queued, warn_queued_);
     keep("warn/trash", w_trash, warn_trash_);
@@ -3733,6 +3770,7 @@ class Interface {
         return;
     }
     noteOrigins(folderOf(view_));
+    countStat("deleted", int(selectedRows().size()));
     moveSelected(trash);
   }
 
@@ -6437,6 +6475,7 @@ class Interface {
         }
       }
       filing_new_ << qMakePair(folder, id);
+      countStat("received");
       if (!entry.seen) {
         ++fresh;
         fresh_folder = folder;
@@ -6776,6 +6815,7 @@ class Interface {
         send_any_ = true;
       }
       cb_.send_done(send_folder_, id, sent ? 1 : 0);
+      if (sent) countStat("sent");
       if (!sent) logf("ERR send: message %d: %s", id, qPrintable(state));
       // Options > Composing Mail, "Keep copies": off, the sent one goes to Trash.
       if (sent && !keep_copies_) {
@@ -7892,6 +7932,7 @@ class Interface {
       compose(joined.to, withPrefix("Re:", header(folder, ids.first(), "subject")),
               joined.content + extra, 1, folder, ids.first(), -1, "", joined.cc,
               copy_priority_ ? priorityOf(folder, ids.first()) : 3);
+      if (Composer *c = activeComposer()) c->to_all = all;
       return;
     }
     int folder = 0, id = 0;
@@ -7905,6 +7946,7 @@ class Interface {
     compose(r.to, withPrefix("Re:", header(folder, id, "subject")), r.content + extra,
             1, folder, id, -1, "", r.cc,
             copy_priority_ ? priorityOf(folder, id) : 3, "", r.excerpt);
+    if (Composer *c = activeComposer()) c->to_all = all;
   }
 
   void forward(const QString &to = "") {
@@ -8050,6 +8092,7 @@ class Interface {
     QComboBox *priority;
     QComboBox *encoding;
     QString stationery = {};  // opened from the Stationery window, to be saved back
+    bool to_all = false;      // a Reply to All, for BossWatch
   };
 
   Composer *activeComposer() {
@@ -8133,6 +8176,16 @@ class Interface {
                       QMessageBox::Yes)
         return;
     }
+    if (queue && c->kind != 3) {
+      const QStringList why = bossWatch(text, c->to_all);
+      if (!why.isEmpty() &&
+          QMessageBox::question(&window_, "BossWatch",
+                                "This message " + why.join(";\n") + ".\n\nQueue it anyway?") !=
+              QMessageBox::Yes)
+        return;
+    }
+    if (queue) countStat(c->kind == 1 ? "replies" : c->kind == 2 ? "forwards"
+                         : c->kind == 3 ? "redirects" : "new");
     if (queue && spelling.warn && c->kind != 3) {
       int wrong = 0;
       for (const QString &line : unsigned_body.split('\n'))
@@ -8811,6 +8864,119 @@ class Interface {
     return c ? c->text : nullptr;
   }
 
+  // The addresses of a sheet's To, Cc and Bcc, nicknames opened, lower case.
+  QStringList recipientsOf(const QString &sheet) {
+    QStringList out;
+    loadBook();
+    std::function<void(const QString &, int)> take = [&](const QString &item, int depth) {
+      const QString t = item.trimmed();
+      if (t.isEmpty() || depth > 5) return;
+      const int lt = t.indexOf('<'), gt = t.indexOf('>', lt + 1);
+      const QString bare = lt >= 0 && gt > lt ? t.mid(lt + 1, gt - lt - 1).trimmed() : t;
+      if (bare.contains('@')) {
+        out << bare.toLower();
+        return;
+      }
+      for (const Contact &k : contacts_)
+        if (k.nickname.compare(bare, Qt::CaseInsensitive) == 0) {
+          for (const QString &part : k.address.split(',')) take(part, depth + 1);
+          return;
+        }
+    };
+    for (const QString &line : sheet.split('\n')) {
+      if (line.trimmed().isEmpty()) break;
+      const QString field = line.section(':', 0, 0).trimmed().toLower();
+      if (field == "to" || field == "cc" || field == "bcc")
+        for (const QString &item : line.section(':', 1).split(',')) take(item, 0);
+    }
+    out.removeDuplicates();
+    return out;
+  }
+
+  static QStringList listOf(const QString &text) {
+    QStringList out;
+    for (const QString &part : text.split(',', Qt::SkipEmptyParts))
+      if (!part.trimmed().isEmpty()) out << part.trimmed().toLower();
+    return out;
+  }
+
+  static bool inDomains(const QString &address, const QStringList &domains) {
+    const QString host = address.section('@', -1);
+    for (const QString &d : domains)
+      if (host == d || host.endsWith("." + d)) return true;
+    return false;
+  }
+
+  // Options > BossWatch, as Eudora's: why a message about to be queued asks
+  // first; empty, it goes as always.
+  QStringList bossWatch(const QString &sheet, bool to_all) {
+    QStringList why;
+    const QStringList to = recipientsOf(sheet);
+    const QStringList boss = listOf(boss_list_);
+    QStringList listed, outside, inside;
+    for (const QString &a : to) {
+      if (boss.contains(a)) listed << a;
+      if (boss_warn_outside_ && !boss_outside_.isEmpty() && !inDomains(a, listOf(boss_outside_)))
+        outside << a;
+      if (boss_warn_inside_ && !boss_inside_.isEmpty() && inDomains(a, listOf(boss_inside_)))
+        inside << a;
+    }
+    if (!listed.isEmpty()) why << "goes to addresses on your BossWatch list: " + listed.join(", ");
+    if (!outside.isEmpty()) why << "goes outside your domains: " + outside.mid(0, 5).join(", ");
+    if (!inside.isEmpty()) why << "goes inside the domains you watch: " + inside.mid(0, 5).join(", ");
+    if (boss_many_ > 0 && to.size() > boss_many_)
+      why << QString("goes to %1 recipients, more than %2").arg(to.size()).arg(boss_many_);
+    if (boss_reply_all_ && to_all) why << "is a Reply to All";
+    return why;
+  }
+
+  // Tools > Statistics, as Eudora's: counts by day in statistics.ini.
+  QString statsPath() const { return dataPath("statistics.ini"); }
+
+  void countStat(const char *what, int by = 1) {
+    if (by <= 0) return;
+    QSettings stats(statsPath(), QSettings::IniFormat);
+    const QString key = QDate::currentDate().toString(Qt::ISODate) + "/" + what;
+    stats.setValue(key, stats.value(key, 0).toInt() + by);
+  }
+
+  void openStatistics() {
+    const QSettings stats(statsPath(), QSettings::IniFormat);
+    const QStringList kinds = {"received", "sent", "new", "replies", "forwards", "redirects", "deleted"};
+    const QDate today = QDate::currentDate();
+    struct Span {
+      QString name;
+      QDate from;
+    };
+    const QList<Span> spans = {{"Today", today},
+                               {"Last 7 days", today.addDays(-6)},
+                               {"This month", QDate(today.year(), today.month(), 1)},
+                               {"This year", QDate(today.year(), 1, 1)},
+                               {"Since the start", QDate(1970, 1, 1)}};
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    QTableWidget *grid = table({"", "Received", "Sent", "New", "Replies", "Forwards", "Redirects", "Deleted"});
+    grid->setRowCount(spans.size());
+    for (int r = 0; r < spans.size(); ++r) {
+      QStringList cells{spans[r].name};
+      for (const QString &kind : kinds) {
+        long total = 0;
+        for (const QString &day : stats.childGroups()) {
+          const QDate d = QDate::fromString(day, Qt::ISODate);
+          if (d.isValid() && d >= spans[r].from && d <= today)
+            total += stats.value(day + "/" + kind, 0).toLongLong();
+        }
+        cells << QString::number(total);
+      }
+      fill(grid, r, cells);
+    }
+    grid->setColumnWidth(0, 120);
+    outer->addWidget(grid);
+    outer->addWidget(new QLabel("Counted on this machine, from rc10 on; nothing leaves it."));
+    QMdiSubWindow *sub = child(page, "Statistics", grid);
+    sub->resize(720, 260);
+  }
+
   // Window > Tile Horizontal / Vertical: the windows not minimized, one
   // under the other or side by side, filling the area.
   void tileWindows(bool horizontal) {
@@ -9371,6 +9537,9 @@ class Interface {
   bool show_toolbar_ = true, show_status_ = true, large_buttons_ = true;
   bool notify_ = true, alert_ = false, open_new_ = false, filter_report_ = true;
   bool task_front_ = true;
+  QString boss_list_, boss_outside_, boss_inside_;  // Options > BossWatch
+  bool boss_warn_outside_ = false, boss_warn_inside_ = false, boss_reply_all_ = false;
+  int boss_many_ = 0;
   bool warn_unread_ = true, warn_queued_ = true, warn_trash_ = true,
        warn_subject_ = true, warn_quit_ = true;
   QString message_font_;
