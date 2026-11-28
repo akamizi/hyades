@@ -988,6 +988,9 @@ class Interface {
     });
     auto_check_->start(60 * 1000);
     window_.statusBar()->showMessage("For Help, press F1");
+    if (QSettings("GrumpyDove", "GrumpyDove").value("help/tips", true).toBool() &&
+        QGuiApplication::platformName() != "offscreen")
+      QTimer::singleShot(800, &window_, [this] { tipOfTheDay(); });
     window_.show();
     new PlaceMemory(&window_, "main/geometry", false);
     if (view_) view_->table->setFocus();
@@ -1049,6 +1052,8 @@ class Interface {
       old[at]->deleteLater();
     }
     menu_boxes_.clear();
+    add(mailbox_menu_, "&New...", {}, [this] { newFromMenu(false); });
+    mailbox_menu_->addSeparator();
     for (int i : shown)
       if (folders[i].name != "In")
         menu_boxes_[i] = add(mailbox_menu_, menuLabel(folders[i].name), {},
@@ -1062,6 +1067,8 @@ class Interface {
     for (QMenu *menu : transfer_menu_->findChildren<QMenu *>(
              QString(), Qt::FindDirectChildrenOnly))
       menu->deleteLater();
+    add(transfer_menu_, "&New...", {}, [this] { newFromMenu(true); });
+    transfer_menu_->addSeparator();
     QList<QMenu *> levels{transfer_menu_};
     for (int i : shown) {
       const Folder &folder = folders[i];
@@ -2014,6 +2021,9 @@ class Interface {
                   [this](int i) { redirect(entryText(contacts_[i])); });
     QMenu *new_with = message->addMenu("New Message &With");
     QMenu *reply_with = message->addMenu("Reply W&ith");
+    QMenu *reply_all_with = message->addMenu("Reply to A&ll With");
+    QObject::connect(reply_all_with, &QMenu::aboutToShow, &window_,
+                     [this, reply_all_with] { fillStationery(reply_all_with, true, true); });
     QObject::connect(new_with, &QMenu::aboutToShow, &window_, [this, new_with] {
       fillStationery(new_with, false);
     });
@@ -2141,14 +2151,28 @@ class Interface {
     QMenu *windows = bar->addMenu("&Window");
     add(windows, "&Cascade", {}, [this] { mdi_.cascadeSubWindows(); });
     add(windows, "&Tile", {}, [this] { mdi_.tileSubWindows(); });
+    add(windows, "Tile &Horizontal", {}, [this] { tileWindows(true); });
+    add(windows, "Tile &Vertical", {}, [this] { tileWindows(false); });
+    add(windows, "&Arrange Icons", {}, [this] { arrangeIcons(); });
+    add(windows, "Send to &Back", {}, [this] {
+      if (QMdiSubWindow *sub = mdi_.activeSubWindow()) {
+        mdi_.activateNextSubWindow();
+        sub->lower();
+      }
+    });
     add(windows, "Cl&ose", Qt::CTRL | Qt::Key_W,
         [this] { mdi_.closeActiveSubWindow(); });
 
     QMenu *help = bar->addMenu("&Help");
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
+    add(help, "&Tip of the Day", {}, [this] { tipOfTheDay(); });
+    add(help, "&Report a Bug", {}, [this] {
+      followLink("https://git.keinpfusch.net/loweel/grumpydove/issues/new");
+    });
+    add(help, "&Insert System Configuration", {}, [this] { insertSystemConfiguration(); });
     add(help, "&About GrumpyDove", {}, [this] {
       QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove 1.0.0-beta13\n\nA mail client in the manner of Eudora "
+                         "GrumpyDove " GD_VERSION "\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.\n\n"
                          "Author: Uriel Fanelli uriel@keinpfusch.net\n"
                          "https://git.keinpfusch.net/loweel/grumpydove.git");
@@ -3029,6 +3053,45 @@ class Interface {
     for (int i = 0; i < accounts_.size(); ++i)
       if (i == 0 ? persona == "Dominant" : accounts_[i].name == persona) return i;
     return -1;
+  }
+
+  // Mailbox > New... and Transfer > New..., as Eudora's: a new mailbox (or
+  // folder) where the user says; from Transfer, the messages chosen go into
+  // it, when it is made here at once (on a server it comes at the next look).
+  void newFromMenu(bool transfer) {
+    QStringList places;
+    QList<int> numbers;
+    for (int i : shown)
+      if (cb_.can_hold(i)) {
+        places << QString(folders[i].depth * 2, ' ') + folders[i].name;
+        numbers << i;
+      }
+    if (numbers.isEmpty()) return;
+    bool ok = false;
+    const QString where = QInputDialog::getItem(&window_, transfer ? "Transfer to New" : "New",
+                                                "Inside:", places, 0, false, &ok);
+    if (!ok) return;
+    const int parent = numbers.value(places.indexOf(where), numbers.first());
+    if (!transfer) {
+      const auto kind = QMessageBox::question(&window_, "New", "A mailbox? (No: a folder)",
+                                              QMessageBox::Yes | QMessageBox::No |
+                                                  QMessageBox::Cancel);
+      if (kind == QMessageBox::Cancel) return;
+      newFolder(parent, kind == QMessageBox::Yes);
+      return;
+    }
+    if (cb_.can_hold(parent) == 2) {
+      say("On a server: make the mailbox first, then transfer to it");
+      newFolder(parent, true);
+      return;
+    }
+    const QSet<int> before(shown.cbegin(), shown.cend());
+    newFolder(parent, true);
+    for (int i : shown)
+      if (!before.contains(i) && cb_.has_box(i)) {
+        moveSelected(i);
+        return;
+      }
   }
 
   void newFolder(int parent, bool mailbox) {
@@ -8748,6 +8811,109 @@ class Interface {
     return c ? c->text : nullptr;
   }
 
+  // Window > Tile Horizontal / Vertical: the windows not minimized, one
+  // under the other or side by side, filling the area.
+  void tileWindows(bool horizontal) {
+    QList<QMdiSubWindow *> subs;
+    for (QMdiSubWindow *sub : mdi_.subWindowList(QMdiArea::StackingOrder))
+      if (sub->isVisible() && !sub->isMinimized()) subs << sub;
+    if (subs.isEmpty()) return;
+    const QRect area = mdi_.viewport()->rect();
+    const int n = int(subs.size());
+    for (int k = 0; k < n; ++k) {
+      QMdiSubWindow *sub = subs[k];
+      if (sub->isMaximized()) sub->showNormal();
+      if (horizontal) {
+        const int h = area.height() / n;
+        sub->setGeometry(0, k * h, area.width(), k == n - 1 ? area.height() - k * h : h);
+      } else {
+        const int w = area.width() / n;
+        sub->setGeometry(k * w, 0, k == n - 1 ? area.width() - k * w : w, area.height());
+      }
+    }
+  }
+
+  // Window > Arrange Icons: the minimized windows in a row at the bottom.
+  void arrangeIcons() {
+    const QRect area = mdi_.viewport()->rect();
+    int x = 0, y = area.bottom();
+    for (QMdiSubWindow *sub : mdi_.subWindowList()) {
+      if (!sub->isMinimized()) continue;
+      const QSize size = sub->size();
+      if (x > 0 && x + size.width() > area.width()) {
+        x = 0;
+        y -= size.height();
+      }
+      sub->move(x, y - size.height() + 1);
+      x += size.width();
+    }
+  }
+
+  // Help > Tip of the Day, as Eudora's, also at start unless turned off.
+  static const QStringList &tips() {
+    static const QStringList all = {
+        "Drag a Wazoo tab (Mailboxes, Signatures, Address Book...) onto another group, or "
+        "onto the empty area, to arrange the tool windows as you like.",
+        "Filters by similarity learn from you: move ten messages into a mailbox by hand, "
+        "and new mail like them goes there by itself.",
+        "Message > Change > Queueing sends a queued message on or after a date and time.",
+        "Ctrl+, on a To line completes the name you began into its address book entry.",
+        "Find Messages has Save Search: Edit > Find > Find Messages Using runs it again.",
+        "Message > Undelete puts the messages chosen in Trash back where they came from.",
+        "Right-click a signature or a stationery for New, Rename and Delete.",
+        "Task Errors keeps what went wrong in the background until you delete it.",
+        "Work Offline (File menu) keeps GrumpyDove off the network until you say.",
+        "Shift with Send swaps Send Immediately and Queue For Delivery for that message.",
+    };
+    return all;
+  }
+
+  void tipOfTheDay() {
+    QSettings o("GrumpyDove", "GrumpyDove");
+    int next = o.value("help/tip", 0).toInt();
+    QDialog dialog(&window_);
+    dialog.setWindowTitle("Tip of the Day");
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *text = new QLabel;
+    text->setWordWrap(true);
+    text->setMinimumSize(380, 90);
+    layout->addWidget(text);
+    auto *startup = new QCheckBox("Show tips at startup");
+    startup->setChecked(o.value("help/tips", true).toBool());
+    layout->addWidget(startup);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    QPushButton *more = buttons->addButton("Next Tip", QDialogButtonBox::ActionRole);
+    layout->addWidget(buttons);
+    const auto show = [&] {
+      text->setText(tips()[next % tips().size()]);
+      next = (next + 1) % int(tips().size());
+    };
+    show();
+    QObject::connect(more, &QPushButton::clicked, &dialog, show);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    dialog.exec();
+    o.setValue("help/tip", next);
+    o.setValue("help/tips", startup->isChecked());
+  }
+
+  // Help > Insert System Configuration, as Eudora's: what a bug report
+  // needs, in the message being written.
+  void insertSystemConfiguration() {
+    Composer *c = activeComposer();
+    if (!c) {
+      say("Insert System Configuration works in a message being written");
+      return;
+    }
+    const QString text =
+        QString("GrumpyDove %1, Qt %2, %3 (%4 %5), %6\n")
+            .arg(GD_VERSION, qVersion(), QSysInfo::prettyProductName(), QSysInfo::kernelType(),
+                 QSysInfo::kernelVersion(), QGuiApplication::platformName());
+    QTextCursor cursor = c->text->textCursor();
+    if (c->text->inHeader(cursor)) cursor.movePosition(QTextCursor::End);
+    cursor.insertText(text);
+    c->text->setTextCursor(cursor);
+  }
+
   // Edit > Text > Format Painter, as Eudora's: the first time it takes the
   // styles where the cursor is, the second gives them to the text chosen.
   void formatPainter() {
@@ -8924,11 +9090,11 @@ class Interface {
   }
 
   // A message from the stationery, or a reply with it.
-  void useStationery(const QString &name, bool as_reply) {
+  void useStationery(const QString &name, bool as_reply, bool to_all = false) {
     const QString sheet = fileText(dataPath("stationery/" + name));
     logf("stationery: %s", qPrintable(name));
     if (as_reply)
-      reply(false, "\n" + sheet.section("\n\n", 1));
+      reply(to_all, "\n" + sheet.section("\n\n", 1));
     else
       compose("", "", "", 0, -1, -1, -1, sheet, "", 3,
               fileText(dataPath("stationery-html/" + name)));
@@ -9042,14 +9208,14 @@ class Interface {
     refreshStationery();
   }
 
-  void fillStationery(QMenu *menu, bool as_reply) {
+  void fillStationery(QMenu *menu, bool as_reply, bool to_all = false) {
     menu->clear();
     const QStringList names = stationeryNames();
     if (names.isEmpty()) menu->addAction("(no stationery)")->setEnabled(false);
     for (const QString &name : names) {
       QAction *action = menu->addAction(menuLabel(name));
       QObject::connect(action, &QAction::triggered, &window_,
-                       [this, name, as_reply] { useStationery(name, as_reply); });
+                       [this, name, as_reply, to_all] { useStationery(name, as_reply, to_all); });
     }
   }
 

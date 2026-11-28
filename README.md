@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc8.
+This is a release candidate: version 1.0.0-rc9.
 
 ## Getting a package
 
@@ -231,6 +231,15 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Mailbox > New... and Transfer > New... make a mailbox (or, from Mailbox, a
+folder) wherever you choose; from Transfer, the messages chosen go into
+it. Message > Reply to All With replies to everyone with a stationery.
+Window has Eudora's Tile Horizontal and Tile Vertical, Arrange Icons for
+the minimized windows and Send to Back. Help has Tip of the Day (also at
+start, until you turn it off), Report a Bug and Insert System
+Configuration, which writes GrumpyDove's version, Qt's and the system's
+into the message being written.
 
 Link History (Tools > Link History, a tab beside the Address Book) keeps
 the web addresses you opened from GrumpyDove, newest first, at most 500:

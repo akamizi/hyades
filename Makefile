@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~rc8
+VERSION := 1.0.0~rc9
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so
@@ -21,7 +21,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
 all:
-	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -XQT_INCLUDE=$(QT_INCLUDE)
+	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -s -XQT_INCLUDE=$(QT_INCLUDE) -XGD_VERSION=$(subst ~,-,$(VERSION))
 
 # The tests of the parts that stand alone, run without a screen.
 check:

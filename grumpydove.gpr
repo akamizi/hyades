@@ -8,11 +8,13 @@ project Grumpydove is
    for Main use ("grumpydove.adb");
 
    Qt_Include := External ("QT_INCLUDE", "/usr/include/x86_64-linux-gnu/qt6");
+   Version    := External ("GD_VERSION", "dev");
 
    package Compiler is
       for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnatwa");
       for Default_Switches ("C++") use
         ("-O2", "-g", "-std=c++17", "-fPIC",
+         "-DGD_VERSION=""" & Version & """",
          "-I" & Qt_Include,
          "-I" & Qt_Include & "/QtCore",
          "-I" & Qt_Include & "/QtGui",
