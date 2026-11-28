@@ -2037,6 +2037,7 @@ class Interface {
     message->addSeparator();
     add(message, "&Delete", Qt::CTRL | Qt::Key_D, [this] { deleteSelected(); });
     add(message, "&Undelete", {}, [this] { undeleteSelected(); });
+    add(message, "&Mood", {}, [this] { tellMood(); });
     add(message, "&Junk", Qt::CTRL | Qt::SHIFT | Qt::Key_J, [this] { junkSelected(true); });
     add(message, "&Not Junk", {}, [this] { junkSelected(false); });
     QMenu *change = message->addMenu("&Change");
@@ -2304,6 +2305,7 @@ class Interface {
     open_new_ = o.value("opennew", false).toBool();
     filter_report_ = o.value("filterreport", true).toBool();
     task_front_ = o.value("taskfront", true).toBool();
+    mood_warn_ = qBound(0, o.value("mood/warn", 2).toInt(), 3);
     boss_list_ = o.value("boss/list").toString();
     boss_outside_ = o.value("boss/outside").toString();
     boss_inside_ = o.value("boss/inside").toString();
@@ -2808,6 +2810,15 @@ class Interface {
     QCheckBox *open_box = check(f, "Open mailbox", open_new_);
     QCheckBox *report = check(f, "Generate filter report", filter_report_);
 
+    f = page("MoodWatch", "How a message you write may be read, as Eudora's MoodWatch.");
+    auto *m_warn = new QComboBox;
+    m_warn->addItems({"Never", "At any heat (1 of 3)", "When heated (2 of 3)", "Only a flame (3 of 3)"});
+    m_warn->setCurrentIndex(mood_warn_);
+    f->addRow("Ask before queueing:", m_warn);
+    f->addRow(new QLabel("Words that wound, in English and Italian, and shouting:\n"
+                         "capitals and runs of !. Quoted lines and the signature\n"
+                         "do not count. Message > Mood tells it for any message."));
+
     f = page("BossWatch", "Warnings before a message is queued, as Eudora's BossWatch.");
     auto *b_list = new QLineEdit(boss_list_);
     b_list->setPlaceholderText("boss@example.com, chief@example.com");
@@ -2879,6 +2890,8 @@ class Interface {
     keep("boss/warnoutside", b_outside, boss_warn_outside_);
     keep("boss/warninside", b_inside, boss_warn_inside_);
     keep("boss/replyall", b_all, boss_reply_all_);
+    mood_warn_ = m_warn->currentIndex();
+    o.setValue("mood/warn", mood_warn_);
     boss_list_ = b_list->text().trimmed();
     boss_outside_ = b_out_list->text().trimmed();
     boss_inside_ = b_in_list->text().trimmed();
@@ -8184,6 +8197,19 @@ class Interface {
               QMessageBox::Yes)
         return;
     }
+    if (queue && c->kind != 3 && mood_warn_ > 0) {
+      QStringList found;
+      const int mood = moodOf(unsigned_body, &found);
+      static const char *const names[] = {"calm", "a little heated", "heated", "a flame"};
+      if (mood >= mood_warn_ &&
+          QMessageBox::question(
+              &window_, "MoodWatch",
+              QString("MoodWatch reads this message as %1 (%2 of 3): %3.\n\nQueue it anyway?")
+                  .arg(names[mood])
+                  .arg(mood)
+                  .arg(found.mid(0, 8).join(", "))) != QMessageBox::Yes)
+        return;
+    }
     if (queue) countStat(c->kind == 1 ? "replies" : c->kind == 2 ? "forwards"
                          : c->kind == 3 ? "redirects" : "new");
     if (queue && spelling.warn && c->kind != 3) {
@@ -8907,6 +8933,74 @@ class Interface {
     return false;
   }
 
+  // MoodWatch, as Eudora's: how a text may be read, 0 (calm) to 3 (a flame),
+  // from words that wound, in English and Italian, and from shouting (most
+  // letters capitals, runs of !). Quoted lines and the signature are not
+  // the writer's own and do not count. What was found goes in found.
+  static int moodOf(const QString &body, QStringList *found = nullptr) {
+    static const QStringList words = {
+        "idiot", "idiots", "stupid", "moron", "morons", "imbecile", "dumbass", "jerk",
+        "shut up", "hate you", "screw you", "damn you", "loser", "pathetic", "useless",
+        "crap", "bullshit", "shit", "fuck", "fucking", "fucked", "asshole", "bastard", "bitch",
+        "idiota", "idioti", "stupido", "stupida", "cretino", "cretina", "imbecille",
+        "deficiente", "coglione", "coglioni", "stronzo", "stronza", "cazzo", "merda",
+        "vaffanculo", "fanculo", "testa di cazzo", "pezzo di merda", "ti odio", "taci",
+        "sta zitto", "stai zitto", "fallito", "incompetente"};
+    QString own;
+    for (const QString &line : body.split('\n')) {
+      if (line == "-- ") break;
+      if (!line.trimmed().startsWith('>')) own += line + '\n';
+    }
+    const QString low = own.toLower();
+    int hits = 0;
+    for (const QString &w : words) {
+      const QRegularExpression re("(^|[^\\p{L}])" + QRegularExpression::escape(w) + "($|[^\\p{L}])");
+      const int n = int(low.count(re));
+      if (n > 0) {
+        hits += n;
+        if (found) *found << w;
+      }
+    }
+    int letters = 0, capitals = 0;
+    for (const QChar ch : own)
+      if (ch.isLetter()) {
+        ++letters;
+        if (ch.isUpper()) ++capitals;
+      }
+    if (letters >= 40 && capitals * 10 >= letters * 6) {
+      ++hits;
+      if (found) *found << "shouting in capitals";
+    }
+    if (own.contains("!!!")) {
+      ++hits;
+      if (found) *found << "!!!";
+    }
+    return hits == 0 ? 0 : hits == 1 ? 1 : hits <= 3 ? 2 : 3;
+  }
+
+  // Message > Mood: MoodWatch's reading of the message being written, open,
+  // or chosen.
+  void tellMood() {
+    QString body;
+    if (Composer *c = activeComposer()) {
+      body = styled::plainBody(c->text->document(), true);
+    } else {
+      int folder = 0, id = 0;
+      if (!currentMessage(&folder, &id)) {
+        say("Mood works on a message");
+        return;
+      }
+      body = messageText(folder, id);
+    }
+    QStringList found;
+    const int mood = moodOf(body, &found);
+    static const char *const names[] = {"calm", "a little heated", "heated", "a flame"};
+    say(QString("MoodWatch: %1 (%2 of 3)%3")
+            .arg(names[mood])
+            .arg(mood)
+            .arg(found.isEmpty() ? QString() : ": " + found.mid(0, 6).join(", ")));
+  }
+
   // Options > BossWatch, as Eudora's: why a message about to be queued asks
   // first; empty, it goes as always.
   QStringList bossWatch(const QString &sheet, bool to_all) {
@@ -9540,6 +9634,7 @@ class Interface {
   QString boss_list_, boss_outside_, boss_inside_;  // Options > BossWatch
   bool boss_warn_outside_ = false, boss_warn_inside_ = false, boss_reply_all_ = false;
   int boss_many_ = 0;
+  int mood_warn_ = 2;  // Options > MoodWatch: ask from this level, 0 never
   bool warn_unread_ = true, warn_queued_ = true, warn_trash_ = true,
        warn_subject_ = true, warn_quit_ = true;
   QString message_font_;

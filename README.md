@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc10.
+This is a release candidate: version 1.0.0-rc11.
 
 ## Getting a package
 
@@ -231,6 +231,13 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+MoodWatch is Eudora's too (Tools > Options > MoodWatch): before a message
+is queued it reads how it may be read, from calm to a flame (0 to 3),
+from words that wound, in English and Italian, and from shouting in
+capitals or with runs of `!`; from the level you choose it asks first.
+Quoted lines and the signature are not yours and do not count. Message >
+Mood tells the reading of any message, written or received.
 
 Tools > Options > BossWatch is Eudora's: before a message is queued, it
 asks when the message goes to an address on your BossWatch list, outside
