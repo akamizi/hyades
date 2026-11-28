@@ -1753,6 +1753,12 @@ class Interface {
     add(find, "Find &Again", Qt::CTRL | Qt::Key_G, [this] { findAgain(); });
     add(find, "Find &Messages...", Qt::CTRL | Qt::SHIFT | Qt::Key_F,
         [this] { openFind(); });
+    QMenu *saved = find->addMenu("Find Messages &Using");
+    QObject::connect(saved, &QMenu::aboutToShow, &window_, [this, saved] { fillSavedSearches(saved); });
+    find->addSeparator();
+    add(find, "Search &Web", {}, [this] { searchWeb(); });
+    add(find, "Search Mail&box", {}, [this] { searchHere(false); });
+    add(find, "Search Mail&folder", {}, [this] { searchHere(true); });
     add(edit, "Paste As &Quotation", Qt::CTRL | Qt::Key_Apostrophe,
         [this] { pasteQuotation(); });
     add(edit, "&Wrap Selection", {}, [this] { wrapSelection(); });
@@ -6620,6 +6626,142 @@ class Interface {
     say("Not found: " + last_find_);
   }
 
+  // A mailbox or folder and every one inside it, in the order of the tree.
+  QList<int> withInside(int folder) const {
+    QList<int> out{folder};
+    const int at = shown.indexOf(folder);
+    if (at < 0) return out;
+    for (int k = at + 1; k < shown.size() && folders[shown[k]].depth > folders[folder].depth; ++k)
+      out << shown[k];
+    return out;
+  }
+
+  // The text chosen where the user is, in a line, a message or its preview.
+  static QString chosenText() {
+    QWidget *w = QApplication::focusWidget();
+    if (auto *line = qobject_cast<QLineEdit *>(w)) return line->selectedText();
+    if (auto *text = qobject_cast<QTextEdit *>(w)) return text->textCursor().selectedText();
+    if (auto *plain = qobject_cast<QPlainTextEdit *>(w)) return plain->textCursor().selectedText();
+    return {};
+  }
+
+  // Edit > Find > Search Web: the text chosen, in a web search, once the
+  // user agrees to the address.
+  void searchWeb() {
+    QString words = chosenText().simplified();
+    if (words.isEmpty()) {
+      bool ok = false;
+      words = QInputDialog::getText(&window_, "Search Web", "Words:", QLineEdit::Normal, {}, &ok)
+                  .simplified();
+      if (!ok || words.isEmpty()) return;
+    }
+    followLink("https://duckduckgo.com/?q=" +
+               QString::fromLatin1(QUrl::toPercentEncoding(words.left(300))));
+  }
+
+  // Edit > Find > Search Mailbox / Mailfolder: Find Messages on the mailbox
+  // in front, or on the folder that holds it and all inside, for the text
+  // chosen if any.
+  void searchHere(bool whole_folder) {
+    const QString words = chosenText().simplified();
+    int place = folderOf(view_);
+    if (place < 0) {
+      say("Open a mailbox first");
+      return;
+    }
+    if (whole_folder) {
+      const int at = shown.indexOf(place);
+      for (int k = at - 1; k >= 0; --k)
+        if (folders[shown[k]].depth < folders[place].depth) {
+          place = shown[k];
+          break;
+        }
+    }
+    openFind();
+    const int index = find_scope_->findData(place);
+    if (index >= 0) find_scope_->setCurrentIndex(index);
+    if (!words.isEmpty()) {
+      find_needle1_->setText(words.left(200));
+      startFind(false);
+    }
+  }
+
+  // Find Messages' Save Search: the conditions and the place, by a name, for
+  // Edit > Find > Find Messages Using.
+  void saveSearch() {
+    if (!find_table_) return;
+    bool ok = false;
+    const QString name =
+        QInputDialog::getText(&window_, "Save Search", "Name:", QLineEdit::Normal, {}, &ok)
+            .trimmed();
+    if (!ok || name.isEmpty()) return;
+    QSettings o("GrumpyDove", "GrumpyDove");
+    const QString p = "find/saved/" + QString::fromLatin1(QUrl::toPercentEncoding(name)) + "/";
+    const int place = find_scope_->currentData().toInt();
+    o.setValue(p + "name", name);
+    o.setValue(p + "field1", find_field1_->currentIndex());
+    o.setValue(p + "match1", find_match1_->currentIndex());
+    o.setValue(p + "needle1", find_needle1_->text());
+    o.setValue(p + "join", find_join_->currentIndex());
+    o.setValue(p + "field2", find_field2_->currentIndex());
+    o.setValue(p + "match2", find_match2_->currentIndex());
+    o.setValue(p + "needle2", find_needle2_->text());
+    o.setValue(p + "place", place >= 0 ? folderPath(place) : QString());
+    say("Search saved: " + name);
+  }
+
+  void fillSavedSearches(QMenu *menu) {
+    menu->clear();
+    QSettings o("GrumpyDove", "GrumpyDove");
+    o.beginGroup("find/saved");
+    const QStringList keys = o.childGroups();
+    QList<QPair<QString, QString>> names;
+    for (const QString &key : keys) names << qMakePair(o.value(key + "/name", key).toString(), key);
+    o.endGroup();
+    std::sort(names.begin(), names.end());
+    if (names.isEmpty()) menu->addAction("(no saved search: Find Messages, Save Search)")->setEnabled(false);
+    for (const auto &entry : names) {
+      const QString key = entry.second;
+      QObject::connect(menu->addAction(menuLabel(entry.first)), &QAction::triggered, &window_,
+                       [this, key] { runSavedSearch(key); });
+    }
+    if (names.isEmpty()) return;
+    menu->addSeparator();
+    QMenu *remove = menu->addMenu("Delete Saved Search");
+    for (const auto &entry : names) {
+      const QString key = entry.second, name = entry.first;
+      QObject::connect(remove->addAction(menuLabel(name)), &QAction::triggered, &window_,
+                       [this, key, name] {
+        QSettings("GrumpyDove", "GrumpyDove").remove("find/saved/" + key);
+        say("Saved search deleted: " + name);
+      });
+    }
+  }
+
+  void runSavedSearch(const QString &key) {
+    const QSettings o("GrumpyDove", "GrumpyDove");
+    const QString p = "find/saved/" + key + "/";
+    openFind();
+    const auto pick = [](QComboBox *box, int index) {
+      if (index >= 0 && index < box->count()) box->setCurrentIndex(index);
+    };
+    pick(find_field1_, o.value(p + "field1").toInt());
+    pick(find_match1_, o.value(p + "match1").toInt());
+    find_needle1_->setText(o.value(p + "needle1").toString());
+    pick(find_join_, o.value(p + "join").toInt());
+    pick(find_field2_, o.value(p + "field2").toInt());
+    pick(find_match2_, o.value(p + "match2").toInt());
+    find_needle2_->setText(o.value(p + "needle2").toString());
+    const QString place = o.value(p + "place").toString();
+    find_scope_->setCurrentIndex(0);
+    for (int i : shown)
+      if (!place.isEmpty() && folderPath(i) == place) {
+        const int index = find_scope_->findData(i);
+        if (index >= 0) find_scope_->setCurrentIndex(index);
+      }
+    startFind(false);
+  }
+
   void startFind(bool rebuild) {
     if (!find_table_) return;
     const auto cleaned = [](const QLineEdit *line) {
@@ -6636,7 +6778,7 @@ class Interface {
     QStringList places;
     const int only = find_scope_->currentData().toInt();
     if (only >= 0 && !rebuild) {
-      places << QString::number(only);
+      for (int i : withInside(only)) places << QString::number(i);
     } else {
       for (int i : shown) places << QString::number(i);
     }
@@ -6761,6 +6903,8 @@ class Interface {
                      [this] { cb_.find_cancel(); });
     QObject::connect(barButton(bar, "Rebuild Index"), &QToolButton::clicked,
                      &window_, [this] { startFind(true); });
+    QObject::connect(barButton(bar, "Save Search..."), &QToolButton::clicked, &window_,
+                     [this] { saveSearch(); });
     find_status_ = new QLabel;
     bar->addWidget(find_status_);
     bar->addStretch();

@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc5.
+This is a release candidate: version 1.0.0-rc6.
 
 ## Getting a package
 
@@ -231,6 +231,14 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Edit > Find > Find Messages looks through the mailboxes, a folder taking
+in every mailbox inside it, with one or two conditions on From, To, Cc,
+Subject, the body or anywhere. Its Save Search keeps the conditions and
+the place by a name, and Edit > Find > Find Messages Using runs one again
+(or deletes it). Search Mailbox and Search Mailfolder look for the text
+chosen in the mailbox in front, or in the folder that holds it; Search
+Web looks for it on the web, once you agree to the address.
 
 Deleting moves a message to Trash, and GrumpyDove notes where it came
 from: Message > Undelete puts the messages chosen in Trash back there.
