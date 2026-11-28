@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc11.
+This is a release candidate: version 1.0.0-rc12.
 
 ## Getting a package
 
@@ -231,6 +231,12 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Content Concentrator, as Eudora's (Tools > Options > Viewing Mail), shows
+in the preview pane only what the writer added: the quotation with its
+"wrote:" line, and the signature, each become one line telling how many
+lines were there. The message itself is not changed, and its window shows
+it whole.
 
 MoodWatch is Eudora's too (Tools > Options > MoodWatch): before a message
 is queued it reads how it may be read, from calm to a flame (0 to 3),

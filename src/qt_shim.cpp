@@ -2340,6 +2340,7 @@ class Interface {
     win_width_ = o.value("view/width", 80).toInt();
     win_height_ = o.value("view/height", 20).toInt();
     preview_ = o.value("view/preview", false).toBool();
+    concentrate_ = o.value("view/concentrate", false).toBool();
     preview_secs_ = o.value("view/previewread", 2).toInt();
     open_next_ = o.value("view/opennext", false).toBool();
     zoom_ = o.value("view/zoom", false).toBool();
@@ -2624,6 +2625,9 @@ class Interface {
     f->addRow("Message window width:", v_width);
     f->addRow("Message window height:", v_height);
     QCheckBox *v_preview = check(f, "Show message preview pane", preview_);
+    QCheckBox *v_concentrate =
+        check(f, "Content Concentrator in the preview: quotations and signatures as one line",
+              concentrate_);
     auto *v_read = new QSpinBox;
     v_read->setRange(0, 3600);
     v_read->setValue(preview_secs_);
@@ -2932,6 +2936,7 @@ class Interface {
     win_height_ = v_height->value();
     o.setValue("view/height", win_height_);
     keep("view/preview", v_preview, preview_);
+    keep("view/concentrate", v_concentrate, concentrate_);
     preview_secs_ = v_read->value();
     o.setValue("view/previewread", preview_secs_);
     keep("view/opennext", v_next, open_next_);
@@ -7576,7 +7581,7 @@ class Interface {
         return;
       }
       const int row = picked.first().row();
-      v.preview->setPlainText(v.model->body(row));
+      v.preview->setPlainText(concentrate_ ? concentrated(v.model->body(row)) : v.model->body(row));
       v.read_timer->stop();
       if (preview_secs_ > 0 && unreadAt(v, row)) {
         const int id = v.model->id(row);
@@ -8933,6 +8938,45 @@ class Interface {
     return false;
   }
 
+  // Content Concentrator, as Eudora's: a message with what the writer added
+  // alone; the quotation and its "wrote:" line become one line telling how
+  // much was there, and so does the signature; runs of empty lines, one.
+  static QString concentrated(const QString &body) {
+    const QStringList lines = body.split('\n');
+    QStringList out;
+    int k = 0;
+    const auto quoted = [](const QString &line) { return line.trimmed().startsWith('>'); };
+    while (k < lines.size()) {
+      const QString &line = lines[k];
+      if (line == "-- ") {
+        int left = int(lines.size()) - k - 1;
+        while (left > 0 && lines[k + left].trimmed().isEmpty()) --left;
+        out << QString("[signature, %1 lines]").arg(left);
+        break;
+      }
+      const bool says = (line.trimmed().endsWith("wrote:") || line.trimmed().endsWith("scritto:")) &&
+                        k + 1 < lines.size() && (quoted(lines[k + 1]) ||
+                        (k + 2 < lines.size() && lines[k + 1].trimmed().isEmpty() && quoted(lines[k + 2])));
+      if (quoted(line) || says) {
+        int n = 0;
+        if (says) ++k;
+        while (k < lines.size() && (quoted(lines[k]) || (lines[k].trimmed().isEmpty() && k + 1 < lines.size() && quoted(lines[k + 1])))) {
+          if (quoted(lines[k])) ++n;
+          ++k;
+        }
+        out << QString("[... %1 quoted lines ...]").arg(n);
+        continue;
+      }
+      if (line.trimmed().isEmpty() && !out.isEmpty() && out.last().trimmed().isEmpty()) {
+        ++k;
+        continue;
+      }
+      out << line;
+      ++k;
+    }
+    return out.join('\n');
+  }
+
   // MoodWatch, as Eudora's: how a text may be read, 0 (calm) to 3 (a flame),
   // from words that wound, in English and Italian, and from shouting (most
   // letters capitals, runs of !). Quoted lines and the signature are not
@@ -9635,6 +9679,7 @@ class Interface {
   bool boss_warn_outside_ = false, boss_warn_inside_ = false, boss_reply_all_ = false;
   int boss_many_ = 0;
   int mood_warn_ = 2;  // Options > MoodWatch: ask from this level, 0 never
+  bool concentrate_ = false;  // Options > Viewing Mail: Content Concentrator
   bool warn_unread_ = true, warn_queued_ = true, warn_trash_ = true,
        warn_subject_ = true, warn_quit_ = true;
   QString message_font_;
