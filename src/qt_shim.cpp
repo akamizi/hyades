@@ -2096,7 +2096,11 @@ class Interface {
              : "Filters off: new mail stays in In");
     });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
-    add(tools, "File &Browser", {}, [this] { wazoo_.show("files"); });
+    add(tools, "Link &History", {}, [this] {
+      wazoo_.show("links");
+      links_table_->setFocus();
+    });
+    add(tools, "File Bro&wser", {}, [this] { wazoo_.show("files"); });
     add(tools, "Statio&nery", {}, [this] { wazoo_.show("stationery"); });
     add(tools, "Si&gnatures", {}, [this] { wazoo_.show("signatures"); });
     add(tools, "&Signature: Standard...", {},
@@ -3458,6 +3462,7 @@ class Interface {
     buildTasks();
     buildBook();  // before Filter Report: the order of their tabs, as Eudora's
     buildReport();
+    buildLinkHistory();
   }
 
   // Where the MDI window kept under memory was, inside the area as it is now.
@@ -7176,8 +7181,121 @@ class Interface {
     }
     if (QMessageBox::question(&window_, "Open Link", "Open this address?\n\n" +
                                                          url.left(500)) ==
-        QMessageBox::Yes)
+        QMessageBox::Yes) {
       QDesktopServices::openUrl(target);
+      if (scheme != "mailto") noteLink(url);
+    }
+  }
+
+  // Eudora's Link History: the addresses opened from GrumpyDove, newest
+  // first, kept in link-history.tsv (time, address), at most 500.
+  struct Link {
+    QDateTime when;
+    QString url;
+  };
+
+  QString linksPath() const { return dataPath("link-history.tsv"); }
+
+  void loadLinks() {
+    links_.clear();
+    QFile file(linksPath());
+    if (!file.open(QIODevice::ReadOnly)) return;
+    for (const QByteArray &line : file.readAll().split('\n')) {
+      const int tab = line.indexOf('\t');
+      if (tab <= 0) continue;
+      const QDateTime when = QDateTime::fromString(QString::fromUtf8(line.left(tab)), Qt::ISODate);
+      const QString url = QString::fromUtf8(line.mid(tab + 1)).trimmed();
+      if (when.isValid() && !url.isEmpty()) links_ << Link{when, url};
+    }
+  }
+
+  void saveLinks() {
+    QSaveFile file(linksPath());
+    if (!file.open(QIODevice::WriteOnly)) return;
+    for (const Link &l : links_)
+      file.write((l.when.toString(Qt::ISODate) + '\t' + l.url + '\n').toUtf8());
+    if (!file.commit()) logf("ERR cannot write %s", qPrintable(linksPath()));
+  }
+
+  void noteLink(const QString &url) {
+    QString clean = url;
+    clean.remove('\t');
+    clean.remove('\n');
+    clean.remove('\r');
+    for (int i = 0; i < links_.size(); ++i)
+      if (links_[i].url == clean) {
+        links_.removeAt(i);
+        break;
+      }
+    links_.prepend(Link{QDateTime::currentDateTime(), clean.left(2000)});
+    while (links_.size() > 500) links_.removeLast();
+    saveLinks();
+    refreshLinks();
+  }
+
+  void buildLinkHistory() {
+    loadLinks();
+    auto *page = new QWidget;
+    QVBoxLayout *outer = sheet(page);
+    links_table_ = table({"Opened", "Address"});
+    links_table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    links_table_->setColumnWidth(0, 140);
+    links_table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(links_table_, &QTableWidget::activated, &window_,
+                     [this](const QModelIndex &index) {
+      if (index.row() < links_.size()) followLink(links_[index.row()].url);
+    });
+    QObject::connect(links_table_, &QWidget::customContextMenuRequested, &window_,
+                     [this](const QPoint &at) {
+      const QModelIndexList rows = links_table_->selectionModel()->selectedRows();
+      QMenu menu;
+      QAction *visit = menu.addAction("Visit");
+      QAction *copy = menu.addAction("Copy Address");
+      QAction *remove = menu.addAction("Delete");
+      QAction *clear = menu.addAction("Clear All");
+      visit->setEnabled(rows.size() == 1);
+      copy->setEnabled(!rows.isEmpty());
+      remove->setEnabled(!rows.isEmpty());
+      clear->setEnabled(!links_.isEmpty());
+      QAction *chosen = menu.exec(links_table_->viewport()->mapToGlobal(at));
+      if (chosen == visit && rows.size() == 1 && rows.first().row() < links_.size()) {
+        followLink(links_[rows.first().row()].url);
+      } else if (chosen == copy) {
+        QStringList urls;
+        for (const QModelIndex &i : rows)
+          if (i.row() < links_.size()) urls << links_[i.row()].url;
+        QGuiApplication::clipboard()->setText(urls.join('\n'));
+      } else if (chosen == remove) {
+        deleteLinks();
+      } else if (chosen == clear) {
+        links_.clear();
+        saveLinks();
+        refreshLinks();
+      }
+    });
+    auto *del = new QShortcut(Qt::Key_Delete, links_table_);
+    del->setContext(Qt::WidgetShortcut);
+    QObject::connect(del, &QShortcut::activated, &window_, [this] { deleteLinks(); });
+    outer->addWidget(links_table_);
+    refreshLinks();
+    wazoo_.add("links", "Link History", page, mdi_group_);
+  }
+
+  void refreshLinks() {
+    if (!links_table_) return;
+    links_table_->setRowCount(links_.size());
+    for (int i = 0; i < links_.size(); ++i)
+      fill(links_table_, i, {QLocale().toString(links_[i].when, QLocale::ShortFormat), links_[i].url});
+  }
+
+  void deleteLinks() {
+    QList<int> rows;
+    for (const QModelIndex &index : links_table_->selectionModel()->selectedRows()) rows << index.row();
+    std::sort(rows.begin(), rows.end(), std::greater<int>());
+    for (int row : rows)
+      if (row < links_.size()) links_.removeAt(row);
+    saveLinks();
+    refreshLinks();
   }
 
   void openMailbox(int folder) {
@@ -9156,6 +9274,8 @@ class Interface {
     QString path;  // empty: not saved yet
   };
   QHash<QMdiSubWindow *, TextFile> text_files_;
+  QList<Link> links_;  // Link History, newest first
+  QTableWidget *links_table_ = nullptr;
   bool painting_ = false;
   QMenu *mailbox_menu_ = nullptr, *transfer_menu_ = nullptr;
   QAction *menu_in_ = nullptr;           // Mailbox > In

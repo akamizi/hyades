@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc7.
+This is a release candidate: version 1.0.0-rc8.
 
 ## Getting a package
 
@@ -222,8 +222,8 @@ tool goes. Closing a group hides all its tools; the Tools menu brings
 each back where it was. The groups are kept from one run to the next.
 The first arrangement is Eudora 7's: Mailboxes, File Browser, Stationery, Signatures
 and Personalities docked on the left, Task Status and Task Errors docked
-at the bottom with their tabs on the left, the Address Book and Filter
-Report as tabs of one window inside the main one.
+at the bottom with their tabs on the left, the Address Book, Filter
+Report and Link History as tabs of one window inside the main one.
 
 Message > Change > Status sets a message's status by hand, as Eudora's:
 Unread, Read, Replied or Forwarded for a message received; Queued,
@@ -231,6 +231,12 @@ Unsendable (kept as a draft) or Sent for one written here, in Out. The two
 kinds never mix: a message received cannot be queued, so it can never be
 sent by mistake, and a message being sent is left as it is. Read and
 Unread reach the server too; Replied and Forwarded stay here.
+
+Link History (Tools > Link History, a tab beside the Address Book) keeps
+the web addresses you opened from GrumpyDove, newest first, at most 500:
+double-click one to open it again, after the same question as any link;
+right-click for Copy Address, Delete and Clear All. It stays on this
+machine, in `~/.local/share/GrumpyDove/link-history.tsv`.
 
 The File Browser (Tools > File Browser, a tab beside Mailboxes) shows the
 files of your home folder: double-click a text file to open it in a text
