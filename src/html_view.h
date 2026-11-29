@@ -96,6 +96,9 @@ class HtmlView : public QWidget, public litehtml::document_container {
     if (!doc_) return;
     QPainter painter(this);
     const QRect r = event->rect();
+    // Mail is written for a white page; a dark style's palette would put its
+    // black text on black, so the white is painted here, not asked of it.
+    painter.fillRect(r, Qt::white);
     litehtml::position clip(r.x(), r.y(), r.width(), r.height());
     doc_->draw(reinterpret_cast<litehtml::uint_ptr>(&painter), 0, 0, &clip);
   }
