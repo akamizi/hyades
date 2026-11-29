@@ -2219,8 +2219,12 @@ class Interface {
           theme.compare(QApplication::style()->name(), Qt::CaseInsensitive) ==
           0);
       theme_group->addAction(action);
+      // Restyled after the menu is gone: a style changed under an open menu
+      // left the popup invisible but still holding every key and click.
       QObject::connect(action, &QAction::triggered, &window_, [theme] {
-        if (applyTheme(theme)) saveTheme(theme);
+        QTimer::singleShot(0, qApp, [theme] {
+          if (applyTheme(theme)) saveTheme(theme);
+        });
       });
     }
     themes->addSeparator();
@@ -2238,8 +2242,10 @@ class Interface {
         action->setChecked(relative == chosen);
         group->addAction(action);
         QObject::connect(action, &QAction::triggered, sheets, [relative] {
-          if (!applySheet(relative)) return;
-          QSettings("GrumpyDove", "GrumpyDove").setValue("stylesheet", relative);
+          QTimer::singleShot(0, qApp, [relative] {
+            if (!applySheet(relative)) return;
+            QSettings("GrumpyDove", "GrumpyDove").setValue("stylesheet", relative);
+          });
         });
       };
       choice(sheets, "None", QString());
