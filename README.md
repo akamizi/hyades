@@ -6,14 +6,14 @@ Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
 or JMAP, sends with SMTP or JMAP, keeps CardDAV address books, signs and encrypts with
 OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
 shows HTML mail without scripts or remote styles, remote images only when
-asked.
+asked, and flex boxes laid out as plain blocks, as most mail clients do.
 
 To enjoy the whole program, have `bogofilter` installed: the junk mail
 filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc16.
+This is a release candidate: version 1.0.0-rc17.
 
 ## Getting a package
 

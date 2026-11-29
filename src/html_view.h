@@ -18,7 +18,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
 
   explicit HtmlView(const QByteArray &html, Inline inline_image = nullptr,
                     QWidget *parent = nullptr)
-      : QWidget(parent), html_(html), inline_(std::move(inline_image)) {
+      : QWidget(parent), html_(withoutFlex(html)), inline_(std::move(inline_image)) {
     QImageReader::setAllocationLimit(64);  // MB: an image bomb stays out
     setMouseTracking(true);
     setAutoFillBackground(true);
@@ -59,6 +59,20 @@ class HtmlView : public QWidget, public litehtml::document_container {
         if (depth < 0) depth = 0;
       }
     return true;
+  }
+
+  // litehtml lays a flex box out by laying its items out more than once, so
+  // nested ones cost exponentially: a newsletter with 17 column boxes one in
+  // the other kept it busy for good. Mail is written for clients without flex
+  // anyway; the boxes are laid out as blocks, which is how most of them show.
+  static QByteArray withoutFlex(const QByteArray &html) {
+    static const QRegularExpression flex(
+        "(display\\s*:\\s*)(?:-webkit-|-ms-)?(inline-)?flex(?![-\\w])",
+        QRegularExpression::CaseInsensitiveOption);
+    QString text = QString::fromLatin1(html);  // byte for byte, any charset
+    if (!text.contains(flex)) return html;
+    text.replace(flex, "\\1\\2block");
+    return text.toLatin1();
   }
 
   int heightForWidthDone(int width) {
