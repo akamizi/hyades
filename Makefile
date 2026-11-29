@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~rc20
+VERSION := 1.0.0~rc21
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so

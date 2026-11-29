@@ -829,6 +829,15 @@ void restoreTheme() {
   applySheet(settings.value("stylesheet").toString());
 }
 
+// Mail is read black on white whatever the style or style sheet: a dark one
+// would otherwise choose the page's colours, and some leave the text dark.
+// A widget's own sheet wins over the application's.
+void readable(QPlainTextEdit *text) {
+  text->setStyleSheet(
+      "QPlainTextEdit { background: #ffffff; color: #000000;"
+      " selection-background-color: #3874d8; selection-color: #ffffff; }");
+}
+
 // Eudora's manual, p. 157: a summary dragged onto any mailbox of the tree.
 class MailboxTree : public QTreeWidget {
  public:
@@ -1503,6 +1512,7 @@ class Interface {
     auto *layout = new QVBoxLayout(dialog);
     auto *text = new QPlainTextEdit(QString::fromUtf8(file));
     text->setReadOnly(true);
+    readable(text);
     text->setLineWrapMode(QPlainTextEdit::NoWrap);
     text->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     layout->addWidget(text);
@@ -7654,6 +7664,7 @@ class Interface {
     auto *preview = new QPlainTextEdit;
     preview->setReadOnly(true);
     preview->setFont(sheetFont());
+    readable(preview);
     auto *split = new QSplitter(Qt::Vertical);
     split->addWidget(table);
     split->addWidget(preview);
@@ -7815,6 +7826,7 @@ class Interface {
     auto *text = new QPlainTextEdit(content);
     text->setReadOnly(true);
     text->setFont(sheetFont());
+    readable(text);
     QByteArray html(1 << 24, Qt::Uninitialized);
     html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
     if (HtmlView::usable(html) && !content.startsWith("PGP:")) {
