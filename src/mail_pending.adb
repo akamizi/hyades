@@ -1,6 +1,8 @@
+with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Directories;
 with Ada.Exceptions;
 with Ada.Strings.Fixed;
+with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with GNAT.OS_Lib;
 
@@ -78,11 +80,32 @@ package body Mail_Pending is
       end;
    end Read_Text;
 
-   --  A message moved here and not yet on the server is still, there, in the
-   --  mailbox it came from, under that mailbox's UID: the mailbox of the
-   --  account whose pending move names it, or "" if none does.
-   function Origin_Of (Account, Base : String) return String is
-      Found : Unbounded_String;
+   --  Every pending move of an account, by the moved file's name without
+   --  flags: the .move file and the mailbox it waits in. The tree is walked
+   --  once per account; after that only Note_Move writes .move files, and it
+   --  keeps this up to date. The check's worker removes them once done, so a
+   --  hit is read again from its file before it is believed.
+   type Move_Note is record
+      File, Dir : Unbounded_String;
+   end record;
+   package Move_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => Move_Note, Hash => Ada.Strings.Hash,
+      Equivalent_Keys => "=");
+   package Account_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => Move_Maps.Map,
+      Hash => Ada.Strings.Hash, Equivalent_Keys => "=", "=" => Move_Maps."=");
+   Moves_Of : Account_Maps.Map;
+
+   --  The base a .move file names on its second line, or "".
+   function Moved_Base (File : String) return String is
+      Text : constant String := Read_Text (File);
+      Cut  : constant Natural := Fixed.Index (Text, [1 => LF]);
+   begin
+      return (if Cut > 0 then Text (Cut + 1 .. Text'Last) else "");
+   end Moved_Base;
+
+   procedure Walk (Account : String) is
+      Found : Move_Maps.Map;
 
       procedure Look (Dir : String) is
          use Dirs;
@@ -90,7 +113,7 @@ package body Mail_Pending is
          Item   : Directory_Entry_Type;
       begin
          Start_Search (Search, Dir, "", [Directory => True, others => False]);
-         while More_Entries (Search) and then Length (Found) = 0 loop
+         while More_Entries (Search) loop
             Get_Next_Entry (Search, Item);
             declare
                Name : constant String := Simple_Name (Item);
@@ -105,11 +128,12 @@ package body Mail_Pending is
                      while More_Entries (Moves) loop
                         Get_Next_Entry (Moves, Move);
                         declare
-                           Text : constant String := Read_Text (Full_Name (Move));
-                           Cut  : constant Natural := Fixed.Index (Text, [1 => LF]);
+                           Base : constant String := Moved_Base (Full_Name (Move));
                         begin
-                           if Cut > 0 and then Text (Cut + 1 .. Text'Last) = Base then
-                              Found := To_Unbounded_String (Dir);
+                           if Base /= "" then
+                              Found.Include
+                                (Base, (To_Unbounded_String (Full_Name (Move)),
+                                        To_Unbounded_String (Dir)));
                            end if;
                         end;
                      end loop;
@@ -126,8 +150,51 @@ package body Mail_Pending is
       end Look;
    begin
       Look (Account);
-      return To_String (Found);
+      Moves_Of.Include (Account, Found);
+   end Walk;
+
+   --  A message moved here and not yet on the server is still, there, in the
+   --  mailbox it came from, under that mailbox's UID: the mailbox of the
+   --  account whose pending move names it, or "" if none does.
+   function Origin_Of (Account, Base : String) return String is
+   begin
+      if not Moves_Of.Contains (Account) then
+         Walk (Account);
+      end if;
+      for Pass in 1 .. 2 loop
+         declare
+            Known : Move_Maps.Map renames Moves_Of.Reference (Account);
+         begin
+            if not Known.Contains (Base) then
+               return "";
+            end if;
+            declare
+               Note : constant Move_Note := Known.Element (Base);
+            begin
+               if Moved_Base (To_String (Note.File)) = Base then
+                  return To_String (Note.Dir);
+               end if;
+               Known.Delete (Base);
+            end;
+         end;
+         --  Done by the check meanwhile, or a mailbox renamed: once more from
+         --  the disk, in case it waits somewhere else.
+         if Pass = 1 then
+            Walk (Account);
+         end if;
+      end loop;
+      return "";
    end Origin_Of;
+
+   procedure Remember (Home, File, Base : String) is
+      Account : constant String := Account_Of (Home & "/");
+   begin
+      if Moves_Of.Contains (Account) then
+         Moves_Of.Reference (Account).Include
+           (Base, (To_Unbounded_String (Home & Pending & "/" & File),
+                   To_Unbounded_String (Home)));
+      end if;
+   end Remember;
 
    procedure Write (Box, Name, Text : String) is
       use GNAT.OS_Lib;
@@ -194,8 +261,12 @@ package body Mail_Pending is
             Remove (Home, Uid & ".unseen");
             if Home = Goal then
                Remove (Home, Uid & ".move");  -- back where the server has it
+               if Moves_Of.Contains (Account_Of (Was)) then
+                  Moves_Of.Reference (Account_Of (Was)).Exclude (Base_Of (File));
+               end if;
             else
                Write (Home, Uid & ".move", Goal & LF & Base_Of (File));
+               Remember (Home, Uid & ".move", Base_Of (File));
             end if;
          end;
       end if;

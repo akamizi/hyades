@@ -6588,7 +6588,7 @@ class Interface {
     const auto batch = arrived_;
     arrived_.clear();
     if (batch.isEmpty()) return;
-    QSet<int> touched;
+    QSet<int> touched, absorbed;
     int fresh = 0, fresh_folder = -1, junked = 0;
     long total = 0;
     QString who, about;
@@ -6601,8 +6601,13 @@ class Interface {
       for (int i : shown)
         if (folders[i].depth == 0 && folders[i].name == persona) folder = i;
       if (folder < 0) continue;
-      cb_.open(folder, &total);
-      cb_.absorb(folder);
+      // Once a batch: every file of the batch is on disk before its line
+      // comes, and reading the mailbox again per message was N squared.
+      if (!absorbed.contains(folder)) {
+        cb_.open(folder, &total);
+        cb_.absorb(folder);
+        absorbed << folder;
+      }
       touched << folder;  // absorbed here, so pollCheck's absorb finds nothing new
       const int id = cb_.id_named(folder, entry.file.constData(), entry.file.size());
       if (id < 0) continue;
@@ -6616,7 +6621,10 @@ class Interface {
             known_read = true;
           }
           if (!junk_book_ || !known.contains(senderAddress(folder, id))) {
-            cb_.open(junk, &total);
+            if (!absorbed.contains(junk)) {  // loaded, for the move to append to
+              cb_.open(junk, &total);
+              absorbed << junk;
+            }
             if (cb_.move(folder, id, junk)) {
               ++junked;
               touched << folder << junk;

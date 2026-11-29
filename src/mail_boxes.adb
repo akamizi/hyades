@@ -51,10 +51,19 @@ package body Mail_Boxes is
    type Order_Access is access Order_Array;
    procedure Free is new Ada.Unchecked_Deallocation (Order_Array, Order_Access);
 
+   --  A file's name, flags aside, and its message's Id.
+   package Name_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => Positive, Hash => Ada.Strings.Hash,
+      Equivalent_Keys => "=");
+
    type Box is record
       Messages : Message_Vectors.Vector;
       Order    : Order_Access;
       Total    : long := 0;
+      --  Id_Named's index of Messages (1 .. Named): Ids never move, and the
+      --  vector only grows, so the index only grows with it.
+      Names    : Name_Maps.Map;
+      Named    : Natural := 0;
    end record;
    type Box_Access is access Box;
 
@@ -1503,25 +1512,6 @@ package body Mail_Boxes is
       return 0;
    end Forget;
 
-   function First_With_Base (Dir, Stem : String) return String is
-      use GNAT.Directory_Operations;
-      Handle : Dir_Type;
-      Name   : String (1 .. 1024);
-      Last   : Natural;
-   begin
-      Open (Handle, Dir);
-      loop
-         Read (Handle, Name, Last);
-         exit when Last = 0;
-         if Base_Of (Name (1 .. Last)) = Stem then
-            Close (Handle);
-            return Name (1 .. Last);
-         end if;
-      end loop;
-      Close (Handle);
-      return "";
-   end First_With_Base;
-
    function Queue_Sent (Folder, Id : int; Persona : System.Address; Len : int)
       return int
    is
@@ -1559,6 +1549,42 @@ package body Mail_Boxes is
          use GNAT.Directory_Operations;
          Path  : constant String := Mail_Folders.Path_Of (Folder);
          Known : Summary_Maps.Map;
+
+         --  cur/'s names by their name flags aside, read once at the first
+         --  file that went missing: the worker renames files for the
+         --  server's flags, many at a time.
+         package Stem_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+           (Key_Type => String, Element_Type => String,
+            Hash => Ada.Strings.Hash, Equivalent_Keys => "=");
+         Cur_Names : Stem_Maps.Map;
+         Cur_Read  : Boolean := False;
+
+         function Now_Named (Stem : String) return String is
+         begin
+            if not Cur_Read then
+               Cur_Read := True;
+               if Dirs.Exists (Path & "/cur") then
+                  declare
+                     Handle : Dir_Type;
+                     Name   : String (1 .. 1024);
+                     Last   : Natural;
+                  begin
+                     Open (Handle, Path & "/cur");
+                     loop
+                        Read (Handle, Name, Last);
+                        exit when Last = 0;
+                        if Name (1) /= '.' then
+                           Cur_Names.Include
+                             (Base_Of (Name (1 .. Last)), Name (1 .. Last));
+                        end if;
+                     end loop;
+                     Close (Handle);
+                  end;
+               end if;
+            end if;
+            return (if Cur_Names.Contains (Stem) then Cur_Names.Element (Stem)
+                    else "");
+         end Now_Named;
 
          procedure Look (Dir : String; From_New : Boolean) is
             Handle : Dir_Type;
@@ -1598,7 +1624,7 @@ package body Mail_Boxes is
                declare
                   Stem  : constant String :=
                     Base_Of (File_Part (To_String (M.Path)));
-                  Found : constant String := First_With_Base (Path & "/cur", Stem);
+                  Found : constant String := Now_Named (Stem);
                begin
                   if Found /= "" then
                      M.Path := To_Unbounded_String (Path & "/cur/" & Found);
@@ -1849,24 +1875,36 @@ package body Mail_Boxes is
    function Id_Named (Folder : int; Name : System.Address; Len : int) return int
    is
       Wanted : String (1 .. Natural (Len)) with Import, Address => Name;
+      B      : constant Box_Access := Boxes (Folder);
    begin
+      --  Messages that came in since the last call join the index; a
+      --  lookup per message stays a lookup, not a walk of the mailbox.
+      for I in B.Named + 1 .. Natural (B.Messages.Length) loop
+         declare
+            Path : constant String := To_String (B.Messages (I).Path);
+         begin
+            B.Names.Include (Base_Of (File_Part (Path)), I);
+         end;
+      end loop;
+      B.Named := Natural (B.Messages.Length);
       declare
-         Messages : Message_Vectors.Vector renames Boxes (Folder).Messages;
+         At_Name : constant Name_Maps.Cursor := B.Names.Find (Wanted);
       begin
-         for I in 1 .. Natural (Messages.Length) loop
+         if Name_Maps.Has_Element (At_Name) then
             declare
-               M : Message renames Messages.Constant_Reference (I);
-               Path : constant String := To_String (M.Path);
+               I : constant Positive := Name_Maps.Element (At_Name);
+               M : Message renames B.Messages.Constant_Reference (I);
             begin
                if not M.Gone
-                 and then Base_Of (Path (Last_Slash (Path) + 1 .. Path'Last))
-                          = Wanted
+                 and then Base_Of (File_Part (To_String (M.Path))) = Wanted
                then
                   return int (I);
                end if;
             end;
-         end loop;
+         end if;
       end;
+      --  A name is a message's for good, flags aside: one moved away and
+      --  back was appended again, and the index took its new Id then.
       return -1;
    exception
       when Error : others =>
