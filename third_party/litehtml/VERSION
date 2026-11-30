@@ -1,1 +1,2 @@
-litehtml, from https://github.com/litehtml/litehtml at commit 29e79aa4 (2026-11-29, after v0.10, for its layout cache) (BSD-3-Clause; src/gumbo is Apache-2.0). Unmodified.
+litehtml, from https://github.com/litehtml/litehtml at commit 29e79aa4 (2026-11-29, after v0.10, for its layout cache) (BSD-3-Clause; src/gumbo is Apache-2.0).
+Changed by GrumpyDove in one place: src/render_block_context.cpp, apply_vertical_align counts floats nested in non-BFC blocks when it centres or bottoms a table cell's content (nested_floats_bottom); before, such a cell's content was pushed down over the next row.

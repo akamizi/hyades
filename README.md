@@ -13,7 +13,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build GrumpyDove yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc23.
+This is a release candidate: version 1.0.0-rc24.
 
 ## Getting a package
 
@@ -66,8 +66,8 @@ That is: the GNAT Ada compiler with gprbuild, a C++ compiler, Qt 6 (Core, DBus,
 Gui, Widgets, PrintSupport), libetpan for IMAP, gpgme for OpenPGP and
 S/MIME, libcurl with GnuTLS for SMTP, JMAP and CardDAV, GnuTLS, libxml2,
 Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes with the sources in
-`third_party`, at the upstream commit its `VERSION` file names; it moves only
-with a release of GrumpyDove. With these installed, `make` builds `bin/grumpydove`,
+`third_party`, at the upstream commit its `VERSION` file names, with the one fix
+that file lists; it moves only with a release of GrumpyDove. With these installed, `make` builds `bin/grumpydove`,
 which runs from where it is.
 
 At run time it also wants `gnupg` and `bogofilter` (junk mail and

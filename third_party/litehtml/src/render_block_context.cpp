@@ -13,6 +13,29 @@ namespace
                !litehtml::is_one_of(el.src_el()->css().get_position(), litehtml::element_position_absolute,
                                      litehtml::element_position_fixed);
     }
+
+    // GrumpyDove: the lowest float bottom in the cell's own block formatting context,
+    // floats nested in non-BFC blocks included (the cell's height already counts them);
+    // top is the content top of el in the cell's coordinates.
+    litehtml::pixel_t nested_floats_bottom(const litehtml::render_item& el, litehtml::pixel_t top)
+    {
+        litehtml::pixel_t bottom = 0;
+        for(const auto& child : el.children())
+        {
+            if(!moves_with_cell_content(*child))
+            {
+                continue;
+            }
+            if(child->src_el()->is_float())
+            {
+                bottom = std::max(bottom, top + child->bottom());
+            } else if(!child->src_el()->is_block_formatting_context())
+            {
+                bottom = std::max(bottom, nested_floats_bottom(*child, top + child->pos().y));
+            }
+        }
+        return bottom;
+    }
 } // namespace
 
 litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /*x*/, pixel_t /*y*/, bool second_pass,
@@ -286,6 +309,7 @@ void litehtml::render_item_block_context::apply_vertical_align(pixel_t baseline_
                 content_height = std::max(content_height, el->bottom());
             }
         }
+        content_height = std::max(content_height, nested_floats_bottom(*this, 0_px));
 
         if(m_pos.height <= content_height)
         {
