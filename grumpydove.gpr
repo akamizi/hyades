@@ -2,7 +2,7 @@ project Grumpydove is
 
    for Languages use ("Ada", "C", "C++");
    for Source_Dirs use
-     ("src", "third_party/litehtml/src", "third_party/litehtml/src/gumbo");
+     ("src", "third_party/litehtml/src", "third_party/litehtml/src/gumbo/src");
    for Object_Dir use "obj";
    for Exec_Dir use "bin";
    for Main use ("grumpydove.adb");
@@ -24,13 +24,11 @@ project Grumpydove is
          "-I/usr/include/hunspell",
          "-I" & Project'Project_Dir & "third_party/litehtml/include",
          "-I" & Project'Project_Dir & "third_party/litehtml/include/litehtml",
-         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include",
-         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include/gumbo",
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/src",
          "-I" & External ("GPGME_INCLUDE", "/usr/include"));
       for Default_Switches ("C") use
         ("-O2", "-g", "-fPIC", "-I/usr/include/libxml2",
-         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include",
-         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/include/gumbo");
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/src");
    end Compiler;
 
    package Binder is

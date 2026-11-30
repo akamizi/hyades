@@ -948,6 +948,8 @@ extern "C" void gd_import_start(const char *config, int len);
 extern "C" int gd_import_poll(char *buf, int cap, int *running);
 extern "C" void gd_import_cancel(void);
 extern "C" int gd_spool_take(const char *spool, int len);
+extern "C" void gd_pgp_check(const char *path, int len);
+extern "C" int gd_decrypt_file(const char *path, int len, char *buf, int cap);
 extern "C" int gd_junk_available(void);
 extern "C" void gd_junk_train(const char *config, int len);
 extern "C" int gd_junk_poll(char *buf, int cap, int *running);
@@ -3739,6 +3741,61 @@ class Interface {
       logf("ERR wazoo: cannot write %s\n", qPrintable(settings.fileName()));
   }
 
+  void addKeyButton(QHBoxLayout *bar, int folder, int id) {
+    QObject::connect(barButton(bar, "Add Key"), &QToolButton::clicked, &window_,
+                     [this, folder, id] { addKeyFrom(folder, id, false); });
+  }
+
+  // A signature not checked yet is checked in a thread of its own: GPGME may
+  // ask the network, and the window does not wait. The outcome then takes
+  // the place of the "checking" line wherever the message is shown.
+  void watchSignature(int folder, int id, const QString &body) {
+    if (!body.startsWith(QStringLiteral("PGP: Signed: checking"))) return;
+    char where[4096];
+    const int n = cb_.path(folder, id, where, sizeof where);
+    if (n <= 0) return;
+    const QByteArray path(where, n);
+    if (checking_.contains(path)) return;
+    checking_ << path;
+    auto guard = alive_;
+    std::thread([this, guard, path, folder, id] {
+      gd_pgp_check(path.constData(), path.size());
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) return;
+      QMetaObject::invokeMethod(&window_, [this, path, folder, id] {
+        checking_.remove(path);
+        signatureChecked(folder, id);
+      }, Qt::QueuedConnection);
+    }).detach();
+  }
+
+  void signatureChecked(int folder, int id) {
+    const auto found = views_.find(folder);
+    if (found == views_.end()) return;
+    View &v = found->second;
+    const int row = v.model->rowOf(id);
+    if (row < 0) return;
+    const QString body = v.model->body(row);
+    const QString line = body.section('\n', 0, 0);
+    if (!line.startsWith("PGP: ") || line.startsWith("PGP: Signed: checking")) return;
+    logf("signature: %s", qPrintable(line.mid(5)));
+    const auto put = [&line](QPlainTextEdit *text) {
+      QTextCursor first(text->document()->firstBlock());
+      if (!first.block().text().startsWith("PGP: Signed: checking")) return;
+      first.select(QTextCursor::BlockUnderCursor);
+      first.insertText(line);
+    };
+    if (v.preview) {
+      const QModelIndexList picked = v.table->selectionModel()->selectedRows();
+      if (picked.size() == 1 && v.model->id(picked.first().row()) == id) put(v.preview);
+    }
+    for (const OpenMessage &m : messages_)
+      if (m.folder == folder && m.id == id) {
+        put(m.text);
+        if (line.startsWith("PGP: Unknown key")) addKeyButton(m.bar, folder, id);
+      }
+  }
+
   QToolButton *barButton(QHBoxLayout *layout, const QString &label) {
     auto *button = new QToolButton;
     button->setText(label);
@@ -4322,10 +4379,31 @@ class Interface {
       a.smtp_password.clear();
     }
     account_ready_ = false;
-    const int code = QProcess::execute("gpg-connect-agent", {"reloadagent", "/bye"});
-    logf("forget passwords: gpg-agent %s", code == 0 ? "reloaded" : "not reached");
-    say(code == 0 ? "Passwords forgotten: the passphrase will be asked again"
-                  : "Passwords forgotten here; gpg-agent may still remember the passphrase");
+    // Asked without waiting: a gpg-agent that hangs must not hang the window.
+    auto *agent = new QProcess(&window_);
+    const auto told = std::make_shared<bool>(false);
+    const auto tell = [this, agent, told](bool reloaded) {
+      if (*told) return;
+      *told = true;
+      logf("forget passwords: gpg-agent %s", reloaded ? "reloaded" : "not reached");
+      say(reloaded ? "Passwords forgotten: the passphrase will be asked again"
+                   : "Passwords forgotten here; gpg-agent may still remember the passphrase");
+      agent->deleteLater();
+    };
+    QObject::connect(agent, &QProcess::finished, &window_,
+                     [agent, tell](int code, QProcess::ExitStatus status) {
+                       tell(status == QProcess::NormalExit && code == 0);
+                     });
+    QObject::connect(agent, &QProcess::errorOccurred, &window_,
+                     [tell](QProcess::ProcessError error) {
+                       if (error == QProcess::FailedToStart) tell(false);
+                     });
+    QTimer::singleShot(5000, agent, [agent, tell] {
+      if (agent->state() == QProcess::NotRunning) return;
+      agent->kill();
+      tell(false);
+    });
+    agent->start("gpg-connect-agent", {"reloadagent", "/bye"});
   }
 
   void emptyTrash() {
@@ -5405,13 +5483,26 @@ class Interface {
         &window_, "Generate Key Pair", "Name <address>:", QLineEdit::Normal, "",
         &ok);
     if (!ok || id.trimmed().isEmpty()) return;
+    if (generating_) {
+      say("Still generating a key");
+      return;
+    }
+    generating_ = true;
     say("Generating the key: gpg-agent will ask for a passphrase");
-    QApplication::processEvents();
-    const std::string error = pgp_generate(id.trimmed().toStdString());
-    if (!error.empty()) logf("ERR generate: %s", error.c_str());
-    say(error.empty() ? "Key generated"
-                      : "Not generated: " + QString::fromStdString(error));
-    refreshKeys();
+    auto guard = alive_;
+    const std::string who = id.trimmed().toStdString();
+    std::thread([this, guard, who] {
+      const std::string error = pgp_generate(who);
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) return;
+      QMetaObject::invokeMethod(&window_, [this, error] {
+        generating_ = false;
+        if (!error.empty()) logf("ERR generate: %s", error.c_str());
+        say(error.empty() ? "Key generated"
+                          : "Not generated: " + QString::fromStdString(error));
+        refreshKeys();
+      }, Qt::QueuedConnection);
+    }).detach();
   }
 
   // The message of the active window, or the one selected in the mailbox.
@@ -5436,15 +5527,36 @@ class Interface {
       say("Open the message first");
       return;
     }
+    char where[4096];
+    const int len = cb_.path(open->folder, open->id, where, sizeof where);
+    if (len <= 0) return;
+    const QByteArray path(where, len);
+    if (decrypting_.contains(path)) {
+      say("Still decrypting: gpg-agent may be asking for the passphrase");
+      return;
+    }
+    decrypting_ << path;
     say("Decrypting: gpg-agent may ask for a passphrase");
-    QApplication::processEvents();
-    QByteArray buffer(1 << 24, Qt::Uninitialized);
-    const int n =
-        cb_.decrypt(open->folder, open->id, buffer.data(), buffer.size());
-    open->text->setPlainText(QString::fromUtf8(buffer.constData(), n));
-    buffer.fill('\0');  // the text must stay nowhere but in the window
-    logf("decrypt requested for message %d of folder %d", open->id,
-         open->folder);
+    logf("decrypt requested for message %d of folder %d", open->id, open->folder);
+    // In a thread of its own: the pinentry may stay up as long as the user
+    // leaves it, and the window stays usable meanwhile.
+    QPointer<QPlainTextEdit> to(open->text);
+    auto guard = alive_;
+    std::thread([this, guard, path, to] {
+      auto plain = std::make_shared<QByteArray>(1 << 24, Qt::Uninitialized);
+      plain->truncate(qMax(0, gd_decrypt_file(path.constData(), path.size(),
+                                              plain->data(), plain->size())));
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) {
+        plain->fill('\0');
+        return;
+      }
+      QMetaObject::invokeMethod(&window_, [this, path, to, plain] {
+        decrypting_.remove(path);
+        if (to) to->setPlainText(QString::fromUtf8(*plain));
+        plain->fill('\0');  // the text must stay nowhere but in the window
+      }, Qt::QueuedConnection);
+    }).detach();
   }
 
   void verifyCurrent() {
@@ -6518,11 +6630,25 @@ class Interface {
     return pw ? QString("/var/mail/") + QString::fromLocal8Bit(pw->pw_name) : QString();
   }
 
+  // In a thread of its own: the spool's locks may make it wait up to twenty
+  // seconds while the mail system delivers, and a big spool takes its time.
   void takeLocalMail() {
     const QString spool = localSpool();
-    if (spool.isEmpty()) return;
+    if (spool.isEmpty() || taking_spool_) return;
+    taking_spool_ = true;
     const QByteArray path = QFile::encodeName(spool);
-    const int got = gd_spool_take(path.constData(), path.size());
+    auto guard = alive_;
+    std::thread([this, path, guard] {
+      const int got = gd_spool_take(path.constData(), path.size());
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) return;
+      QMetaObject::invokeMethod(&window_, [this, path, got] { spoolTaken(path, got); },
+                                Qt::QueuedConnection);
+    }).detach();
+  }
+
+  void spoolTaken(const QByteArray &path, int got) {
+    taking_spool_ = false;
     if (got <= 0) return;
     logf("local mail: %d new from %s", got, path.constData());
     rereadFolders(true);
@@ -7723,7 +7849,9 @@ class Interface {
         return;
       }
       const int row = picked.first().row();
-      v.preview->setPlainText(concentrate_ ? concentrated(v.model->body(row)) : v.model->body(row));
+      const QString text = v.model->body(row);
+      v.preview->setPlainText(concentrate_ ? concentrated(text) : text);
+      watchSignature(folder, v.model->id(row), text);
       v.read_timer->stop();
       if (preview_secs_ > 0 && unreadAt(v, row)) {
         const int id = v.model->id(row);
@@ -7822,11 +7950,7 @@ class Interface {
     const QString content = model->body(row);
     const int id = model->id(row);
     const int folder = model->folder();
-    if (content.startsWith("PGP: Unknown key"))
-      QObject::connect(barButton(bar, "Add Key"), &QToolButton::clicked,
-                       &window_, [this, folder, id] {
-                         addKeyFrom(folder, id, false);
-                       });
+    if (content.startsWith("PGP: Unknown key")) addKeyButton(bar, folder, id);
     if (content.contains("\nAttachment: ")) attachmentButton(bar, folder, id);
     if (content.startsWith("PGP: Encrypted") || content.startsWith("PGP: Signed inside"))
       QObject::connect(barButton(bar, "Decrypt"), &QToolButton::clicked,
@@ -7872,7 +7996,8 @@ class Interface {
       size.setHeight(qMin(metrics.lineSpacing() * lines + 70, mdi_.height() - 30));
     }
     sub->resize(size);
-    messages_[sub] = OpenMessage{folder, id, text};
+    messages_[sub] = OpenMessage{folder, id, text, bar};
+    watchSignature(folder, id, content);
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { messages_.remove(sub); });
     logf("open message \"%s\": %lld ms", qPrintable(subject),
@@ -8261,12 +8386,67 @@ class Interface {
     return found == composers_.end() ? nullptr : &found.value();
   }
 
+  // Signing asks gpg-agent for the passphrase, and the pinentry may stay up
+  // as long as the user leaves it: a dummy signature is made first, in a
+  // thread of its own, with the window usable. With the passphrase in the
+  // agent, the message is then queued as asked, and signed at once.
+  void unlockSigner(QMdiSubWindow *sub, bool now) {
+    if (unlocking_signer_) {
+      say("Still waiting for the passphrase of the signing key");
+      return;
+    }
+    Composer *c = &composers_[sub];
+    QString from;
+    for (const QString &line : c->text->toPlainText().split('\n')) {
+      if (line.trimmed().isEmpty()) break;
+      if (line.startsWith("From:", Qt::CaseInsensitive)) from = line.mid(5).trimmed();
+    }
+    static const QRegularExpression angle("<([^>]+)>");
+    const QRegularExpressionMatch m = angle.match(from);
+    const QByteArray signer =
+        (!signer_.isEmpty() ? signer_ : m.hasMatch() ? m.captured(1) : from).toUtf8();
+    const int mode = smime_ ? 1 + 4 : 1;
+    unlocking_signer_ = true;
+    say("Signing: gpg-agent may ask for the passphrase");
+    auto guard = alive_;
+    QPointer<QMdiSubWindow> to(sub);
+    std::thread([this, guard, signer, mode, to, now] {
+      char *output = nullptr;
+      int size = 0;
+      char micalg[64], status[1024];
+      const int n = gd_pgp_protect("unlock", 6, mode, "", signer.constData(), &output,
+                                   &size, micalg, sizeof micalg, status, sizeof status);
+      const bool ok = output != nullptr;
+      if (output) gd_pgp_free(output);
+      const QString why = ok ? QString() : QString::fromUtf8(status, qMax(0, n));
+      std::lock_guard<std::mutex> lock(guard->mutex);
+      if (!guard->open) return;
+      QMetaObject::invokeMethod(&window_, [this, to, now, ok, why] {
+        unlocking_signer_ = false;
+        if (!ok) {
+          logf("sign: the key is not usable: %s", qPrintable(why));
+          QMessageBox::warning(&window_, "Not queued",
+                               why.isEmpty() ? "The signing key is not usable" : why);
+          return;
+        }
+        if (!to || !composers_.contains(to)) return;  // closed meanwhile
+        unlocked_ << to.data();
+        mdi_.setActiveSubWindow(to);
+        submit(true, now);
+      }, Qt::QueuedConnection);
+    }).detach();
+  }
+
   // Now: queue it, then send it alone (Send Immediately).
   void submit(bool queue, bool now = false) {
     QMdiSubWindow *sub = mdi_.activeSubWindow();
     Composer *c = activeComposer();
     if (!c) {
       say("No message being written");
+      return;
+    }
+    if (queue && c->sign->isChecked() && !unlocked_.remove(sub)) {
+      unlockSigner(sub, now);
       return;
     }
     const int out = folderNamed("Out");
@@ -9776,6 +9956,7 @@ class Interface {
     int folder;
     int id;
     QPlainTextEdit *text;
+    QHBoxLayout *bar;  // its command bar, for a button the signature's check brings
   };
 
   Callbacks cb_;
@@ -9907,6 +10088,12 @@ class Interface {
   QTreeWidget *people_list_ = nullptr;
   bool account_ready_ = false, unlocking_ = false;
   std::shared_ptr<Alive> alive_ = std::make_shared<Alive>();
+  bool taking_spool_ = false;  // the local spool is being taken, in its thread
+  QSet<QByteArray> checking_;  // messages whose signature is being checked
+  QSet<QMdiSubWindow *> unlocked_;  // composers whose signing key was just unlocked
+  bool unlocking_signer_ = false;
+  bool generating_ = false;          // PGP > Generate Key Pair, in its thread
+  QSet<QByteArray> decrypting_;      // messages being decrypted, in their threads
   QList<Task> tasks_;
   QList<TaskError> task_errors_;  // Eudora's Task Errors, newest last
   QTableWidget *errors_table_ = nullptr;

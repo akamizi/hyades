@@ -649,7 +649,7 @@ package body Mail_Boxes is
         (if Text = "" then "" else "PGP: " & Text & LF);
       begin
       return Put
-        ((if Whole then Pgp_Line (Mail_Pgp.Outcome (Raw))
+        ((if Whole then Pgp_Line (Mail_Pgp.Outcome_Now (Raw, To_String (M.Path)))
           else "PGP: not checked, the message is over 1 MB" & LF)
          & "Date: " & To_UTF_8 (Field (Raw, "date")) & LF
          & "From: " & Decode_Words (Field (Raw, "from")) & LF
@@ -701,6 +701,33 @@ package body Mail_Boxes is
    function Decrypt (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
    is (With_Whole (Folder, Id, Buf, Cap, Mail_Pgp.Decrypted'Access));
+
+   function Decrypt_File
+     (Path : System.Address; Len : int; Buf : System.Address; Cap : int)
+      return int
+   is
+      Where : String (1 .. Natural (Len)) with Import, Address => Path;
+      use type Dirs.File_Size;
+   begin
+      if Dirs.Size (Where) > Whole_Limit then
+         return Put ("The message is too large for this", Buf, Cap);
+      end if;
+      declare
+         Data : Text_Access := Read_All (Where);
+      begin
+         if Data = null then
+            Report ("cannot read " & Where);
+            return 0;
+         end if;
+         return N : constant int := Put (Mail_Pgp.Decrypted (Data.all), Buf, Cap) do
+            Free_Text (Data);
+         end return;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Decrypt_File;
 
    function Key_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int

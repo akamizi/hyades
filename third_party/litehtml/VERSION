@@ -1,1 +1,1 @@
-litehtml 0.9, from https://github.com/litehtml/litehtml (BSD-3-Clause; src/gumbo is Apache-2.0). Unmodified.
+litehtml, from https://github.com/litehtml/litehtml at commit 29e79aa4 (2026-11-29, after v0.10, for its layout cache) (BSD-3-Clause; src/gumbo is Apache-2.0). Unmodified.

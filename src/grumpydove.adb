@@ -1,6 +1,8 @@
+with Ada.Calendar;
 with Ada.Command_Line;
 with Ada.Exceptions;
 with GNAT.Exception_Traces;
+with GNAT.OS_Lib;
 with GNAT.Traceback.Symbolic;
 with Interfaces.C; use Interfaces.C;
 
@@ -15,9 +17,51 @@ with Mail_Junk;
 with Mail_Log;
 with Mail_Send;
 with Qt_Bridge;
+with System;
 
 procedure Grumpydove is
    Result : int;
+
+   --  The workers were told to stop; one in the middle of a slow server's
+   --  answer notices only when the answer comes, minutes later maybe. The
+   --  window is gone by now: after five seconds the program leaves without
+   --  them. What they write lands whole or not at all (Maildir's tmp/ and a
+   --  rename), and what they had not done yet is done at the next start.
+   procedure Leave (Code : int) is
+      use type Ada.Calendar.Time;
+      Deadline : constant Ada.Calendar.Time := Ada.Calendar.Clock + 5.0;
+      Buffer   : String (1 .. 64 * 1024);
+      Busy     : Boolean;
+
+      type Poll_Fn is access function
+        (Buf : System.Address; Cap : int; Running : out int) return int
+      with Convention => C;
+
+      function Running (Poll : Poll_Fn) return Boolean is
+         Now  : int;
+         Read : int;
+      begin
+         Read := Poll (Buffer'Address, Buffer'Length, Now);
+         pragma Unreferenced (Read);
+         return Now /= 0;
+      end Running;
+   begin
+      loop
+         Busy := Running (Mail_Imap.Poll'Access)
+           or else Running (Mail_Import.Poll'Access)
+           or else Running (Mail_Junk.Poll'Access)
+           or else Running (Mail_Filing.Poll'Access)
+           or else Running (Mail_Carddav.Poll'Access)
+           or else Running (Mail_Find.Poll'Access)
+           or else Running (Mail_Send.Poll'Access);
+         exit when not Busy or else Ada.Calendar.Clock > Deadline;
+         delay 0.1;
+      end loop;
+      if Busy then
+         Mail_Log.Write ("exit: a worker still busy after 5 s, left behind");
+         GNAT.OS_Lib.OS_Exit (Integer (Code));
+      end if;
+   end Leave;
    function Single_Instance return int
    with Import, Convention => C, External_Name => "gd_single_instance";
    procedure Already_Open
@@ -99,6 +143,7 @@ begin
    Mail_Find.Cancel;
    Mail_Send.Cancel;
    Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (Result));
+   Leave (Result);
 exception
    when Error : others =>
       Mail_Find.Cancel;

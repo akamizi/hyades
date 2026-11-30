@@ -25,6 +25,13 @@ package Mail_Boxes is
       return int
    with Convention => C;
 
+   --  The same for the message in the file at Path, touching no mailbox:
+   --  for a thread of its own, while gpg-agent asks for the passphrase.
+   function Decrypt_File
+     (Path : System.Address; Len : int; Buf : System.Address; Cap : int)
+      return int
+   with Export, Convention => C, External_Name => "gd_decrypt_file";
+
    --  "Name<TAB>address" of the sender.
    function Sender (Folder, Id : int; Buf : System.Address; Cap : int)
       return int

@@ -1,53 +1,57 @@
-#ifndef LH_WEB_COLOR_H
-#define LH_WEB_COLOR_H
+#ifndef LITEHTML_WEB_COLOR_H
+#define LITEHTML_WEB_COLOR_H
+
+#include <vector>
+
+#include "css_tokenizer.h"
+#include "types.h"
 
 namespace litehtml
 {
-	struct def_color
-	{
-		const char*	name;
-		const char*	rgb;
-	};
+    class document_container;
 
-	extern def_color g_def_colors[];
+    struct web_color
+    {
+        byte red              = 0;
+        byte green            = 0;
+        byte blue             = 0;
+        byte alpha            = 255;
+        bool is_current_color = false;
 
-	class document_container;
+        static const web_color transparent;
+        static const web_color black;
+        static const web_color white;
+        static const web_color current_color;
 
-	struct web_color
-	{
-		byte	red;
-		byte	green;
-		byte	blue;
-		byte	alpha;
+        web_color() = default;
+        web_color(byte r, byte g, byte b, byte a = 255) :
+            red(r),
+            green(g),
+            blue(b),
+            alpha(a)
+        {
+        }
+        web_color(bool _is_current_color) :
+            is_current_color(_is_current_color)
+        {
+        }
 
-		static const web_color transparent;
-		static const web_color black;
-		static const web_color white;
+        bool operator==(web_color color) const
+        {
+            return red == color.red && green == color.green && blue == color.blue && alpha == color.alpha;
+        }
+        bool operator!=(web_color color) const
+        {
+            return !(*this == color);
+        }
 
-		web_color(byte r, byte g, byte b, byte a = 255)
-		{
-			red		= r;
-			green	= g;
-			blue	= b;
-			alpha	= a;
-		}
+        web_color   darken(double fraction) const;
+        std::string to_string() const;
+    };
 
-		web_color()
-		{
-			red		= 0;
-			green	= 0;
-			blue	= 0;
-			alpha	= 0xFF;
-		}
+    using color_vector = std::vector<web_color>;
 
-		bool operator==(web_color color) const { return red == color.red && green == color.green && blue == color.blue && alpha == color.alpha; }
-		bool operator!=(web_color color) const { return !(*this == color); }
+    bool parse_color(const css_token& token, web_color& color, document_container* container);
+} // namespace litehtml
 
-		string to_string() const;
-		static web_color	from_string(const string& str, document_container* callback);
-		static string		resolve_name(const string& name, document_container* callback);
-		static bool			is_color(const string& str, document_container* callback);
-	};
-}
-
-#endif  // LH_WEB_COLOR_H
+#endif // LITEHTML_WEB_COLOR_H

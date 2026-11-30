@@ -1,10 +1,12 @@
+with Ada.Containers.Indefinite_Hashed_Maps;
+with Ada.Strings.Hash;
 with Ada.Unchecked_Conversion;
+with GNAT.OS_Lib;
 with Ada.Characters.Handling; use Ada.Characters.Handling;
 with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces.C; use Interfaces.C;
 with Interfaces.C.Strings;
-with System;
 
 with Mail_Header;
 with Mail_Mime;
@@ -315,5 +317,95 @@ package body Mail_Pgp is
                  else Mail_Mime.From_Base64 (Header (First .. Last)));
       end;
    end Key_Data;
+
+   ------------------------------------------------- signatures, in the back
+
+   package Outcome_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => String, Hash => Ada.Strings.Hash,
+      Equivalent_Keys => "=");
+
+   --  Outcomes by the message's file name without its flags, which stays
+   --  the same when it is read, flagged or moved.
+   protected Checked is
+      procedure Put (Key, Text : String);
+      procedure Get (Key : String; Found : out Boolean; Text : out Unbounded_String);
+   private
+      Known : Outcome_Maps.Map;
+   end Checked;
+
+   protected body Checked is
+      procedure Put (Key, Text : String) is
+      begin
+         Known.Include (Key, Text);
+      end Put;
+      procedure Get (Key : String; Found : out Boolean; Text : out Unbounded_String) is
+      begin
+         Found := Known.Contains (Key);
+         Text := (if Found then To_Unbounded_String (Known.Element (Key))
+                  else Null_Unbounded_String);
+      end Get;
+   end Checked;
+
+   function Key_Of (Path : String) return String is
+      Slash : constant Natural :=
+        Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward);
+      Name  : constant String := Path (Slash + 1 .. Path'Last);
+      Mark  : constant Natural := Ada.Strings.Fixed.Index (Name, ":2,");
+   begin
+      return (if Mark = 0 then Name else Name (Name'First .. Mark - 1));
+   end Key_Of;
+
+   --  Only a detached signature is checked by GPGME here; the rest is known
+   --  from the headers at once.
+   function Needs_Check (Raw : String) return Boolean is
+      Kind : constant String := Kind_Of (Raw);
+   begin
+      return Starts (Kind, "multipart/signed") and then not Enclosed_Signed (Kind)
+        and then not Pkcs7_Mime (Kind);
+   end Needs_Check;
+
+   function Outcome_Now (Raw, Path : String) return String is
+   begin
+      if not Needs_Check (Raw) then
+         return Outcome (Raw);
+      end if;
+      declare
+         Found : Boolean;
+         Text  : Unbounded_String;
+      begin
+         Checked.Get (Key_Of (Path), Found, Text);
+         return (if Found then To_String (Text) else Checking);
+      end;
+   end Outcome_Now;
+
+   procedure Check (Path : System.Address; Len : Interfaces.C.int) is
+      Where : String (1 .. Natural (Len)) with Import, Address => Path;
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Where, Binary);
+   begin
+      if Fd = Invalid_FD then
+         return;
+      end if;
+      declare
+         Size : constant Long_Integer := File_Length (Fd);
+      begin
+         if Size <= 0 or else Size >= 1024 * 1024 then
+            Close (Fd);
+            return;
+         end if;
+         declare
+            Raw : String (1 .. Natural (Size));
+            Got : constant Integer := Read (Fd, Raw'Address, Raw'Length);
+         begin
+            Close (Fd);
+            if Got = Raw'Length then
+               Checked.Put (Key_Of (Where), Outcome (Raw));
+            end if;
+         end;
+      end;
+   exception
+      when others =>
+         Checked.Put (Key_Of (Where), "Signed, but the signature could not be checked");
+   end Check;
 
 end Mail_Pgp;

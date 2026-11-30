@@ -18,7 +18,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
 
   explicit HtmlView(const QByteArray &html, Inline inline_image = nullptr,
                     QWidget *parent = nullptr)
-      : QWidget(parent), html_(withoutFlex(html)), inline_(std::move(inline_image)) {
+      : QWidget(parent), html_(html), inline_(std::move(inline_image)) {
     QImageReader::setAllocationLimit(64);  // MB: an image bomb stays out
     setMouseTracking(true);
     setAutoFillBackground(true);
@@ -61,20 +61,6 @@ class HtmlView : public QWidget, public litehtml::document_container {
     return true;
   }
 
-  // litehtml lays a flex box out by laying its items out more than once, so
-  // nested ones cost exponentially: a newsletter with 17 column boxes one in
-  // the other kept it busy for good. Mail is written for clients without flex
-  // anyway; the boxes are laid out as blocks, which is how most of them show.
-  static QByteArray withoutFlex(const QByteArray &html) {
-    static const QRegularExpression flex(
-        "(display\\s*:\\s*)(?:-webkit-|-ms-)?(inline-)?flex(?![-\\w])",
-        QRegularExpression::CaseInsensitiveOption);
-    QString text = QString::fromLatin1(html);  // byte for byte, any charset
-    if (!text.contains(flex)) return html;
-    text.replace(flex, "\\1\\2block");
-    return text.toLatin1();
-  }
-
   int heightForWidthDone(int width) {
     if (!doc_) return 0;
     doc_->render(width);
@@ -104,48 +90,53 @@ class HtmlView : public QWidget, public litehtml::document_container {
   }
 
   void mouseMoveEvent(QMouseEvent *event) override {
-    litehtml::position::vector boxes;
     const QPoint at = event->position().toPoint();
-    if (doc_ && doc_->on_mouse_over(at.x(), at.y(), at.x(), at.y(), boxes)) update();
+    if (doc_ && doc_->on_mouse_over(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
   }
 
   void mousePressEvent(QMouseEvent *event) override {
-    litehtml::position::vector boxes;
     const QPoint at = event->position().toPoint();
-    if (doc_ && doc_->on_lbutton_down(at.x(), at.y(), at.x(), at.y(), boxes)) update();
+    if (doc_ && doc_->on_lbutton_down(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
   }
 
   void mouseReleaseEvent(QMouseEvent *event) override {
-    litehtml::position::vector boxes;
     const QPoint at = event->position().toPoint();
-    if (doc_ && doc_->on_lbutton_up(at.x(), at.y(), at.x(), at.y(), boxes)) update();
+    if (doc_ && doc_->on_lbutton_up(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
   }
+
+  // Whatever litehtml says changed: the whole view is drawn again, it is cheap.
+  const std::function<void(const litehtml::position &)> redrawn =
+      [](const litehtml::position &) {};
 
   // ------- what litehtml asks of the screen -------
 
-  litehtml::uint_ptr create_font(const char *face, int size, int weight,
-                                 litehtml::font_style italic, unsigned int decoration,
+  litehtml::uint_ptr create_font(const litehtml::font_description &descr,
+                                 const litehtml::document *,
                                  litehtml::font_metrics *fm) override {
     auto *font = new QFont;
     QStringList families;
-    for (const QString &name : QString::fromUtf8(face).split(',')) {
+    for (const QString &name : QString::fromStdString(descr.family).split(',')) {
       QString clean = name.trimmed();
       clean.remove('"').remove('\'');
       if (!clean.isEmpty()) families << clean;
     }
     families << "sans-serif";
     font->setFamilies(families);
-    font->setPixelSize(size > 0 ? size : 16);
-    font->setWeight(static_cast<QFont::Weight>(qBound(1, weight, 1000)));
-    font->setItalic(italic == litehtml::font_style_italic);
-    font->setUnderline(decoration & litehtml::font_decoration_underline);
-    font->setStrikeOut(decoration & litehtml::font_decoration_linethrough);
+    const float size = descr.size;
+    font->setPixelSize(size > 0 ? qMax(1, qRound(size)) : 16);
+    font->setWeight(static_cast<QFont::Weight>(qBound(1, descr.weight, 1000)));
+    font->setItalic(descr.style == litehtml::font_style_italic);
+    font->setUnderline(descr.decoration_line & litehtml::text_decoration_line_underline);
+    font->setOverline(descr.decoration_line & litehtml::text_decoration_line_overline);
+    font->setStrikeOut(descr.decoration_line & litehtml::text_decoration_line_line_through);
     const QFontMetrics metrics(*font);
     if (fm) {
+      fm->font_size = font->pixelSize();
       fm->ascent = metrics.ascent();
       fm->descent = metrics.descent();
       fm->height = metrics.height();
       fm->x_height = metrics.xHeight();
+      fm->ch_width = metrics.horizontalAdvance('0');
     }
     return reinterpret_cast<litehtml::uint_ptr>(font);
   }
@@ -154,29 +145,34 @@ class HtmlView : public QWidget, public litehtml::document_container {
     delete reinterpret_cast<QFont *>(font);
   }
 
-  int text_width(const char *text, litehtml::uint_ptr font) override {
-    return QFontMetrics(*reinterpret_cast<QFont *>(font))
-        .horizontalAdvance(QString::fromUtf8(text));
+  litehtml::pixel_t text_width(const char *text, litehtml::uint_ptr font) override {
+    return float(QFontMetricsF(*reinterpret_cast<QFont *>(font))
+                     .horizontalAdvance(QString::fromUtf8(text)));
   }
 
   void draw_text(litehtml::uint_ptr hdc, const char *text, litehtml::uint_ptr font,
-                 litehtml::web_color color, const litehtml::position &pos) override {
+                 litehtml::web_color color, const litehtml::position &pos,
+                 const litehtml::clipping *clip) override {
     auto *painter = reinterpret_cast<QPainter *>(hdc);
+    const Clipped clipped(painter, clip);
     const QFont &f = *reinterpret_cast<QFont *>(font);
     painter->setFont(f);
     painter->setPen(colorOf(color));
-    painter->drawText(pos.x, pos.y + QFontMetrics(f).ascent(), QString::fromUtf8(text));
+    painter->drawText(QPointF(float(pos.x), float(pos.y) + QFontMetricsF(f).ascent()),
+                      QString::fromUtf8(text));
   }
 
-  int pt_to_px(int pt) const override { return pt * 96 / 72; }
-  int get_default_font_size() const override { return 14; }
+  litehtml::pixel_t pt_to_px(float pt) const override { return pt * 96.0f / 72.0f; }
+  litehtml::pixel_t get_default_font_size() const override { return 14; }
   const char *get_default_font_name() const override { return "sans-serif"; }
 
-  void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &m) override {
+  void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &m,
+                        const litehtml::clipping *clip) override {
     auto *painter = reinterpret_cast<QPainter *>(hdc);
+    const Clipped clipped(painter, clip);
     painter->setPen(Qt::NoPen);
     painter->setBrush(colorOf(m.color));
-    const QRect box(m.pos.x, m.pos.y, m.pos.width, m.pos.height);
+    const QRectF box = rectOf(m.pos);
     if (m.marker_type == litehtml::list_style_type_square) painter->drawRect(box);
     else painter->drawEllipse(box);
     painter->setBrush(Qt::NoBrush);
@@ -208,51 +204,89 @@ class HtmlView : public QWidget, public litehtml::document_container {
     sz.height = found == images_.constEnd() ? 0 : found->height();
   }
 
-  // Regular <img> images come here too, as a layer with no colour.
-  void draw_background(litehtml::uint_ptr hdc,
-                       const std::vector<litehtml::background_paint> &bg) override {
+  // Regular <img> images come here too, as a layer of their own.
+  void draw_image(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                  const std::string &url, const std::string &,
+                  const litehtml::clipping *clip) override {
+    const auto found = images_.constFind(QString::fromStdString(url));
+    if (found == images_.constEnd()) return;
+    const QRectF place = rectOf(layer.origin_box);
+    const QRectF box = rectOf(layer.clip_box);
+    if (place.isEmpty() || box.isEmpty()) return;
     auto *painter = reinterpret_cast<QPainter *>(hdc);
-    const litehtml::background_paint &last = bg.back();
-    if (last.color.alpha != 0)
-      painter->fillRect(last.clip_box.x, last.clip_box.y, last.clip_box.width,
-                        last.clip_box.height, colorOf(last.color));
-    for (const litehtml::background_paint &layer : bg) {
-      if (layer.image.empty()) continue;
-      const auto found = images_.constFind(QString::fromStdString(layer.image));
-      if (found == images_.constEnd()) continue;
-      const QRect place(layer.position_x, layer.position_y, layer.image_size.width,
-                        layer.image_size.height);
-      const QRect clip(layer.clip_box.x, layer.clip_box.y, layer.clip_box.width,
-                       layer.clip_box.height);
-      if (place.isEmpty() || clip.isEmpty()) continue;
-      painter->save();
-      painter->setClipRect(clip, Qt::IntersectClip);
-      if (layer.repeat == litehtml::background_repeat_no_repeat) {
-        painter->drawImage(place, *found);
-      } else {
-        const QPixmap tile = QPixmap::fromImage(found->scaled(place.size()));
-        const auto wrap = [](int a, int b) { return ((a % b) + b) % b; };
-        painter->drawTiledPixmap(clip, tile,
-                                 QPoint(wrap(clip.x() - place.x(), place.width()),
-                                        wrap(clip.y() - place.y(), place.height())));
-      }
-      painter->restore();
+    const Clipped clipped(painter, clip);
+    painter->setClipRect(box, Qt::IntersectClip);
+    if (layer.repeat == litehtml::background_repeat_no_repeat) {
+      painter->drawImage(place, *found);
+      return;
     }
+    const QPixmap tile = QPixmap::fromImage(
+        found->scaled(qMax(1, qRound(place.width())), qMax(1, qRound(place.height()))));
+    QRectF area = box;
+    if (layer.repeat == litehtml::background_repeat_repeat_x)
+      area = QRectF(box.x(), place.y(), box.width(), place.height());
+    else if (layer.repeat == litehtml::background_repeat_repeat_y)
+      area = QRectF(place.x(), box.y(), place.width(), box.height());
+    const auto wrap = [](qreal a, qreal b) { return std::fmod(std::fmod(a, b) + b, b); };
+    painter->drawTiledPixmap(area, tile,
+                             QPointF(wrap(area.x() - place.x(), tile.width()),
+                                     wrap(area.y() - place.y(), tile.height())));
+  }
+
+  void draw_solid_fill(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                       const litehtml::web_color &color,
+                       const litehtml::clipping *clip) override {
+    if (color.alpha == 0) return;
+    auto *painter = reinterpret_cast<QPainter *>(hdc);
+    const Clipped clipped(painter, clip);
+    painter->fillRect(rectOf(layer.clip_box), colorOf(color));
+  }
+
+  // Gradients come out as their colours' first stop: mail needs little more.
+  void draw_linear_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                            const litehtml::background_layer::linear_gradient &g,
+                            const litehtml::clipping *clip) override {
+    auto *painter = reinterpret_cast<QPainter *>(hdc);
+    const Clipped clipped(painter, clip);
+    QLinearGradient brush(QPointF(g.start.x, g.start.y), QPointF(g.end.x, g.end.y));
+    for (const auto &point : g.color_points)
+      brush.setColorAt(qBound(0.0f, point.offset, 1.0f), colorOf(point.color));
+    painter->fillRect(rectOf(layer.clip_box), brush);
+  }
+  void draw_radial_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                            const litehtml::background_layer::radial_gradient &g,
+                            const litehtml::clipping *clip) override {
+    fillFirst(hdc, layer, g.color_points, clip);
+  }
+  void draw_conic_gradient(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                           const litehtml::background_layer::conic_gradient &g,
+                           const litehtml::clipping *clip) override {
+    fillFirst(hdc, layer, g.color_points, clip);
   }
 
   void draw_borders(litehtml::uint_ptr hdc, const litehtml::borders &b,
-                    const litehtml::position &p, bool) override {
+                    const litehtml::position &p, bool,
+                    const litehtml::clipping *clip) override {
     auto *painter = reinterpret_cast<QPainter *>(hdc);
-    const auto side = [painter](const litehtml::border &edge, int x, int y, int w, int h) {
-      if (edge.width > 0 && edge.style != litehtml::border_style_none &&
+    const Clipped clipped(painter, clip);
+    const auto side = [painter](const litehtml::border &edge, float x, float y, float w,
+                                float h) {
+      if (float(edge.width) > 0 && edge.style != litehtml::border_style_none &&
           edge.style != litehtml::border_style_hidden)
-        painter->fillRect(x, y, w, h, colorOf(edge.color));
+        painter->fillRect(QRectF(x, y, w, h), colorOf(edge.color));
     };
     side(b.top, p.x, p.y, p.width, b.top.width);
     side(b.bottom, p.x, p.y + p.height - b.bottom.width, p.width, b.bottom.width);
     side(b.left, p.x, p.y, b.left.width, p.height);
     side(b.right, p.x + p.width - b.right.width, p.y, b.right.width, p.height);
   }
+
+  // Form controls in mail do nothing: no request ever leaves from here.
+  void draw_combobox_marker(litehtml::uint_ptr, const litehtml::position &,
+                            const litehtml::web_color &, const litehtml::clipping *) override {}
+  void draw_checkbox_marker(litehtml::uint_ptr, const litehtml::position &,
+                            const litehtml::web_color &, const litehtml::clipping *) override {}
+  void on_mouse_event(const litehtml::element::ptr &, litehtml::mouse_event) override {}
 
   void set_caption(const char *) override {}
   void set_base_url(const char *) override {}
@@ -268,27 +302,20 @@ class HtmlView : public QWidget, public litehtml::document_container {
                                                      : Qt::ArrowCursor);
   }
 
-  void transform_text(litehtml::string &text, litehtml::text_transform tt) override {
+  void transform_text(std::string &text, litehtml::text_transform tt) override {
     const QString s = QString::fromStdString(text);
     if (tt == litehtml::text_transform_uppercase) text = s.toUpper().toStdString();
     else if (tt == litehtml::text_transform_lowercase) text = s.toLower().toStdString();
   }
 
   // A style sheet from outside would be a request: it stays out.
-  void import_css(litehtml::string &text, const litehtml::string &,
-                  litehtml::string &) override {
+  void import_css(std::string &text, const std::string &,
+                  std::string &) override {
     text.clear();
   }
 
-  void set_clip(const litehtml::position &pos, const litehtml::border_radiuses &) override {
-    clips_.push_back(QRect(pos.x, pos.y, pos.width, pos.height));
-  }
-  void del_clip() override {
-    if (!clips_.isEmpty()) clips_.removeLast();
-  }
-
-  void get_client_rect(litehtml::position &client) const override {
-    client = litehtml::position(0, 0, width(), height());
+  void get_viewport(litehtml::position &viewport) const override {
+    viewport = litehtml::position(0, 0, width(), height());
   }
 
   litehtml::element::ptr create_element(const char *, const litehtml::string_map &,
@@ -306,7 +333,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
     media.resolution = 96;
   }
 
-  void get_language(litehtml::string &language, litehtml::string &culture) const override {
+  void get_language(std::string &language, std::string &culture) const override {
     language = "en";
     culture.clear();
   }
@@ -315,13 +342,37 @@ class HtmlView : public QWidget, public litehtml::document_container {
   static QColor colorOf(const litehtml::web_color &c) {
     return QColor(c.red, c.green, c.blue, c.alpha);
   }
+  static QRectF rectOf(const litehtml::position &p) {
+    return QRectF(float(p.x), float(p.y), float(p.width), float(p.height));
+  }
+
+  // The painter clipped to every box litehtml clips to, for one drawing.
+  struct Clipped {
+    QPainter *painter;
+    Clipped(QPainter *p, const litehtml::clipping *clip) : painter(p) {
+      painter->save();
+      litehtml::clipping::apply(clip, [this](const litehtml::position &pos,
+                                             const litehtml::border_radiuses &) {
+        painter->setClipRect(rectOf(pos), Qt::IntersectClip);
+      });
+    }
+    ~Clipped() { painter->restore(); }
+  };
+
+  void fillFirst(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
+                 const std::vector<litehtml::background_layer::color_point> &points,
+                 const litehtml::clipping *clip) {
+    if (points.empty()) return;
+    auto *painter = reinterpret_cast<QPainter *>(hdc);
+    const Clipped clipped(painter, clip);
+    painter->fillRect(rectOf(layer.clip_box), colorOf(points.front().color));
+  }
 
   QByteArray html_;
   Inline inline_;
   QHash<QString, QImage> images_;
   QStringList remote_;
   litehtml::document::ptr doc_;
-  QList<QRect> clips_;
   int rendered_ = -1;
 };
 
