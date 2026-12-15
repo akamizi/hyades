@@ -21,6 +21,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
       : QWidget(parent), html_(html), inline_(std::move(inline_image)) {
     QImageReader::setAllocationLimit(64);  // MB: an image bomb stays out
     setMouseTracking(true);
+    setFocusPolicy(Qt::ClickFocus);  // Edit > Copy and Select All find it
     setAutoFillBackground(true);
     QPalette p = palette();
     p.setColor(QPalette::Window, Qt::white);
@@ -41,7 +42,43 @@ class HtmlView : public QWidget, public litehtml::document_container {
     if (doc_ && rendered_ > 0) {
       doc_->render(rendered_);
       setMinimumHeight(doc_->height());
+      collect();
     }
+    update();
+  }
+
+  // The text chosen with the mouse, its lines ending in '\n'.
+  QString selectedText() const {
+    if (!hasSelection()) return {};
+    const auto [from, to] = ordered();
+    QString out;
+    for (int i = from.frag; i <= to.frag; ++i) {
+      const Frag &f = frags_[i];
+      const int a = i == from.frag ? from.ch : 0;
+      const int b = i == to.frag ? to.ch : int(f.text.size());
+      if (i > from.frag) {
+        const Frag &prev = frags_[i - 1];
+        if (f.rect.top() >= prev.rect.bottom() - 0.5) out += '\n';
+        else if (f.rect.left() > prev.rect.right() + 1 && !f.text.startsWith(' ') &&
+                 !prev.text.endsWith(' '))
+          out += ' ';  // two boxes on a line, the space between them not drawn
+      }
+      out += f.text.mid(a, b - a);
+    }
+    return out;
+  }
+
+  bool hasSelection() const { return anchor_.frag >= 0 && !(anchor_ == head_); }
+
+  void copy() const {
+    const QString text = selectedText();
+    if (!text.isEmpty()) QGuiApplication::clipboard()->setText(text);
+  }
+
+  void selectAll() {
+    if (frags_.isEmpty()) return;
+    anchor_ = {0, 0};
+    head_ = {int(frags_.size()) - 1, int(frags_.last().text.size())};
     update();
   }
 
@@ -74,6 +111,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
       rendered_ = event->size().width();
       doc_->render(rendered_);
       setMinimumHeight(doc_->height());
+      collect();
       update();
     }
   }
@@ -87,21 +125,57 @@ class HtmlView : public QWidget, public litehtml::document_container {
     painter.fillRect(r, Qt::white);
     litehtml::position clip(r.x(), r.y(), r.width(), r.height());
     doc_->draw(reinterpret_cast<litehtml::uint_ptr>(&painter), 0, 0, &clip);
+    if (!hasSelection()) return;
+    // The selection over the text, see-through so the text stays readable.
+    QColor mark = palette().color(QPalette::Highlight);
+    mark.setAlpha(110);
+    const auto [from, to] = ordered();
+    for (int i = from.frag; i <= to.frag; ++i) {
+      const Frag &f = frags_[i];
+      if (!f.rect.intersects(r)) continue;
+      const qreal x0 = f.rect.left() + advance(f, i == from.frag ? from.ch : 0);
+      const qreal x1 = f.rect.left() + advance(f, i == to.frag ? to.ch : int(f.text.size()));
+      painter.fillRect(QRectF(x0, f.rect.top(), x1 - x0, f.rect.height()), mark);
+    }
   }
 
   void mouseMoveEvent(QMouseEvent *event) override {
     const QPoint at = event->position().toPoint();
     if (doc_ && doc_->on_mouse_over(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
+    if (dragging_ && (event->buttons() & Qt::LeftButton)) {
+      head_ = positionAt(event->position());
+      for (QWidget *w = parentWidget(); w; w = w->parentWidget())
+        if (auto *area = qobject_cast<QScrollArea *>(w)) {
+          area->ensureVisible(at.x(), at.y(), 0, 20);
+          break;
+        }
+      update();
+    }
   }
 
   void mousePressEvent(QMouseEvent *event) override {
     const QPoint at = event->position().toPoint();
     if (doc_ && doc_->on_lbutton_down(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
+    if (event->button() == Qt::LeftButton) {
+      anchor_ = head_ = positionAt(event->position());
+      dragging_ = true;
+      update();
+    }
   }
 
   void mouseReleaseEvent(QMouseEvent *event) override {
     const QPoint at = event->position().toPoint();
+    if (event->button() == Qt::LeftButton) dragging_ = false;
+    // A drag that chose text over a link does not follow the link.
+    if (hasSelection()) return;
     if (doc_ && doc_->on_lbutton_up(at.x(), at.y(), at.x(), at.y(), redrawn)) update();
+  }
+
+  void contextMenuEvent(QContextMenuEvent *event) override {
+    QMenu menu(this);
+    menu.addAction("&Copy", [this] { copy(); })->setEnabled(hasSelection());
+    menu.addAction("Select &All", [this] { selectAll(); });
+    menu.exec(event->globalPos());
   }
 
   // Whatever litehtml says changed: the whole view is drawn again, it is cheap.
@@ -153,9 +227,13 @@ class HtmlView : public QWidget, public litehtml::document_container {
   void draw_text(litehtml::uint_ptr hdc, const char *text, litehtml::uint_ptr font,
                  litehtml::web_color color, const litehtml::position &pos,
                  const litehtml::clipping *clip) override {
+    const QFont &f = *reinterpret_cast<QFont *>(font);
+    if (collecting_) {
+      frags_.append({rectOf(pos), QString::fromUtf8(text), f});
+      return;
+    }
     auto *painter = reinterpret_cast<QPainter *>(hdc);
     const Clipped clipped(painter, clip);
-    const QFont &f = *reinterpret_cast<QFont *>(font);
     painter->setFont(f);
     painter->setPen(colorOf(color));
     painter->drawText(QPointF(float(pos.x), float(pos.y) + QFontMetricsF(f).ascent()),
@@ -168,6 +246,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
 
   void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker &m,
                         const litehtml::clipping *clip) override {
+    if (collecting_) return;
     auto *painter = reinterpret_cast<QPainter *>(hdc);
     const Clipped clipped(painter, clip);
     painter->setPen(Qt::NoPen);
@@ -208,6 +287,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
   void draw_image(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
                   const std::string &url, const std::string &,
                   const litehtml::clipping *clip) override {
+    if (collecting_) return;
     const auto found = images_.constFind(QString::fromStdString(url));
     if (found == images_.constEnd()) return;
     const QRectF place = rectOf(layer.origin_box);
@@ -236,6 +316,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
   void draw_solid_fill(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
                        const litehtml::web_color &color,
                        const litehtml::clipping *clip) override {
+    if (collecting_) return;
     if (color.alpha == 0) return;
     auto *painter = reinterpret_cast<QPainter *>(hdc);
     const Clipped clipped(painter, clip);
@@ -267,6 +348,7 @@ class HtmlView : public QWidget, public litehtml::document_container {
   void draw_borders(litehtml::uint_ptr hdc, const litehtml::borders &b,
                     const litehtml::position &p, bool,
                     const litehtml::clipping *clip) override {
+    if (collecting_) return;
     auto *painter = reinterpret_cast<QPainter *>(hdc);
     const Clipped clipped(painter, clip);
     const auto side = [painter](const litehtml::border &edge, float x, float y, float w,
@@ -362,11 +444,90 @@ class HtmlView : public QWidget, public litehtml::document_container {
   void fillFirst(litehtml::uint_ptr hdc, const litehtml::background_layer &layer,
                  const std::vector<litehtml::background_layer::color_point> &points,
                  const litehtml::clipping *clip) {
+    if (collecting_) return;
     if (points.empty()) return;
     auto *painter = reinterpret_cast<QPainter *>(hdc);
     const Clipped clipped(painter, clip);
     painter->fillRect(rectOf(layer.clip_box), colorOf(points.front().color));
   }
+
+  // ------- choosing text -------
+
+  // A piece of text as litehtml draws it, in the order it draws them, which
+  // is the order of the document.
+  struct Frag {
+    QRectF rect;
+    QString text;
+    QFont font;
+  };
+  // A place in the text: a piece, and a character in it.
+  struct Pos {
+    int frag = -1;
+    int ch = 0;
+    bool operator==(const Pos &o) const { return frag == o.frag && ch == o.ch; }
+    bool operator<(const Pos &o) const {
+      return frag < o.frag || (frag == o.frag && ch < o.ch);
+    }
+  };
+
+  // Where every piece of text lies, after each layout: a whole drawing that
+  // paints nothing.  The selection belonged to the old layout and goes.
+  void collect() {
+    frags_.clear();
+    anchor_ = head_ = Pos{};
+    if (!doc_) return;
+    QImage scratch(1, 1, QImage::Format_ARGB32);
+    QPainter painter(&scratch);
+    litehtml::position all(0, 0, doc_->width(), doc_->height());
+    collecting_ = true;
+    doc_->draw(reinterpret_cast<litehtml::uint_ptr>(&painter), 0, 0, &all);
+    collecting_ = false;
+  }
+
+  static qreal advance(const Frag &f, int chars) {
+    return QFontMetricsF(f.font).horizontalAdvance(f.text.left(chars));
+  }
+
+  // The character of a piece nearest to x.
+  static int charAt(const Frag &f, qreal x) {
+    qreal before = 0;
+    for (int k = 0; k < f.text.size(); ++k) {
+      const qreal after = advance(f, k + 1);
+      if (f.rect.left() + (before + after) / 2 > x) return k;
+      before = after;
+    }
+    return int(f.text.size());
+  }
+
+  // The place of a point: among the pieces on its line, the nearest; above
+  // or below every line, the start of the next one, or the end.
+  Pos positionAt(const QPointF &p) const {
+    int best = -1;
+    qreal distance = 0;
+    for (int i = 0; i < frags_.size(); ++i) {
+      const QRectF &r = frags_[i].rect;
+      if (p.y() < r.top() || p.y() >= r.bottom()) continue;
+      const qreal d = p.x() < r.left() ? r.left() - p.x() : p.x() > r.right() ? p.x() - r.right() : 0;
+      if (best < 0 || d < distance) {
+        best = i;
+        distance = d;
+      }
+    }
+    if (best >= 0) return {best, charAt(frags_[best], p.x())};
+    for (int i = 0; i < frags_.size(); ++i)
+      if (frags_[i].rect.top() > p.y()) return {i, 0};
+    if (frags_.isEmpty()) return {};
+    return {int(frags_.size()) - 1, int(frags_.last().text.size())};
+  }
+
+  std::pair<Pos, Pos> ordered() const {
+    return head_ < anchor_ ? std::pair{head_, anchor_} : std::pair{anchor_, head_};
+  }
+
+  QList<Frag> frags_;
+  Pos anchor_, head_;
+  bool dragging_ = false;
+  bool collecting_ = false;
 
   QByteArray html_;
   Inline inline_;

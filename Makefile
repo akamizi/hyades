@@ -20,6 +20,9 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
+LITEHTML_OBJS = $(patsubst %.cpp,obj/%.o,$(notdir $(wildcard third_party/litehtml/src/*.cpp))) \
+	$(patsubst %.c,obj/%.o,$(notdir $(wildcard third_party/litehtml/src/gumbo/src/*.c)))
+
 all:
 	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -s -XQT_INCLUDE=$(QT_INCLUDE) -XGD_VERSION=$(subst ~,-,$(VERSION))
 
@@ -34,6 +37,14 @@ check:
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/styled_test.cpp \
 		-o obj/styled_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/styled_test
+	# litehtml's objects come from the program's build, so make comes first.
+	$(MAKE) all
+	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
+		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets -Ithird_party/litehtml/include \
+		-Ithird_party/litehtml/include/litehtml -Ithird_party/litehtml/src/gumbo/src \
+		tests/html_view_test.cpp $(LITEHTML_OBJS) \
+		-o obj/html_view_test -lQt6Widgets -lQt6Gui -lQt6Core
+	QT_QPA_PLATFORM=offscreen ./obj/html_view_test
 
 # What building needs, on Debian.
 deps:

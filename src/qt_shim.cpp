@@ -1268,8 +1268,15 @@ class Interface {
 
   // Whatever has the focus: Qt's text fields and lists all have these slots.
   static void editCommand(const char *slot) {
-    if (QWidget *widget = QApplication::focusWidget())
-      QMetaObject::invokeMethod(widget, slot);
+    QWidget *widget = QApplication::focusWidget();
+    if (!widget) return;
+    // An HTML message is no Qt text widget: it has no slots to call.
+    if (auto *view = dynamic_cast<HtmlView *>(widget)) {
+      if (qstrcmp(slot, "copy") == 0) view->copy();
+      else if (qstrcmp(slot, "selectAll") == 0) view->selectAll();
+      return;
+    }
+    QMetaObject::invokeMethod(widget, slot);
   }
 
   void toggleCompose(bool encrypt) {
@@ -1931,6 +1938,8 @@ class Interface {
       picked = rich->textCursor().selectedText();
     else if (auto *line = qobject_cast<QLineEdit *>(focus))
       picked = line->selectedText();
+    else if (auto *view = dynamic_cast<HtmlView *>(focus))
+      picked = view->selectedText();
     picked = picked.trimmed();
     if (picked.isEmpty()) {
       say("Select an address or a nickname first");
@@ -7204,6 +7213,7 @@ class Interface {
     if (auto *line = qobject_cast<QLineEdit *>(w)) return line->selectedText();
     if (auto *text = qobject_cast<QTextEdit *>(w)) return text->textCursor().selectedText();
     if (auto *plain = qobject_cast<QPlainTextEdit *>(w)) return plain->textCursor().selectedText();
+    if (auto *view = dynamic_cast<HtmlView *>(w)) return view->selectedText();
     return {};
   }
 
@@ -7961,6 +7971,7 @@ class Interface {
     readable(text);
     QByteArray html(1 << 24, Qt::Uninitialized);
     html.truncate(qMax(0, cb_.html(folder, id, html.data(), html.size())));
+    HtmlView *html_view = nullptr;
     if (HtmlView::usable(html) && !content.startsWith("PGP:")) {
       HtmlView::Inline inline_image;
       if (html.contains("cid:")) {
@@ -7968,6 +7979,7 @@ class Interface {
         inline_image = [carried](const QString &cid) { return carried.value(cid); };
       }
       auto *view = new HtmlView(html, inline_image);
+      html_view = view;
       view->link_clicked = [this](const QString &url) { followLink(url); };
       if (!view->remote().isEmpty()) outer->addWidget(remoteBar(view, auto_images_));
       auto *area = new QScrollArea;
@@ -7996,7 +8008,7 @@ class Interface {
       size.setHeight(qMin(metrics.lineSpacing() * lines + 70, mdi_.height() - 30));
     }
     sub->resize(size);
-    messages_[sub] = OpenMessage{folder, id, text, bar};
+    messages_[sub] = OpenMessage{folder, id, text, bar, html_view};
     watchSignature(folder, id, content);
     QObject::connect(sub, &QObject::destroyed, &window_,
                      [this, sub] { messages_.remove(sub); });
@@ -8147,7 +8159,7 @@ class Interface {
     if (quote_selected_) {
       const auto open = messages_.constFind(mdi_.activeSubWindow());
       if (open != messages_.constEnd() && open->folder == folder && open->id == id) {
-        const QString picked = open->text->textCursor().selectedText();
+        const QString picked = chosenIn(*open);
         if (!picked.isEmpty()) return QString(picked).replace(QChar(0x2029), '\n');
       }
     }
@@ -8164,7 +8176,7 @@ class Interface {
     if (quote_selected_) {
       const auto open = messages_.constFind(mdi_.activeSubWindow());
       if (open != messages_.constEnd() && open->folder == folder && open->id == id &&
-          !open->text->textCursor().selectedText().isEmpty())
+          !chosenIn(*open).isEmpty())
         return {};
     }
     QByteArray html(1 << 24, Qt::Uninitialized);
@@ -9957,7 +9969,15 @@ class Interface {
     int id;
     QPlainTextEdit *text;
     QHBoxLayout *bar;  // its command bar, for a button the signature's check brings
+    QPointer<HtmlView> html = nullptr;  // its HTML view, when it has one
   };
+
+  // The text chosen in an open message, in its text view or its HTML view.
+  static QString chosenIn(const OpenMessage &open) {
+    const QString picked = open.text->textCursor().selectedText();
+    if (!picked.isEmpty() || !open.html) return picked;
+    return open.html->selectedText();
+  }
 
   Callbacks cb_;
   QHash<QMdiSubWindow *, OpenMessage> messages_;
