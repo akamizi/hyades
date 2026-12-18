@@ -63,68 +63,78 @@ steps:
       - mkdir -p dist
 
   # Each build in a copy of its own, so that obj/ and bin/ are not shared.
+  # The four builds run side by side, one core each (the builder has four):
+  # one after the other, the downloads alone took most of Drone's hour and
+  # the last tries were cut off. Each try waits only for its own package.
   - name: debian13
+    depends_on: [check]
     image: debian:13
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b
-      - apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make deb JOBS=4
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make deb JOBS=1
       - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_debian13_amd64.deb
 
   - name: ubuntu24.04
+    depends_on: [check]
     image: ubuntu:24.04
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
-      - apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make deb JOBS=4
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make deb JOBS=1
       - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_ubuntu24.04_amd64.deb
 
   - name: fedora
+    depends_on: [check]
     image: fedora:latest
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - dnf install -y -q make >/dev/null
-      - make rpm JOBS=4
+      - make rpm JOBS=1
       - cp bin/grumpydove-*.x86_64.rpm /drone/src/dist/grumpydove-$V-1.fc$(rpm -E %fedora).x86_64.rpm
 
   # The AppImage, on the oldest Debian it is for: it runs where the C
   # library is as new as this one's, or newer.
   - name: appimage
+    depends_on: [check]
     image: debian:12
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
-      - apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make appimage JOBS=4
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
+      - make appimage JOBS=1
       - cp bin/grumpydove-*-x86_64.AppImage /drone/src/dist/
 
   # Each package installed on a clean system: no library missing, and the
   # program starts and keeps running.
   - name: try-debian13
+    depends_on: [debian13]
     image: debian:13
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-ubuntu24.04
+    depends_on: [ubuntu24.04]
     image: ubuntu:24.04
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-fedora
+    depends_on: [fedora]
     image: fedora:latest
     commands:
       - dnf install -y -q ./dist/grumpydove-*.x86_64.rpm >/dev/null
@@ -133,26 +143,30 @@ steps:
   # The AppImage on clean systems given only what any desktop has: OpenGL,
   # fonts, X11, Wayland's client and GnuPG.
   - name: try-appimage-ubuntu24.04
+    depends_on: [appimage]
     image: ubuntu:24.04
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
+      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
       - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: try-appimage-fedora
+    depends_on: [appimage]
     image: fedora:latest
     commands:
       - dnf install -y -q mesa-libEGL libglvnd-opengl libglvnd-glx fontconfig freetype harfbuzz libSM libICE libwayland-client libX11 libX11-xcb libxcb gnupg2 >/dev/null
       - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: try-appimage-arch
+    depends_on: [appimage]
     image: archlinux:latest
     commands:
       - pacman -Sy --noconfirm --needed libglvnd fontconfig freetype2 harfbuzz libsm libice wayland libx11 libxcb gnupg >/dev/null
       - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: publish
+    depends_on: [try-debian13, try-ubuntu24.04, try-fedora, try-appimage-ubuntu24.04, try-appimage-fedora, try-appimage-arch]
     image: python:3.12-alpine
     environment:
       FORGEJO_TOKEN:
