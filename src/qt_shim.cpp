@@ -153,7 +153,14 @@ class IconSet {
              << one(dir + "SortByAttachment.bmp");
   }
 
-  QIcon large(int i) const { return pick(large_, i); }
+  QIcon large(int i, int size = 32) const {
+    if (i < 0 || i >= large_.size()) return QIcon();
+    if (size == 32) return large_[i];
+    const QPixmap tile = large_[i].pixmap(32, 32);
+    if (tile.isNull()) return QIcon();
+    return QIcon(tile.scaled(size, size, Qt::KeepAspectRatio,
+                             Qt::SmoothTransformation));
+  }
   QIcon small(int i) const { return pick(small_, i); }
   QIcon status(int i) const { return pick(status_, i); }
   QIcon tree(int i) const { return pick(tree_, i); }
@@ -715,8 +722,10 @@ QString folderPath(int i) {
 // main window keeps saveGeometry() in key.
 class PlaceMemory : public QObject {
  public:
-  PlaceMemory(QWidget *window, const QString &key, bool mdi)
-      : QObject(window), window_(window), key_(key), mdi_(mdi) {
+  PlaceMemory(QWidget *window, const QString &key, bool mdi,
+              bool withMaximized = true)
+      : QObject(window), window_(window), key_(key), mdi_(mdi),
+        withMaximized_(withMaximized) {
     timer_.setSingleShot(true);
     timer_.setInterval(500);
     QObject::connect(&timer_, &QTimer::timeout, this, [this] { flush(); });
@@ -748,8 +757,13 @@ class PlaceMemory : public QObject {
  private:
   void note() {
     if (mdi_) {
-      maximized_ = window_->isMaximized();
-      if (!maximized_) geometry_ = window_->geometry();
+      if (window_->isMaximized()) {
+        if (!withMaximized_) return;
+        maximized_ = true;
+      } else {
+        maximized_ = false;
+        geometry_ = window_->geometry();
+      }
     } else {
       bytes_ = window_->saveGeometry();
     }
@@ -764,13 +778,14 @@ class PlaceMemory : public QObject {
       o.setValue(key_, bytes_);
       return;
     }
-    o.setValue(key_ + "/maximized", maximized_);
+    if (withMaximized_) o.setValue(key_ + "/maximized", maximized_);
     if (geometry_.isValid()) o.setValue(key_ + "/geometry", geometry_);
   }
 
   QWidget *window_;
   QString key_;
   bool mdi_;
+  bool withMaximized_;
   QTimer timer_;
   bool dirty_ = false, maximized_ = false;
   QRect geometry_;
@@ -781,11 +796,89 @@ QString menuLabel(QString name) { return name.replace('&', "&&"); }
 
 const char *const empty_signature = "Standard";
 
+// Eudora's windows have roomy title bars and controls clear of the corners,
+// and its toolbar room between buttons. The stock styles glue the buttons to
+// the edges and draw them too small. Done in the style, not a style sheet,
+// so the style sheet chosen in Themes still applies to the toolbar.
+class MdiStyle : public QProxyStyle {
+ public:
+  explicit MdiStyle(QStyle *base) : QProxyStyle(base) {}
+
+  int pixelMetric(PixelMetric metric, const QStyleOption *option,
+                  const QWidget *widget) const override {
+    switch (metric) {
+      case PM_TitleBarHeight: return bar_;
+      case PM_TitleBarButtonSize: return button_;
+      case PM_TitleBarButtonIconSize: return icon_;
+      case PM_ToolBarItemSpacing: return 4;
+      case PM_ToolBarItemMargin: return 2;
+      case PM_ToolBarSeparatorExtent: return 10;
+      default: return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+  }
+
+  QSize sizeFromContents(ContentsType type, const QStyleOption *option,
+                         const QSize &size, const QWidget *widget) const override {
+    if (type == CT_MdiControls)
+      return QSize(2 * margin_ + 3 * button_ + 2 * gap_, button_ + 2 * pad_);
+    // Toolbar buttons with room around the icon, as Eudora's.
+    if (type == CT_ToolButton && widget && qobject_cast<QToolBar *>(widget->parentWidget()))
+      return QProxyStyle::sizeFromContents(type, option, size, widget) + QSize(6, 6);
+    return QProxyStyle::sizeFromContents(type, option, size, widget);
+  }
+
+  QRect subControlRect(ComplexControl control, const QStyleOptionComplex *option,
+                       SubControl sub, const QWidget *widget) const override {
+    const QRect rect = option->rect;
+    const int y = rect.top() + (rect.height() - button_) / 2;
+    if (control == CC_MdiControls) {
+      const auto at = [&](int index) {
+        return QRect(rect.left() + margin_ + index * (button_ + gap_), y,
+                     button_, button_);
+      };
+      if (sub == SC_MdiMinButton) return at(0);
+      if (sub == SC_MdiNormalButton) return at(1);
+      if (sub == SC_MdiCloseButton) return at(2);
+    } else if (control == CC_TitleBar) {
+      const QRect close(rect.right() - margin_ - button_ + 1, y, button_, button_);
+      const QRect max(close.left() - gap_ - button_, y, button_, button_);
+      const QRect min(max.left() - gap_ - button_, y, button_, button_);
+      const QRect sys(rect.left() + margin_, y, button_, button_);
+      const auto *tb = qstyleoption_cast<const QStyleOptionTitleBar *>(option);
+      const bool minimized = tb && (tb->titleBarState & Qt::WindowMinimized);
+      const bool maximized = tb && (tb->titleBarState & Qt::WindowMaximized);
+      switch (sub) {
+        case SC_TitleBarCloseButton: return close;
+        case SC_TitleBarMaxButton: return (minimized || maximized) ? QRect() : max;
+        case SC_TitleBarNormalButton: return (minimized || maximized) ? max : QRect();
+        case SC_TitleBarMinButton: return minimized ? QRect() : min;
+        case SC_TitleBarSysMenu: return sys;
+        case SC_TitleBarLabel: {
+          const int left = sys.right() + 8;
+          const int right = (minimized ? max : min).left() - gap_;
+          return QRect(left, rect.top(), qMax(0, right - left), rect.height());
+        }
+        default: break;
+      }
+    }
+    return QProxyStyle::subControlRect(control, option, sub, widget);
+  }
+
+ private:
+  static constexpr int bar_ = 30;
+  static constexpr int button_ = 24;
+  static constexpr int icon_ = 18;
+  static constexpr int margin_ = 6;
+  static constexpr int gap_ = 4;
+  static constexpr int pad_ = 3;
+};
+
 bool applyTheme(const QString &theme) {
-  QStyle *style = QStyleFactory::create(theme);
-  if (style == nullptr) return false;
-  QApplication::setStyle(style);
-  QApplication::setPalette(QApplication::style()->standardPalette());
+  QStyle *base = QStyleFactory::create(theme);
+  if (base == nullptr) return false;
+  const QPalette palette = base->standardPalette();
+  QApplication::setStyle(new MdiStyle(base));
+  QApplication::setPalette(palette);
   return true;
 }
 
@@ -956,6 +1049,82 @@ extern "C" int gd_junk_poll(char *buf, int cap, int *running);
 extern "C" void gd_filing_start(const char *config, int len);
 extern "C" int gd_filing_poll(char *buf, int cap, int *running);
 
+// Eudora's minimized windows stay in a row at the bottom, in sight even
+// under a maximized window; Qt puts a maximized window over them.
+class MinimizedOnTop : public QObject {
+ public:
+  explicit MinimizedOnTop(QMdiArea &mdi) : QObject(&mdi), mdi_(mdi) {
+    mdi_.viewport()->installEventFilter(this);
+    QObject::connect(&mdi_, &QMdiArea::subWindowActivated, this,
+                     [this](QMdiSubWindow *) { raiseSoon(); });
+    for (QMdiSubWindow *sub : mdi_.subWindowList()) watch(sub);
+  }
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    switch (event->type()) {
+      case QEvent::ChildAdded:
+      case QEvent::ChildPolished:
+        if (auto *sub = qobject_cast<QMdiSubWindow *>(
+                static_cast<QChildEvent *>(event)->child()))
+          watch(sub);
+        break;
+      case QEvent::ZOrderChange:
+      case QEvent::Show:
+      case QEvent::WindowActivate:
+      case QEvent::ActivationChange:
+        if (qobject_cast<QMdiSubWindow *>(object)) raiseSoon();
+        break;
+      default:
+        break;
+    }
+    return QObject::eventFilter(object, event);
+  }
+
+ private:
+  void watch(QMdiSubWindow *sub) {
+    if (watched_.contains(sub)) return;
+    watched_.insert(sub);
+    sub->installEventFilter(this);
+    QObject::connect(sub, &QObject::destroyed, this,
+                     [this, sub] { watched_.remove(sub); });
+    QObject::connect(sub, &QMdiSubWindow::windowStateChanged, this,
+                     [this](Qt::WindowStates, Qt::WindowStates) { raiseSoon(); });
+    raiseSoon();
+  }
+
+  // Bottom to top: a minimized window is covered once a normal one is above.
+  bool covered() const {
+    bool minimized = false;
+    for (QMdiSubWindow *sub : mdi_.subWindowList(QMdiArea::StackingOrder)) {
+      if (!sub->isVisible()) continue;
+      if (sub->isMinimized()) {
+        minimized = true;
+      } else if (minimized) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void raiseSoon() {
+    if (scheduled_ || raising_) return;
+    scheduled_ = true;
+    QTimer::singleShot(0, this, [this] {
+      scheduled_ = false;
+      if (!covered()) return;
+      raising_ = true;
+      for (QMdiSubWindow *sub : mdi_.subWindowList())
+        if (sub->isVisible() && sub->isMinimized()) sub->raise();
+      raising_ = false;
+    });
+  }
+
+  QMdiArea &mdi_;
+  QSet<QMdiSubWindow *> watched_;
+  bool scheduled_ = false, raising_ = false;
+};
+
 class Interface {
  public:
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
@@ -973,6 +1142,7 @@ class Interface {
         QSettings("GrumpyDove", "GrumpyDove").value("main/geometry").toByteArray());
     window_.setCentralWidget(&mdi_);
     mdi_.setBackground(QColor(128, 128, 128));
+    new MinimizedOnTop(mdi_);
     QObject::connect(&mdi_, &QMdiArea::subWindowActivated, &window_,
                      [this](QMdiSubWindow *active) {
                        logf("active window: %s",
@@ -2329,7 +2499,7 @@ class Interface {
     QToolBar *bar = window_.addToolBar("Main");
     main_bar_ = bar;
     bar->setMovable(false);
-    bar->setIconSize(QSize(32, 32));
+    bar->setIconSize(QSize(36, 36));
     struct Tool {
       int index;  // -1 is a separator
       const char *tip;
@@ -2368,7 +2538,7 @@ class Interface {
         bar->addSeparator();
         continue;
       }
-      QAction *action = bar->addAction(icons->large(tool.index), tool.tip);
+      QAction *action = bar->addAction(icons->large(tool.index, 36), tool.tip);
       tool_actions_ << qMakePair(action, tool.index);
       auto run = tool.run;
       const QString tip = tool.tip;
@@ -2537,10 +2707,10 @@ class Interface {
   void applyDisplay() {
     if (main_bar_) {
       main_bar_->setVisible(show_toolbar_);
-      const int size = large_buttons_ ? 32 : 16;
+      const int size = large_buttons_ ? 36 : 16;
       main_bar_->setIconSize(QSize(size, size));
       for (const auto &tool : tool_actions_)
-        tool.first->setIcon(large_buttons_ ? icons->large(tool.second)
+        tool.first->setIcon(large_buttons_ ? icons->large(tool.second, size)
                                            : icons->small(tool.second));
     }
     window_.statusBar()->setVisible(show_status_);
@@ -3075,6 +3245,9 @@ class Interface {
     keep("reply/multiple", r_multi, multi_reply_);
     keep("reply/self", r_self, include_self_);
     keep("reply/tocc", r_cc, to_into_cc_);
+    // A new size in characters wins over the place message windows had.
+    if (v_width->value() != win_width_ || v_height->value() != win_height_)
+      o.remove("message/window");
     win_width_ = v_width->value();
     o.setValue("view/width", win_width_);
     win_height_ = v_height->value();
@@ -7909,14 +8082,29 @@ class Interface {
     return QFontDatabase::systemFont(QFontDatabase::FixedFont);
   }
 
-  QMdiSubWindow *child(QWidget *page, const QString &title, QWidget *focus) {
+  QMdiSubWindow *child(QWidget *page, const QString &title, QWidget *focus,
+                       const QString &memory = QString()) {
     QMdiSubWindow *sub = mdi_.addSubWindow(page);
     sub->setAttribute(Qt::WA_DeleteOnClose);
     sub->setWindowTitle(title);
-    sub->resize(640, 420);
-    // A cascade from the corner, rather than Qt's placing past the visible area.
-    const int step = int(mdi_.subWindowList().size()) % 10;
-    sub->move(24 + 24 * step, 24 + 24 * step);
+    if (!memory.isEmpty()) {
+      QSize size = windowSize();
+      const QRect area = mdi_.viewport()->rect();
+      if (area.isValid()) {
+        size = size.boundedTo(area.size());
+        sub->resize(size);
+        sub->move(area.topLeft() + QPoint(qMax(0, (area.width() - size.width()) / 2),
+                                          qMax(0, (area.height() - size.height()) / 2)));
+      } else {
+        sub->resize(size);
+      }
+      placeSub(sub, memory);
+    } else {
+      sub->resize(640, 420);
+      // A cascade from the corner, rather than Qt's placing past the visible area.
+      const int step = int(mdi_.subWindowList().size()) % 10;
+      sub->move(24 + 24 * step, 24 + 24 * step);
+    }
     sub->show();
     focus->setFocus();
     return sub;
@@ -8000,14 +8188,10 @@ class Interface {
       outer->addWidget(text);
     }
 
-    QMdiSubWindow *sub = child(page, who + ", " + subject, text);
-    QSize size = windowSize();
-    if (zoom_) {
-      const QFontMetrics metrics(sheetFont());
-      const int lines = int(content.count('\n')) + 4;
-      size.setHeight(qMin(metrics.lineSpacing() * lines + 70, mdi_.height() - 30));
-    }
-    sub->resize(size);
+    const QString memory = "message/window";
+    QMdiSubWindow *sub = child(page, who + ", " + subject, text, memory);
+    if (zoom_) sub->showMaximized();
+    new PlaceMemory(sub, memory, true, false);
     messages_[sub] = OpenMessage{folder, id, text, bar, html_view};
     watchSignature(folder, id, content);
     QObject::connect(sub, &QObject::destroyed, &window_,
