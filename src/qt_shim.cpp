@@ -3,6 +3,7 @@
 
 #include "gpg_shim.h"
 #include "html_view.h"
+#include "link_clean.h"
 #include "styled_edit.h"
 #include "qt_shim.h"
 #include "wazoo.h"
@@ -7854,17 +7855,24 @@ class Interface {
 
   // A link leaves this program only when the user says so, and shows where to.
   void followLink(const QString &url) {
-    const QUrl target(url);
-    const QString scheme = target.scheme().toLower();
+    CleanLink clean = cleanLink(url);
+    QUrl target(clean.url);
+    QString scheme = target.scheme().toLower();
+    if (scheme != "https" && scheme != "http" && scheme != "mailto") {
+      clean = CleanLink{url, url, false};
+      target = QUrl(url);
+      scheme = target.scheme().toLower();
+    }
     if (scheme != "https" && scheme != "http" && scheme != "mailto") {
       say("That link is not followed: " + url.left(120));
       return;
     }
-    if (QMessageBox::question(&window_, "Open Link", "Open this address?\n\n" +
-                                                         url.left(500)) ==
+    QString question = "Open this address?\n\n" + clean.url.left(500);
+    if (clean.changed) question += "\n\nOriginal: " + clean.original.left(500);
+    if (QMessageBox::question(&window_, "Open Link", question) ==
         QMessageBox::Yes) {
       QDesktopServices::openUrl(target);
-      if (scheme != "mailto") noteLink(url);
+      if (scheme != "mailto") noteLink(clean.url);
     }
   }
 
