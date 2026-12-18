@@ -799,8 +799,10 @@ QString menuLabel(QString name) { return name.replace('&', "&&"); }
 
 const char *const empty_signature = "Standard";
 
-// Eudora's windows have roomy title bars and controls clear of the corners.
-// The stock styles glue the buttons to the edges and draw them too small.
+// Eudora's windows have roomy title bars and controls clear of the corners,
+// and its toolbar room between buttons. The stock styles glue the buttons to
+// the edges and draw them too small. Done in the style, not a style sheet,
+// so the style sheet chosen in Themes still applies to the toolbar.
 class MdiStyle : public QProxyStyle {
  public:
   explicit MdiStyle(QStyle *base) : QProxyStyle(base) {}
@@ -811,6 +813,9 @@ class MdiStyle : public QProxyStyle {
       case PM_TitleBarHeight: return bar_;
       case PM_TitleBarButtonSize: return button_;
       case PM_TitleBarButtonIconSize: return icon_;
+      case PM_ToolBarItemSpacing: return 4;
+      case PM_ToolBarItemMargin: return 2;
+      case PM_ToolBarSeparatorExtent: return 10;
       default: return QProxyStyle::pixelMetric(metric, option, widget);
     }
   }
@@ -819,6 +824,9 @@ class MdiStyle : public QProxyStyle {
                          const QSize &size, const QWidget *widget) const override {
     if (type == CT_MdiControls)
       return QSize(2 * margin_ + 3 * button_ + 2 * gap_, button_ + 2 * pad_);
+    // Toolbar buttons with room around the icon, as Eudora's.
+    if (type == CT_ToolButton && widget && qobject_cast<QToolBar *>(widget->parentWidget()))
+      return QProxyStyle::sizeFromContents(type, option, size, widget) + QSize(6, 6);
     return QProxyStyle::sizeFromContents(type, option, size, widget);
   }
 
@@ -2497,10 +2505,6 @@ class Interface {
     main_bar_ = bar;
     bar->setMovable(false);
     bar->setIconSize(QSize(36, 36));
-    bar->setStyleSheet(
-        "QToolBar { spacing: 4px; padding: 2px; }"
-        "QToolButton { padding: 3px; }"
-        "QToolBar::separator { width: 10px; margin: 4px 2px; }");
     struct Tool {
       int index;  // -1 is a separator
       const char *tip;
@@ -3246,6 +3250,9 @@ class Interface {
     keep("reply/multiple", r_multi, multi_reply_);
     keep("reply/self", r_self, include_self_);
     keep("reply/tocc", r_cc, to_into_cc_);
+    // A new size in characters wins over the place message windows had.
+    if (v_width->value() != win_width_ || v_height->value() != win_height_)
+      o.remove("message/window");
     win_width_ = v_width->value();
     o.setValue("view/width", win_width_);
     win_height_ = v_height->value();
