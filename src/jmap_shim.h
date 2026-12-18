@@ -1,4 +1,4 @@
-/* All that GrumpyDove asks of a JMAP server (RFC 8620, 8621), in the shape of
+/* All that Hyades asks of a JMAP server (RFC 8620, 8621), in the shape of
    imap_shim.h: Mail_Imap drives both. Mailboxes are named by their path, the
    parts joined by '/', the one whose role is inbox being "INBOX"; messages by
    their JMAP id. Answers come as malloc'ed text, freed with gd_jmap_free. On

@@ -1,6 +1,6 @@
 --  Filing by similarity, through bogofilter, in place of filter rules. Each
 --  mailbox a message may be filed into has a word list of its own under
---  ~/.local/share/GrumpyDove/filing, learnt from what is in it ("this one",
+--  ~/.local/share/Hyades/filing, learnt from what is in it ("this one",
 --  bogofilter's spam) and from what is in the account's other such mailboxes
 --  and read in its In ("not this one", bogofilter's ham). A message goes to the
 --  one mailbox that claims it while every other refuses it; with too little

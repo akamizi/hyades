@@ -10,7 +10,7 @@ image=$(readlink -f "$1")
 cd /tmp && rm -rf squashfs-root && "$image" --appimage-extract >/dev/null || exit 1
 root=/tmp/squashfs-root
 missing=$(find "$root/usr/bin" "$root/usr/lib" "$root/usr/plugins" -type f \
-  \( -name grumpydove -o -name bogofilter -o -name '*.so*' \) \
+  \( -name hyades -o -name bogofilter -o -name '*.so*' \) \
   -exec sh -c 'ldd "$1" 2>/dev/null | grep "not found" | sed "s|^|$1: |"' _ {} \;)
 if [ -n "$missing" ]; then
     echo "$missing"
@@ -19,12 +19,12 @@ if [ -n "$missing" ]; then
 fi
 "$root/usr/bin/bogofilter" -V >/dev/null 2>&1 \
   || { echo "try_appimage: bogofilter inside does not run"; exit 1; }
-HOME=/tmp QT_QPA_PLATFORM=offscreen timeout 5 "$root/AppRun" >/tmp/grumpydove.out 2>&1
+HOME=/tmp QT_QPA_PLATFORM=offscreen timeout 5 "$root/AppRun" >/tmp/hyades.out 2>&1
 code=$?
 if [ "$code" -ne 124 ]; then
-    cat /tmp/grumpydove.out
-    tail -n 5 /tmp/.local/state/GrumpyDove/grumpydove.log 2>/dev/null
-    echo "try_appimage: grumpydove ended with $code before 5 seconds"
+    cat /tmp/hyades.out
+    tail -n 5 /tmp/.local/state/Hyades/hyades.log 2>/dev/null
+    echo "try_appimage: hyades ended with $code before 5 seconds"
     exit 1
 fi
 echo "try_appimage: all libraries found, bogofilter runs, still running after 5 seconds"

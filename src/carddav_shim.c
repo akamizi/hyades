@@ -95,7 +95,7 @@ int gd_dav_request(const char *method, const char *url, const char *user,
   char line[512];
   long status = 0;
   CURLcode code;
-  const char *ca = getenv("GRUMPYDOVE_CA_FILE");
+  const char *ca = getenv("HYADES_CA_FILE");
 
   *out = NULL;
   *out_length = 0;

@@ -24,7 +24,7 @@ LITEHTML_OBJS = $(patsubst %.cpp,obj/%.o,$(notdir $(wildcard third_party/litehtm
 	$(patsubst %.c,obj/%.o,$(notdir $(wildcard third_party/litehtml/src/gumbo/src/*.c)))
 
 all:
-	$(GPRBUILD) -P grumpydove.gpr -j$(JOBS) -p -s -XQT_INCLUDE=$(QT_INCLUDE) -XGD_VERSION=$(subst ~,-,$(VERSION))
+	$(GPRBUILD) -P hyades.gpr -j$(JOBS) -p -s -XQT_INCLUDE=$(QT_INCLUDE) -XHY_VERSION=$(subst ~,-,$(VERSION))
 
 # The tests of the parts that stand alone, run without a screen.
 check:
@@ -75,13 +75,13 @@ appimage: deps
 	$(AS_USER) sh packaging/build-appimage.sh $(VERSION)
 
 run: all
-	./bin/grumpydove
+	./bin/hyades
 
 # The dock's icon and launcher, for the current user.
 desktop: all
-	install -D -m 644 icons/grumpydove.png $(HOME)/.local/share/icons/hicolor/512x512/apps/grumpydove.png
+	install -D -m 644 icons/hyades.png $(HOME)/.local/share/icons/hicolor/512x512/apps/hyades.png
 	mkdir -p $(HOME)/.local/share/applications
-	printf '[Desktop Entry]\nType=Application\nName=GrumpyDove\nComment=Mail client\nExec=$(CURDIR)/bin/grumpydove\nIcon=grumpydove\nTerminal=false\nCategories=Network;Email;\nStartupWMClass=grumpydove\n' > $(HOME)/.local/share/applications/grumpydove.desktop
+	printf '[Desktop Entry]\nType=Application\nName=Hyades\nComment=Mail client\nExec=$(CURDIR)/bin/hyades\nIcon=hyades\nTerminal=false\nCategories=Network;Email;\nStartupWMClass=hyades\n' > $(HOME)/.local/share/applications/hyades.desktop
 
 clean:
 	rm -rf obj bin

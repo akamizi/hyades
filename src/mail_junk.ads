@@ -1,5 +1,5 @@
 --  Junk mail through bogofilter, with a word list of our own in
---  ~/.local/share/GrumpyDove/bogofilter. A message is scored as it arrives
+--  ~/.local/share/Hyades/bogofilter. A message is scored as it arrives
 --  from the server, bogofilter writing its X-Bogosity header into our copy;
 --  training runs in a task of its own, every message learnt once, as spam or
 --  as ham, as told by its Message-ID.

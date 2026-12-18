@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Makes the AppImage from bin/grumpydove. Called by "make appimage", on
+# Makes the AppImage from bin/hyades. Called by "make appimage", on
 # Debian 12, the oldest system it is built for: an AppImage runs where the
 # C library is as new as the one it was built on, or newer.
 #
@@ -15,7 +15,7 @@ version=$1
 work=obj/appimage
 app=$work/AppDir
 tools=$work/tools
-output=bin/grumpydove-$(echo "$version" | tr '~' -)-x86_64.AppImage
+output=bin/hyades-$(echo "$version" | tr '~' -)-x86_64.AppImage
 
 # The tools, at fixed versions, checked against what was downloaded once.
 fetch() {
@@ -48,23 +48,23 @@ bogofilter=$(readlink -f "$(command -v bogofilter)") \
   || { echo "ERR bogofilter is not installed" >&2; exit 1; }
 
 rm -rf "$app"
-mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/grumpydove"
+mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/hyades"
 
 # The program looks for its icons in ../icons from its own directory.
-install -m 755 bin/grumpydove "$app/usr/bin/grumpydove"
-strip --strip-unneeded "$app/usr/bin/grumpydove"
+install -m 755 bin/hyades "$app/usr/bin/hyades"
+strip --strip-unneeded "$app/usr/bin/hyades"
 install -m 644 icons/*.bmp icons/Gear.png "$app/usr/icons/"
 install -m 755 "$bogofilter" "$app/usr/bin/bogofilter"
 
-cat > "$work/grumpydove.desktop" <<EOF
+cat > "$work/hyades.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=GrumpyDove
+Name=Hyades
 Comment=Mail client
-Exec=grumpydove
-Icon=grumpydove
+Exec=hyades
+Icon=hyades
 Categories=Network;Email;
-StartupWMClass=grumpydove
+StartupWMClass=hyades
 EOF
 
 # bogofilter comes after the system's own on PATH: the word lists stay in
@@ -73,7 +73,7 @@ cat > "$work/AppRun" <<'EOF'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
 export PATH="${PATH:-/usr/bin:/bin}:$here/usr/bin"
-exec "$here/usr/bin/grumpydove" "$@"
+exec "$here/usr/bin/hyades" "$@"
 EOF
 chmod 755 "$work/AppRun"
 
@@ -93,13 +93,13 @@ done
 QMAKE=$(command -v qmake6) \
 EXTRA_PLATFORM_PLUGINS="libqwayland-generic.so;libqwayland-egl.so;libqoffscreen.so" \
   "$tools/linuxdeploy-x86_64.AppImage" --appdir "$app" \
-    --executable "$app/usr/bin/grumpydove" \
+    --executable "$app/usr/bin/hyades" \
     --executable "$app/usr/bin/bogofilter" \
     --deploy-deps-only "$app/usr/plugins/wayland-shell-integration" \
     --deploy-deps-only "$app/usr/plugins/wayland-decoration-client" \
     --deploy-deps-only "$app/usr/plugins/wayland-graphics-integration-client" \
-    --desktop-file "$work/grumpydove.desktop" \
-    --icon-file icons/grumpydove.png \
+    --desktop-file "$work/hyades.desktop" \
+    --icon-file icons/hyades.png \
     --custom-apprun "$work/AppRun" \
     --plugin qt
 
@@ -109,11 +109,11 @@ EXTRA_PLATFORM_PLUGINS="libqwayland-generic.so;libqwayland-egl.so;libqoffscreen.
 rm -rf "$app/apprun-hooks" "$app/AppRun.wrapped" "$app/AppRun"
 install -m 755 "$work/AppRun" "$app/AppRun"
 
-# The licences of what is inside travel with it: GrumpyDove's, and the
+# The licences of what is inside travel with it: Hyades's, and the
 # Debian copyright file of each package a bundled file comes from.
 {
-  printf 'GrumpyDove is licensed under the EUPL 1.2, except icons/ and third_party/.\n'
-  printf '\n==== GrumpyDove: EUPL 1.2 ====\n\n'
+  printf 'Hyades is licensed under the EUPL 1.2, except icons/ and third_party/.\n'
+  printf '\n==== Hyades: EUPL 1.2 ====\n\n'
   cat LICENSE.md
   printf '\n==== Icons, from the released Eudora sources ====\n\n'
   cat icons/LICENSE
@@ -121,7 +121,7 @@ install -m 755 "$work/AppRun" "$app/AppRun"
   cat third_party/litehtml/LICENSE
   printf '\n==== gumbo, inside litehtml ====\n\n'
   cat third_party/litehtml/src/gumbo/LICENSE
-} > "$app/usr/share/doc/grumpydove/copyright"
+} > "$app/usr/share/doc/hyades/copyright"
 packages=$( { basename "$bogofilter"
               find "$app/usr/lib" "$app/usr/plugins" -type f -name '*.so*' \
                 -printf '%f\n' 2>/dev/null; } \
@@ -134,7 +134,7 @@ for p in $packages; do
   mkdir -p "$app/usr/share/doc/$p"
   cp "/usr/share/doc/$p/copyright" "$app/usr/share/doc/$p/"
 done
-echo "$packages" > "$app/usr/share/doc/grumpydove/bundled-packages"
+echo "$packages" > "$app/usr/share/doc/hyades/bundled-packages"
 
 rm -f "$output"
 ARCH=x86_64 "$tools/appimagetool-x86_64.AppImage" --no-appstream \

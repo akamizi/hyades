@@ -1,5 +1,5 @@
 --  One line per event, flushed at once, so a failure leaves its trace:
---  ~/.local/state/GrumpyDove/grumpydove.log
+--  ~/.local/state/Hyades/hyades.log
 
 with Interfaces.C.Strings;
 

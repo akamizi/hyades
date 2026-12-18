@@ -9,6 +9,7 @@
 
 #include <gnutls/gnutls.h>
 #include <libetpan/libetpan.h>
+#include <limits.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -27,6 +28,9 @@ enum { NETWORK_SECONDS = 60, HELLO_SECONDS = 15, TRIES = 3 };
 
 struct gd_imap {
   mailimap *imap;
+  int caps_checked;
+  int condstore;
+  int list_status;
 };
 
 struct tls_data {
@@ -107,11 +111,11 @@ static mailstream_low_driver tls_driver = {tls_read, tls_write, tls_close,
                                            NULL,     NULL,      NULL,
                                            NULL,     NULL};
 
-/* GRUMPYDOVE_CA_FILE replaces the system's authorities, for a private server. */
+/* HYADES_CA_FILE replaces the system's authorities, for a private server. */
 static mailstream_low *tls_start(int fd, const char *host, char *why,
                                  size_t cap) {
   struct tls_data *t = calloc(1, sizeof *t);
-  const char *authority = getenv("GRUMPYDOVE_CA_FILE");
+  const char *authority = getenv("HYADES_CA_FILE");
   mailstream_low *low;
   int result;
 
@@ -272,9 +276,15 @@ static gd_imap *greet(const char *host, int port, int security, char *why, size_
 gd_imap *gd_imap_open(const char *host, int port, int security,
                       const char *user, const char *password, char *why,
                       size_t cap) {
+  static int extensions = 0;
   gd_imap *s = NULL;
   int result, try;
 
+  /* libetpan parses [HIGHESTMODSEQ n] only with its extension registered. */
+  if (!extensions) {
+    mailimap_extension_register(&mailimap_extension_condstore);
+    extensions = 1;
+  }
   if (security != 1 && security != 2) {
     say(why, cap, "IMAP needs TLS");
     return NULL;
@@ -382,6 +392,296 @@ int gd_imap_select(gd_imap *s, const char *mailbox, unsigned *validity,
   *validity = s->imap->imap_selection_info->sel_uidvalidity;
   *next = s->imap->imap_selection_info->sel_uidnext;
   return 1;
+}
+
+static int ensure_capabilities(gd_imap *s, char *why, size_t cap) {
+  struct mailimap_capability_data *data = NULL;
+  int result;
+
+  if (s->caps_checked) return 1;
+  result = mailimap_capability(s->imap, &data);
+  if (data != NULL) mailimap_capability_data_free(data);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "CAPABILITY", result, why, cap);
+    return 0;
+  }
+  s->condstore = mailimap_has_extension(s->imap, "CONDSTORE") ? 1 : 0;
+  s->list_status = mailimap_has_extension(s->imap, "LIST-STATUS") ? 1 : 0;
+  s->caps_checked = 1;
+  return 1;
+}
+
+int gd_imap_select_mark(gd_imap *s, const char *mailbox, unsigned *validity,
+                        unsigned *next, unsigned long long *modseq,
+                        char *why, size_t cap) {
+  int result;
+
+  *modseq = 0;
+  if (!ensure_capabilities(s, why, cap)) return 0;
+  if (s->condstore) {
+    uint64_t value = 0;
+
+    result = mailimap_select_condstore(s->imap, mailbox, &value);
+    if (result != MAILIMAP_NO_ERROR) {
+      say_imap(s, "SELECT", result, why, cap);
+      return 0;
+    }
+    *modseq = (unsigned long long)value;
+  } else {
+    result = mailimap_select(s->imap, mailbox);
+    if (result != MAILIMAP_NO_ERROR) {
+      say_imap(s, "SELECT", result, why, cap);
+      return 0;
+    }
+  }
+  *validity = s->imap->imap_selection_info->sel_uidvalidity;
+  *next = s->imap->imap_selection_info->sel_uidnext;
+  return 1;
+}
+
+static const char *skip_spaces(const char *p) {
+  while (*p == ' ') p++;
+  return p;
+}
+
+/* An IMAP quoted string at p, unescaped into out; the pointer after it, or
+   NULL if the quote does not end within max bytes. */
+static const char *parse_quoted(const char *p, char *out, size_t max,
+                                 size_t *length) {
+  size_t n = 0;
+
+  if (*p != '"') return NULL;
+  p++;
+  while (*p != '\0' && *p != '"') {
+    char c = *p++;
+    if (c == '\\') {
+      if (*p == '\0') return NULL;
+      c = *p++;
+    }
+    if (n + 1 >= max) return NULL;
+    out[n++] = c;
+  }
+  if (*p != '"') return NULL;
+  out[n] = '\0';
+  *length = n;
+  return p + 1;
+}
+
+static int parse_number(const char *p, size_t len, unsigned long long *out) {
+  unsigned long long value = 0;
+  size_t i;
+
+  if (len == 0) return 0;
+  for (i = 0; i < len; i++) {
+    unsigned digit;
+
+    if (p[i] < '0' || p[i] > '9') return 0;
+    digit = (unsigned)(p[i] - '0');
+    if (value > (ULLONG_MAX - digit) / 10) return 0;
+    value = value * 10 + digit;
+  }
+  *out = value;
+  return 1;
+}
+
+/* One LIST-STATUS answer into a result line "name<TAB>uidvalidity<TAB>
+   uidnext<TAB>highestmodseq": the combined "* LIST ... (STATUS (...))" of the
+   RFC, or the separate "* STATUS name (...)" lines some servers send. */
+static void parse_list_status(const char *line, char **text, size_t *used,
+                              size_t *room, int *failed) {
+  const char *p = line, *close, *found, *s;
+  const char *key, *value;
+  char name[1024], delimiter[64];
+  size_t name_len = 0, delimiter_len = 0, key_len, value_len;
+  unsigned long long validity = 0, next = 0, modseq = 0, number;
+  int have_validity = 0, have_next = 0, have_modseq = 0, separate;
+
+  if (strncasecmp(line, "* STATUS ", 9) == 0) {
+    separate = 1;
+    p = skip_spaces(line + 9);
+  } else if (strncasecmp(line, "* LIST ", 7) == 0) {
+    separate = 0;
+    p = skip_spaces(line + 7);
+    if (*p != '(') return;
+    close = strchr(p, ')');
+    if (close == NULL) return;
+    p = skip_spaces(close + 1);
+    if (*p == '"') {
+      p = parse_quoted(p, delimiter, sizeof delimiter, &delimiter_len);
+      if (p == NULL) return;
+    } else {
+      while (*p != '\0' && *p != ' ') p++;
+    }
+    p = skip_spaces(p);
+  } else {
+    return;
+  }
+  if (*p == '"') {
+    p = parse_quoted(p, name, sizeof name, &name_len);
+    if (p == NULL) return;
+  } else {
+    s = p;
+    while (*p != '\0' && *p != ' ' && *p != '(') p++;
+    name_len = (size_t)(p - s);
+    if (name_len == 0 || name_len >= sizeof name) return;
+    memcpy(name, s, name_len);
+    name[name_len] = '\0';
+  }
+  if (strpbrk(name, "\t\r\n") != NULL) return;
+  p = skip_spaces(p);
+  if (separate) {
+    if (*p != '(') return;
+  } else {
+    if (*p != '(') return;
+    found = NULL;
+    for (s = p; *s != '\0'; s++)
+      if (strncasecmp(s, "STATUS", 6) == 0 &&
+          (s[6] == ' ' || s[6] == '(')) {
+        found = s + 6;
+        break;
+      }
+    if (found == NULL) return;
+    p = skip_spaces(found);
+    if (*p != '(') return;
+  }
+  p++;
+  for (;;) {
+    p = skip_spaces(p);
+    if (*p == ')') break;
+    if (*p == '\0') return;
+    key = p;
+    while (*p != '\0' && *p != ' ' && *p != ')') p++;
+    key_len = (size_t)(p - key);
+    p = skip_spaces(p);
+    value = p;
+    while (*p != '\0' && *p != ' ' && *p != ')') p++;
+    value_len = (size_t)(p - value);
+    if (!parse_number(value, value_len, &number)) return;
+    if (key_len == 11 && strncasecmp(key, "UIDVALIDITY", 11) == 0) {
+      validity = number;
+      have_validity = 1;
+    } else if (key_len == 7 && strncasecmp(key, "UIDNEXT", 7) == 0) {
+      next = number;
+      have_next = 1;
+    } else if (key_len == 13 && strncasecmp(key, "HIGHESTMODSEQ", 13) == 0) {
+      modseq = number;
+      have_modseq = 1;
+    } else {
+      return;
+    }
+  }
+  if (!have_validity || !have_next || !have_modseq) return;
+  if (validity > UINT_MAX || next > UINT_MAX) return;
+  if (!append(text, used, room, "%s\t%u\t%u\t%llu\n", name,
+              (unsigned)validity, (unsigned)next, modseq))
+    *failed = 1;
+}
+
+/* How many literal bytes a response line ends with, 0 for none, -1 if absurd. */
+static int literal_length(const char *line, size_t *length) {
+  size_t n = strlen(line), i;
+  unsigned long long value = 0;
+
+  if (n < 3 || line[n - 1] != '}') return 0;
+  i = n - 1;
+  while (i > 0 && line[i - 1] >= '0' && line[i - 1] <= '9') i--;
+  if (i == n - 1 || i == 0 || line[i - 1] != '{') return 0;
+  for (; line + i < line + n - 1; i++) {
+    value = value * 10 + (unsigned)(line[i] - '0');
+    if (value > 1024 * 1024) return -1;
+  }
+  *length = (size_t)value;
+  return 1;
+}
+
+static int skip_bytes(mailstream *stream, size_t count) {
+  char junk[512];
+
+  while (count > 0) {
+    size_t take = count < sizeof junk ? count : sizeof junk;
+    ssize_t got = mailstream_read(stream, junk, take);
+
+    if (got <= 0) return 0;
+    count -= (size_t)got;
+  }
+  return 1;
+}
+
+/* One LIST-STATUS for the whole mailbox list: the status the server reports
+   for each, before ever selecting it. NULL if the server has no LIST-STATUS
+   or does not answer. */
+char *gd_imap_list_status(gd_imap *s, char *why, size_t cap) {
+  static const char command[] =
+    "LIST \"\" \"*\" RETURN (STATUS (UIDVALIDITY UIDNEXT HIGHESTMODSEQ))\r\n";
+  mailstream *stream = s->imap->imap_stream;
+  MMAPString *line = NULL;
+  char *text = NULL, tag[32];
+  size_t used = 0, room = 4096;
+  int tag_len, done = 0, good = 0, failed = 0;
+
+  if (!ensure_capabilities(s, why, cap)) return NULL;
+  if (!s->list_status) return NULL;
+  if (mailimap_send_current_tag(s->imap) != MAILIMAP_NO_ERROR) {
+    say(why, cap, "LIST-STATUS could not be sent");
+    return NULL;
+  }
+  tag_len = snprintf(tag, sizeof tag, "%d", s->imap->imap_tag);
+  if (tag_len <= 0 || (size_t)tag_len >= sizeof tag ||
+      mailstream_write(stream, command, sizeof command - 1) !=
+        (ssize_t)(sizeof command - 1) ||
+      mailstream_flush(stream) < 0) {
+    say(why, cap, "LIST-STATUS could not be sent");
+    return NULL;
+  }
+  text = malloc(room);
+  line = mmap_string_new("");
+  if (text == NULL || line == NULL) {
+    free(text);
+    mmap_string_free(line);
+    say(why, cap, "out of memory");
+    return NULL;
+  }
+  text[0] = '\0';
+  while (!done) {
+    char *got = mailstream_read_line_remove_eol(stream, line);
+    size_t literal = 0;
+    int kind;
+
+    if (got == NULL) {
+      say(why, cap, "LIST-STATUS: no answer");
+      failed = 1;
+      break;
+    }
+    if (strncmp(got, tag, (size_t)tag_len) == 0 &&
+        (got[tag_len] == ' ' || got[tag_len] == '\0')) {
+      const char *status = skip_spaces(got + tag_len);
+      good = strncasecmp(status, "OK", 2) == 0 &&
+             (status[2] == ' ' || status[2] == '\0');
+      done = 1;
+      break;
+    }
+    kind = literal_length(got, &literal);
+    if (kind < 0) {
+      say(why, cap, "LIST-STATUS: literal too long");
+      failed = 1;
+      break;
+    }
+    if (kind == 0) {
+      parse_list_status(got, &text, &used, &room, &failed);
+    } else if (!skip_bytes(stream, literal)) {
+      say(why, cap, "LIST-STATUS: no answer");
+      failed = 1;
+      break;
+    }
+    if (failed) break;
+  }
+  mmap_string_free(line);
+  if (!done || !good || failed) {
+    if (done && !good) say(why, cap, "LIST-STATUS refused");
+    free(text);
+    return NULL;
+  }
+  return text;
 }
 
 static void flag_letters(struct mailimap_msg_att_dynamic *dynamic, char *out) {
@@ -659,4 +959,123 @@ char *gd_imap_body(gd_imap *s, unsigned uid, size_t *length, char *why,
   mailimap_fetch_list_free(result_list);
   if (copy == NULL) say(why, cap, "the server sent no body for uid %u", uid);
   return copy;
+}
+
+struct gd_body_item {
+  unsigned uid;
+  char *data;
+  size_t length;
+};
+
+struct gd_bodies {
+  size_t count;
+  struct gd_body_item *items;
+};
+
+gd_bodies *gd_imap_bodies(gd_imap *s, const unsigned *uids, size_t count,
+                          char *why, size_t cap) {
+  struct mailimap_set *set = mailimap_set_new_empty();
+  struct mailimap_section *section = mailimap_section_new(NULL);
+  struct mailimap_fetch_att *att = mailimap_fetch_att_new_body_peek_section(section);
+  struct mailimap_fetch_type *type = mailimap_fetch_type_new_fetch_att(att);
+  clist *result_list = NULL;
+  clistiter *at;
+  gd_bodies *bodies = calloc(1, sizeof *bodies);
+  size_t i;
+  int result;
+
+  if (set == NULL || section == NULL || att == NULL || type == NULL ||
+      bodies == NULL) {
+    say(why, cap, "out of memory");
+    mailimap_set_free(set);
+    mailimap_fetch_type_free(type);
+    free(bodies);
+    return NULL;
+  }
+  bodies->count = count;
+  bodies->items = calloc(count, sizeof *bodies->items);
+  if (bodies->items == NULL) {
+    say(why, cap, "out of memory");
+    mailimap_set_free(set);
+    mailimap_fetch_type_free(type);
+    free(bodies);
+    return NULL;
+  }
+  for (i = 0; i < count; i++) {
+    bodies->items[i].uid = uids[i];
+    if (mailimap_set_add_single(set, uids[i]) != MAILIMAP_NO_ERROR) {
+      say(why, cap, "out of memory");
+      gd_bodies_free(bodies);
+      mailimap_set_free(set);
+      mailimap_fetch_type_free(type);
+      return NULL;
+    }
+  }
+  result = mailimap_uid_fetch(s->imap, set, type, &result_list);
+  mailimap_set_free(set);
+  mailimap_fetch_type_free(type);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "FETCH", result, why, cap);
+    gd_bodies_free(bodies);
+    return NULL;
+  }
+  for (at = clist_begin(result_list); at != NULL; at = clist_next(at)) {
+    struct mailimap_msg_att *message = clist_content(at);
+    clistiter *item;
+    unsigned uid = 0;
+    char *copy = NULL;
+    size_t length = 0;
+
+    for (item = clist_begin(message->att_list); item != NULL;
+         item = clist_next(item)) {
+      struct mailimap_msg_att_item *part = clist_content(item);
+
+      if (part->att_type != MAILIMAP_MSG_ATT_ITEM_STATIC) continue;
+      if (part->att_data.att_static->att_type == MAILIMAP_MSG_ATT_UID) {
+        uid = part->att_data.att_static->att_data.att_uid;
+      } else if (part->att_data.att_static->att_type ==
+                 MAILIMAP_MSG_ATT_BODY_SECTION) {
+        struct mailimap_msg_att_body_section *body =
+            part->att_data.att_static->att_data.att_body_section;
+
+        copy = malloc(body->sec_length + 1);
+        if (copy == NULL) {
+          say(why, cap, "out of memory");
+          break;
+        }
+        memcpy(copy, body->sec_body_part, body->sec_length);
+        copy[body->sec_length] = '\0';
+        length = body->sec_length;
+      }
+    }
+    if (copy != NULL) {
+      for (i = 0; i < count; i++) {
+        if (bodies->items[i].uid == uid && bodies->items[i].data == NULL) {
+          bodies->items[i].data = copy;
+          bodies->items[i].length = length;
+          copy = NULL;
+          break;
+        }
+      }
+      free(copy);
+    }
+  }
+  mailimap_fetch_list_free(result_list);
+  return bodies;
+}
+
+const char *gd_bodies_data(gd_bodies *bodies, size_t index, size_t *length) {
+  if (bodies == NULL || index >= bodies->count) return NULL;
+  if (bodies->items[index].data == NULL) return NULL;
+  *length = bodies->items[index].length;
+  return bodies->items[index].data;
+}
+
+void gd_bodies_free(gd_bodies *bodies) {
+  size_t i;
+
+  if (bodies == NULL) return;
+  for (i = 0; i < bodies->count; i++) free(bodies->items[i].data);
+  free(bodies->items);
+  free(bodies);
 }

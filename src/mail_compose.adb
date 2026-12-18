@@ -297,7 +297,7 @@ package body Mail_Compose is
       Addr : constant String := Address_Of (From);
       At_S : constant Natural := Index (Addr, "@");
    begin
-      return "<" & Unique & ".grumpydove@"
+      return "<" & Unique & ".hyades@"
         & (if At_S = 0 then "localhost" else Addr (At_S + 1 .. Addr'Last))
         & ">";
    end Message_Id;
@@ -826,7 +826,7 @@ package body Mail_Compose is
          end if;
       end;
       Append (Message, "MIME-Version: 1.0" & LF);
-      Append (Message, "User-Agent: GrumpyDove" & LF);
+      Append (Message, "User-Agent: Hyades" & LF);
       if not Queue and then Length (R.Attached) > 0 then
          Append (Message, Draft_Attached & ": " & To_String (R.Attached) & LF);
       end if;

@@ -295,7 +295,7 @@ package body Mail_Folders is
    end Walk;
 
    function Root return String is
-     (if Env.Exists ("GRUMPYDOVE_MAIL") then Env.Value ("GRUMPYDOVE_MAIL")
+     (if Env.Exists ("HYADES_MAIL") then Env.Value ("HYADES_MAIL")
       else Env.Value ("HOME", "") & "/Mail");
 
    --  The standard mailboxes exist from the first start.

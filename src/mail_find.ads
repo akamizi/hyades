@@ -1,5 +1,5 @@
 --  Find Messages, in a task of its own so that no gesture waits for it. It
---  reads .grumpydove-text of each mailbox, one line per message with its fields
+--  reads .hyades-text of each mailbox, one line per message with its fields
 --  decoded, and appends the messages not yet there: a message's name always
 --  means the same text, so a line never goes stale. Derived data: delete the
 --  file and the next search writes it again. It only reads the mail.

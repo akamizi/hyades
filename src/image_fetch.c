@@ -30,7 +30,7 @@ int gd_fetch_https(const char *url, size_t limit, char **out, size_t *out_length
                    char *why, size_t why_cap) {
   CURL *curl = curl_easy_init();
   struct got g = {NULL, 0, limit};
-  const char *ca = getenv("GRUMPYDOVE_CA_FILE");
+  const char *ca = getenv("HYADES_CA_FILE");
   long status = 0;
   CURLcode code;
 
@@ -49,7 +49,7 @@ int gd_fetch_https(const char *url, size_t limit, char **out, size_t *out_length
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)limit);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "GrumpyDove");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "Hyades");
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, take);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &g);
   if (ca != NULL && ca[0] != '\0') curl_easy_setopt(curl, CURLOPT_CAINFO, ca);

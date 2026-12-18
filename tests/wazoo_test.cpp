@@ -39,7 +39,7 @@ static void settle() {
   QApplication::processEvents();
 }
 
-// A main window with an MDI area in the middle, as GrumpyDove's.
+// A main window with an MDI area in the middle, as Hyades's.
 struct Fixture {
   QMainWindow *window = new QMainWindow;
   QMdiArea *mdi = new QMdiArea;
@@ -54,7 +54,7 @@ struct Fixture {
   ~Fixture() { delete window; }
 };
 
-// Settings in a file of their own, as GrumpyDove's are in QSettings.
+// Settings in a file of their own, as Hyades's are in QSettings.
 struct Ini {
   QTemporaryDir dir;
   QSettings settings{dir.filePath("wazoo.ini"), QSettings::IniFormat};
@@ -588,7 +588,7 @@ static void mdi_window_menu_follows_the_tab_in_front() {
 
 // --- saving and restoring -------------------------------------------------
 
-// GrumpyDove's arrangement, as the Interface makes it before restoring.
+// Hyades's arrangement, as the Interface makes it before restoring.
 static void eudoraGroups(Fixture &f, QWidget *pages[4] = nullptr) {
   const int left = f.host.addGroup(Mode::Docked);
   const int mdi = f.host.addGroup(Mode::Mdi, Qt::LeftDockWidgetArea, QSize(900, 360));

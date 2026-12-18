@@ -1,7 +1,10 @@
+with Ada.Calendar;
 with Ada.Containers.Indefinite_Hashed_Maps;
+with Ada.Containers.Vectors;
 with Ada.Containers.Indefinite_Hashed_Sets;
 with Ada.Characters.Handling;
 with Ada.Directories;
+with Ada.Environment_Variables;
 with Ada.Exceptions;
 with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
@@ -12,20 +15,64 @@ with Interfaces.C.Strings;
 
 with Mail_Folders;
 with Mail_Junk;
+with Mail_Log;
 
 package body Mail_Imap is
 
    use Interfaces.C.Strings;
+   use type Ada.Calendar.Time;
 
    LF  : constant Character := Character'Val (10);
    Tab : constant Character := Character'Val (9);
 
    Why_Size : constant := 512;
 
+   --  Diagnostic timing of a check, written to the log only when
+   --  HYADES_IMAP_TRACE is set in the environment: where the seconds
+   --  go, account by account and mailbox by mailbox.
+   function Tracing return Boolean is
+      use Ada.Environment_Variables;
+   begin
+      return Exists ("HYADES_IMAP_TRACE");
+   end Tracing;
+
+   function Us (D : Duration) return Long_Long_Integer is
+     (if D < 0.0 then 0 else Long_Long_Integer (D * 1_000_000.0));
+
+   function Img (N : Long_Long_Integer) return String is
+     (Ada.Strings.Fixed.Trim (Long_Long_Integer'Image (N), Ada.Strings.Both));
+
+   procedure Trace (Line : String) is
+   begin
+      if Tracing then
+         Mail_Log.Write ("imap-trace: " & Line);
+      end if;
+   end Trace;
+
    package Name_Sets is new Ada.Containers.Indefinite_Hashed_Sets
      (String, Ada.Strings.Hash, "=");
    package Name_Maps is new Ada.Containers.Indefinite_Hashed_Maps
      (String, String, Ada.Strings.Hash, "=");
+
+   --  What a mailbox looked like when its last check completed: with
+   --  CONDSTORE, SELECT alone tells whether anything changed since. Only the
+   --  worker touches this.
+   Epoch : constant Ada.Calendar.Time := Ada.Calendar.Time_Of (1970, 1, 1);
+   type Sync_Mark is record
+      Validity : unsigned := 0;
+      Next     : unsigned := 0;
+      Mod_Seq  : unsigned_long_long := 0;
+      --  When the local maildir was last scanned for this mark: if another
+      --  program changed it since, the files are looked at again.
+      Cur_Time : Ada.Calendar.Time := Epoch;
+      New_Time : Ada.Calendar.Time := Epoch;
+   end record;
+   package Mark_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (String, Sync_Mark, Ada.Strings.Hash, "=");
+   Marks : Mark_Maps.Map;
+   --  The status LIST-STATUS reported for this account's mailboxes, before
+   --  any of them was selected. Only the worker touches this.
+   Fresh_Marks : Mark_Maps.Map;
 
    Pending : constant String := "/.grumpydove-pending";
    Unsubscribed : constant String := "/.grumpydove-unsubscribed";
@@ -42,11 +89,22 @@ package body Mail_Imap is
       return chars_ptr
    with Import, Convention => C, External_Name => "gd_imap_list";
 
+   function I_List_Status
+     (S : System.Address; Why : System.Address; Cap : size_t) return chars_ptr
+   with Import, Convention => C, External_Name => "gd_imap_list_status";
+
    function I_Select
      (S : System.Address; Mailbox : chars_ptr;
       Validity, Next : access unsigned; Why : System.Address; Cap : size_t)
       return int
    with Import, Convention => C, External_Name => "gd_imap_select";
+
+   function I_Select_Mark
+     (S : System.Address; Mailbox : chars_ptr;
+      Validity, Next : access unsigned;
+      Mod_Seq : access unsigned_long_long;
+      Why : System.Address; Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_select_mark";
 
    function I_Store
      (S : System.Address; Uid : unsigned; Add : int; Why : System.Address;
@@ -96,6 +154,23 @@ package body Mail_Imap is
      (S : System.Address; Uid : unsigned; Length : access size_t;
       Why : System.Address; Cap : size_t) return System.Address
    with Import, Convention => C, External_Name => "gd_imap_body";
+
+   type Uid_Array is array (Natural range <>) of unsigned;
+
+   --  Several messages in one UID FETCH: a batch's bodies are indexed like
+   --  the UIDs asked for, and freed together.
+   function I_Bodies
+     (S : System.Address; Uids : System.Address; Count : size_t;
+      Why : System.Address; Cap : size_t) return System.Address
+   with Import, Convention => C, External_Name => "gd_imap_bodies";
+
+   function I_Body_Data
+     (B : System.Address; Index : size_t; Length : access size_t)
+      return System.Address
+   with Import, Convention => C, External_Name => "gd_bodies_data";
+
+   procedure I_Free_Bodies (B : System.Address)
+   with Import, Convention => C, External_Name => "gd_bodies_free";
 
    procedure C_Free (Text : System.Address)
    with Import, Convention => C, External_Name => "gd_imap_free";
@@ -202,6 +277,19 @@ package body Mail_Imap is
       end if;
       return I_Select (S, Mailbox, Validity, Next, Why, Cap);
    end C_Select;
+
+   function C_Select_Mark
+     (S : System.Address; Mailbox : chars_ptr;
+      Validity, Next : access unsigned;
+      Mod_Seq : access unsigned_long_long;
+      Why : System.Address; Cap : size_t) return int is
+   begin
+      if Jmap then
+         Mod_Seq.all := 0;
+         return C_Select (S, Mailbox, Validity, Next, Why, Cap);
+      end if;
+      return I_Select_Mark (S, Mailbox, Validity, Next, Mod_Seq, Why, Cap);
+   end C_Select_Mark;
 
    --  Key: a UID's digits for IMAP, which raise Constraint_Error if they are
    --  none, a JMAP id for JMAP.
@@ -538,6 +626,114 @@ package body Mail_Imap is
       return Result;
    end Pending_Files;
 
+   function Local_Ready (Dir : String) return Boolean is
+     (Ada.Directories.Exists (Dir & "/cur")
+      and then Ada.Directories.Exists (Dir & "/new")
+      and then Pending_Files (Dir).Is_Empty);
+
+   function Dir_Time (Path : String) return Ada.Calendar.Time is
+   begin
+      return Ada.Directories.Modification_Time (Path);
+   exception
+      when others => return Epoch;
+   end Dir_Time;
+
+   function Same_Mark (A, B : Sync_Mark) return Boolean is
+     (A.Validity = B.Validity
+      and then A.Next = B.Next
+      and then A.Mod_Seq = B.Mod_Seq);
+
+   function Local_Matches (M : Sync_Mark; Dir : String) return Boolean is
+     (Local_Ready (Dir)
+      and then Dir_Time (Dir & "/cur") = M.Cur_Time
+      and then Dir_Time (Dir & "/new") = M.New_Time);
+
+   function Has_Marks (Base : String) return Boolean is
+      Prefix : constant String := Base & Tab;
+   begin
+      for C in Marks.Iterate loop
+         declare
+            K : constant String := Mark_Maps.Key (C);
+         begin
+            if K'Length > Prefix'Length
+              and then K (K'First .. K'First + Prefix'Length - 1) = Prefix
+            then
+               return True;
+            end if;
+         end;
+      end loop;
+      return False;
+   end Has_Marks;
+
+   --  Asks for all mailboxes' status in one command; failure or an old
+   --  server simply leaves Fresh_Marks empty and each mailbox is selected
+   --  as before.
+   procedure Load_Statuses (S : System.Address; Base : String) is
+      Why  : aliased char_array (1 .. Why_Size) := [others => nul];
+      Text : constant chars_ptr := I_List_Status (S, Why'Address, Why_Size);
+   begin
+      Fresh_Marks.Clear;
+      if Text = Null_Ptr then
+         Trace ("list-status unavailable: " & To_Ada (Why));
+         return;
+      end if;
+      declare
+         Raw : constant String := Value (Text);
+         I   : Natural := Raw'First;
+      begin
+         while I <= Raw'Last loop
+            declare
+               Stop : constant Natural :=
+                 Ada.Strings.Fixed.Index (Raw (I .. Raw'Last), [1 => LF]);
+            begin
+               exit when Stop = 0;
+               declare
+                  Line : constant String := Raw (I .. Stop - 1);
+                  T1   : Natural := 0;
+                  T2   : Natural := 0;
+                  T3   : Natural := 0;
+               begin
+                  if Line'Length > 0 then
+                     T1 := Ada.Strings.Fixed.Index (Line, [1 => Tab]);
+                     if T1 > 0 and then T1 < Line'Last then
+                        T2 := Ada.Strings.Fixed.Index
+                          (Line (T1 + 1 .. Line'Last), [1 => Tab]);
+                        if T2 > 0 and then T2 < Line'Last then
+                           T3 := Ada.Strings.Fixed.Index
+                             (Line (T2 + 1 .. Line'Last), [1 => Tab]);
+                        end if;
+                     end if;
+                  end if;
+                  if T3 > 0 and then T3 < Line'Last then
+                     declare
+                        Name  : constant String := Line (Line'First .. T1 - 1);
+                        V     : constant unsigned :=
+                          unsigned'Value (Line (T1 + 1 .. T2 - 1));
+                        Next  : constant unsigned :=
+                          unsigned'Value (Line (T2 + 1 .. T3 - 1));
+                        Mod_Seq : constant unsigned_long_long :=
+                          unsigned_long_long'Value (Line (T3 + 1 .. Line'Last));
+                     begin
+                        if Mod_Seq /= 0 then
+                           Fresh_Marks.Include
+                             (Base & Tab & Name,
+                              (Validity => V, Next => Next, Mod_Seq => Mod_Seq,
+                               Cur_Time => Epoch, New_Time => Epoch));
+                        end if;
+                     end;
+                  end if;
+               exception
+                  when others => null;
+               end;
+               I := Stop + 1;
+            end;
+         end loop;
+      end;
+      C_Free_Text (Text);
+      Trace ("list-status loaded "
+             & Img (Long_Long_Integer (Fresh_Marks.Length)));
+   end Load_Statuses;
+
    function Server_Name (Place : String; Delimiter : Character) return String;
 
    --  Carries the user's changes in this selected mailbox to the server. What
@@ -699,17 +895,58 @@ package body Mail_Imap is
       Box     : chars_ptr := New_String (Name);
       Why     : aliased char_array (1 .. Why_Size) := [others => nul];
       V, Next : aliased unsigned := 0;
+      Mod_Seq : aliased unsigned_long_long := 0;
+      Mark_Key : constant String := Base & Tab & Name;
+      Old_Mark : Sync_Mark;
+      Have_Mark : Boolean := False;
+      Failed  : Boolean := False;
       --  Copied unread: what the user is told is new. A message read, as
       --  one this program moved and the server gives back, is not.
       Copied  : Natural := 0;
+      T_Start : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+      T_Tmp   : Ada.Calendar.Time;
+      D_Select, D_Look, D_Uids, D_Loop, D_Body, D_Store, D_Score,
+      D_Flag, D_Prune : Long_Long_Integer := 0;
+      N_New, N_Scored, N_Flag : Natural := 0;
+      Bytes : Long_Long_Integer := 0;
    begin
       if Dir = "" then
          Channel.Put ("!" & Tab & "mailbox name refused: " & Clean (Name));
          Free (Box);
          return;
       end if;
-      if C_Select (S, Box, V'Access, Next'Access, Why'Address, Why_Size) = 0
+      --  LIST-STATUS already told us this mailbox is as the last complete
+      --  check left it: no SELECT either.
+      if not Jmap then
+         declare
+            MC : constant Mark_Maps.Cursor := Marks.Find (Mark_Key);
+            FC : constant Mark_Maps.Cursor := Fresh_Marks.Find (Mark_Key);
+         begin
+            if Mark_Maps.Has_Element (MC)
+              and then Mark_Maps.Has_Element (FC)
+              and then Same_Mark
+                (Mark_Maps.Element (MC), Mark_Maps.Element (FC))
+              and then Mark_Maps.Element (MC).Mod_Seq /= 0
+              and then Local_Matches (Mark_Maps.Element (MC), Dir)
+            then
+               Free (Box);
+               Trace ("mailbox " & Clean (Name)
+                      & " total_us=" & Img (Us (Ada.Calendar.Clock - T_Start))
+                      & " select_us=0 modseq="
+                      & Img (Long_Long_Integer (Mark_Maps.Element (MC).Mod_Seq))
+                      & " skipped=1 status=1");
+               Channel.Put
+                 ("+" & Tab & Persona & Tab & Clean (Name) & Tab & "0");
+               return;
+            end if;
+         end;
+      end if;
+      T_Tmp := Ada.Calendar.Clock;
+      if C_Select_Mark (S, Box, V'Access, Next'Access, Mod_Seq'Access,
+                        Why'Address, Why_Size) = 0
       then
+         Trace ("mailbox " & Clean (Name) & " select failed after "
+                & Img (Us (Ada.Calendar.Clock - T_Tmp)) & " us");
          if Parent then
             Unselectable.Include (Name);
          else
@@ -718,7 +955,36 @@ package body Mail_Imap is
          Free (Box);
          return;
       end if;
+      D_Select := Us (Ada.Calendar.Clock - T_Tmp);
       Free (Box);
+      if Mod_Seq /= 0 then
+         declare
+            C : constant Mark_Maps.Cursor := Marks.Find (Mark_Key);
+         begin
+            if Mark_Maps.Has_Element (C) then
+               Old_Mark := Mark_Maps.Element (C);
+               Have_Mark := Old_Mark.Validity = V
+                 and then Old_Mark.Next = Next
+                 and then Old_Mark.Mod_Seq = Mod_Seq;
+            end if;
+         end;
+      end if;
+      if Have_Mark and then Local_Matches (Old_Mark, Dir) then
+         --  Nothing on the server changed since the last complete check:
+         --  no UID FETCH, no local scan, no pruning.
+         Trace ("mailbox " & Clean (Name)
+                & " total_us=" & Img (Us (Ada.Calendar.Clock - T_Start))
+                & " select_us=" & Img (D_Select)
+                & " modseq=" & Img (Long_Long_Integer (Mod_Seq))
+                & " skipped=1");
+         Channel.Put ("+" & Tab & Persona & Tab & Clean (Name) & Tab & "0");
+         return;
+      end if;
+      if Have_Mark then
+         --  The mark was not usable (missing local files or changes of ours
+         --  pending): if this pass fails, do not let it skip the retry.
+         Marks.Delete (Mark_Key);
+      end if;
       if not Ada.Directories.Exists (Dir & "/cur") then
          Ada.Directories.Create_Path (Dir & "/cur");
          Ada.Directories.Create_Path (Dir & "/new");
@@ -764,6 +1030,7 @@ package body Mail_Imap is
                      elsif Uid < Below then
                         Delete_File (Dir & Sub & "/" & Item (1 .. Last), Done);
                         if not Done then
+                           Failed := True;
                            Channel.Put ("!" & Tab & "cannot remove an old"
                                         & " message in " & Clean (Name));
                         end if;
@@ -788,10 +1055,16 @@ package body Mail_Imap is
 
          Uids : chars_ptr;
       begin
+         T_Tmp := Ada.Calendar.Clock;
          Look ("/cur");
          Look ("/new");
+         D_Look := Us (Ada.Calendar.Clock - T_Tmp);
+         T_Tmp := Ada.Calendar.Clock;
          Uids := C_Uids (S, Limit, Why'Address, Why_Size);
+         D_Uids := Us (Ada.Calendar.Clock - T_Tmp);
          if Uids = Null_Ptr then
+            Trace ("mailbox " & Clean (Name) & " uids failed after "
+                   & Img (Us (Ada.Calendar.Clock - T_Start)) & " us");
             Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
             return;
          end if;
@@ -802,8 +1075,78 @@ package body Mail_Imap is
             Low    : unsigned := unsigned'Last;
             Listed : Name_Sets.Set;
             Done   : Boolean;
+            T_Loop : Ada.Calendar.Time;
+
+            type Todo_Item is record
+               First : Positive;
+               Mid   : Positive;
+               Stop  : Positive;
+               Uid   : unsigned;
+            end record;
+            package Todo_Vectors is new Ada.Containers.Vectors
+              (Index_Type => Positive, Element_Type => Todo_Item);
+            Todo : Todo_Vectors.Vector;
+
+            --  A message copied from the server: written beside the others,
+            --  scored where asked, and put in cur with the server's flags.
+            procedure Store
+              (Key, Flags : String; Data : System.Address; Size : size_t)
+            is
+               Name_In_Cur : constant String :=
+                 Prefix & Key & ":2," & Flags;
+               Temp : constant String := Dir & "/tmp/" & Name_In_Cur;
+               T_Store : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+               Fd   : constant File_Descriptor := Create_File (Temp, Binary);
+               Ok   : Boolean := False;
+               Scored : Boolean := False;
+               T_Msg : Ada.Calendar.Time;
+            begin
+               N_New := N_New + 1;
+               Bytes := Bytes + Long_Long_Integer (Size);
+               if Fd /= Invalid_FD then
+                  Ok := Write (Fd, Data, Integer (Size)) = Integer (Size)
+                    and then Sync (int (Fd)) = 0;
+                  Close (Fd);
+                  if Ok and then Cutoff > 0 then
+                     T_Msg := Ada.Calendar.Clock;
+                     Scored := Mail_Junk.Score (Temp, Temp & ".scored", Cutoff);
+                     D_Score := D_Score + Us (Ada.Calendar.Clock - T_Msg);
+                     if Scored then
+                        N_Scored := N_Scored + 1;
+                     end if;
+                  end if;
+                  if Ok and then Scored then
+                     Delete_File (Temp, Ok);
+                     Rename_File (Temp & ".scored", Dir & "/cur/" & Name_In_Cur,
+                                  Ok);
+                  elsif Ok then
+                     Rename_File (Temp, Dir & "/cur/" & Name_In_Cur, Ok);
+                  end if;
+               end if;
+               if not Ok then
+                  Failed := True;
+                  Delete_File (Temp, Ok);
+                  Channel.Put ("!" & Tab & "cannot store a message in "
+                               & Clean (Name));
+               else
+                  if Ada.Strings.Fixed.Index (Flags, "S") = 0 then
+                     Copied := Copied + 1;
+                  end if;
+                  if Name = "INBOX" then
+                     Channel.Put
+                       ("~" & Tab & Persona & Tab & Prefix & Key & Tab
+                        & (if Ada.Strings.Fixed.Index (Flags, "S") > 0
+                           then "1" else "0"));
+                  end if;
+               end if;
+               D_Store := D_Store + Us (Ada.Calendar.Clock - T_Store);
+            end Store;
+            use type System.Address;
          begin
             C_Free_Text (Uids);
+            T_Loop := Ada.Calendar.Clock;
+            --  Existing messages have their flags brought into line; the
+            --  new ones are noted and fetched after the whole list is read.
             while I <= List'Last and then not Channel.Stopped loop
                declare
                   Stop : constant Natural :=
@@ -817,77 +1160,114 @@ package body Mail_Imap is
                     (if Jmap then 0 else unsigned'Value (Key));
                   File : constant String :=
                     Prefix & Key & ":2," & List (Mid + 1 .. Stop - 1);
-                  Size : aliased size_t := 0;
-                  Data : System.Address;
-                  Ok   : Boolean := False;
-                  use type System.Address;
+                  T_Msg : Ada.Calendar.Time;
                begin
                   Seen := Seen + 1;
                   Low := unsigned'Min (Low, Uid);
                   Listed.Include (Key);
                   if Have.Contains (Key) then
                      --  The server's flags win, unless a change of ours waits.
+                     T_Msg := Ada.Calendar.Clock;
                      if Have (Key) /= "/cur/" & File and then not Waiting (Key)
                      then
                         Rename_File (Dir & Have (Key), Dir & "/cur/" & File, Done);
+                        N_Flag := N_Flag + 1;
                      end if;
+                     D_Flag := D_Flag + Us (Ada.Calendar.Clock - T_Msg);
                   elsif Jmap or else Uid > Top or else Uid < Bottom then
                      --  A hole between Bottom and Top was emptied here on
                      --  purpose; outside them the message is not here yet.
                      --  JMAP has no such order: the newest are what is listed.
-                     Data := C_Body (S, Key, Size'Access, Why'Address, Why_Size);
-                     if Data = System.Null_Address then
-                        Channel.Put ("!" & Tab & Clean (Name) & ": "
-                                     & To_Ada (Why));
-                     else
-                        declare
-                           Temp : constant String := Dir & "/tmp/" & File;
-                           Fd   : constant File_Descriptor :=
-                             Create_File (Temp, Binary);
-                        begin
-                           if Fd /= Invalid_FD then
-                              Ok := Write (Fd, Data, Integer (Size))
-                                = Integer (Size)
-                                and then Sync (int (Fd)) = 0;
-                              Close (Fd);
-                              if Ok and then Cutoff > 0
-                                and then Mail_Junk.Score
-                                  (Temp, Temp & ".scored", Cutoff)
-                              then
-                                 Delete_File (Temp, Ok);
-                                 Rename_File (Temp & ".scored",
-                                              Dir & "/cur/" & File, Ok);
-                              elsif Ok then
-                                 Rename_File (Temp, Dir & "/cur/" & File, Ok);
-                              end if;
-                           end if;
-                           if not Ok then
-                              Delete_File (Temp, Ok);
-                              Channel.Put ("!" & Tab & "cannot store a message"
-                                           & " in " & Clean (Name));
-                           else
-                              if Ada.Strings.Fixed.Index
-                                   (List (Mid + 1 .. Stop - 1), "S") = 0
-                              then
-                                 Copied := Copied + 1;
-                              end if;
-                              if Name = "INBOX" then
-                                 Channel.Put
-                                   ("~" & Tab & Persona & Tab & Prefix & Key
-                                    & Tab
-                                    & (if Ada.Strings.Fixed.Index
-                                         (List (Mid + 1 .. Stop - 1), "S") > 0
-                                       then "1" else "0"));
-                              end if;
-                           end if;
-                        end;
-                        C_Free (Data);
-                     end if;
+                     Todo.Append
+                       (Todo_Item'(First => I, Mid => Mid, Stop => Stop,
+                                   Uid => Uid));
                   end if;
                   I := Stop + 1;
                end;
             end loop;
+            --  New messages. IMAP asks several bodies in one UID FETCH, so a
+            --  check waits a round trip per batch, not per message; JMAP
+            --  asks one at a time.
+            if not Jmap then
+               declare
+                  Batch_Size : constant := 10;
+                  Total : constant Natural := Natural (Todo.Length);
+                  Start : Positive := 1;
+               begin
+                  while Start <= Total and then not Channel.Stopped loop
+                     declare
+                        Last : constant Positive :=
+                          Positive'Min (Start + Batch_Size - 1, Total);
+                        Count : constant size_t := size_t (Last - Start + 1);
+                        Asked : aliased Uid_Array (0 .. Natural (Count) - 1);
+                        Fetched : System.Address;
+                        T_Msg : constant Ada.Calendar.Time :=
+                          Ada.Calendar.Clock;
+                     begin
+                        for K in Asked'Range loop
+                           Asked (K) := Todo (Start + K).Uid;
+                        end loop;
+                        Fetched := I_Bodies (S, Asked'Address, Count,
+                                             Why'Address, Why_Size);
+                        D_Body := D_Body + Us (Ada.Calendar.Clock - T_Msg);
+                        if Fetched = System.Null_Address then
+                           Failed := True;
+                           Channel.Put ("!" & Tab & Clean (Name) & ": "
+                                        & To_Ada (Why));
+                        else
+                           for K in Asked'Range loop
+                              declare
+                                 Len : aliased size_t := 0;
+                                 Data : constant System.Address :=
+                                   I_Body_Data (Fetched, size_t (K), Len'Access);
+                                 Item : constant Todo_Item := Todo (Start + K);
+                                 Key : constant String := Image (Item.Uid);
+                              begin
+                                 if Data = System.Null_Address then
+                                    Failed := True;
+                                    Channel.Put
+                                      ("!" & Tab & Clean (Name)
+                                       & ": the server sent no body for uid "
+                                       & Image (Item.Uid));
+                                 else
+                                    Store (Key,
+                                           List (Item.Mid + 1 .. Item.Stop - 1),
+                                           Data, Len);
+                                 end if;
+                              end;
+                           end loop;
+                           I_Free_Bodies (Fetched);
+                        end if;
+                        Start := Last + 1;
+                     end;
+                  end loop;
+               end;
+            else
+               for Index in 1 .. Natural (Todo.Length) loop
+                  exit when Channel.Stopped;
+                  declare
+                     Item : constant Todo_Item := Todo (Positive (Index));
+                     Key : constant String := List (Item.First .. Item.Mid - 1);
+                     Size : aliased size_t := 0;
+                     Data : System.Address;
+                     T_Msg : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+                  begin
+                     Data := C_Body (S, Key, Size'Access, Why'Address, Why_Size);
+                     D_Body := D_Body + Us (Ada.Calendar.Clock - T_Msg);
+                     if Data = System.Null_Address then
+                        Channel.Put ("!" & Tab & Clean (Name) & ": "
+                                     & To_Ada (Why));
+                     else
+                        Store (Key, List (Item.Mid + 1 .. Item.Stop - 1),
+                               Data, Size);
+                        C_Free (Data);
+                     end if;
+                  end;
+               end loop;
+            end if;
+            D_Loop := Us (Ada.Calendar.Clock - T_Loop);
             if not Channel.Stopped then
+               T_Tmp := Ada.Calendar.Clock;
                --  Gone from the server's window: gone from here too.
                for C in Have.Iterate loop
                   declare
@@ -900,6 +1280,9 @@ package body Mail_Imap is
                        and then not Waiting (Key)
                      then
                         Delete_File (Dir & Name_Maps.Element (C), Done);
+                        if not Done then
+                           Failed := True;
+                        end if;
                      end if;
                   end;
                end loop;
@@ -909,7 +1292,35 @@ package body Mail_Imap is
                   Look ("/cur", Low);
                   Look ("/new", Low);
                end if;
+               D_Prune := Us (Ada.Calendar.Clock - T_Tmp);
             end if;
+            if not Jmap and then not Failed and then not Channel.Stopped
+              and then Mod_Seq /= 0
+            then
+               Marks.Include
+                 (Mark_Key,
+                  (Validity => V, Next => Next, Mod_Seq => Mod_Seq,
+                   Cur_Time => Dir_Time (Dir & "/cur"),
+                   New_Time => Dir_Time (Dir & "/new")));
+            end if;
+            Trace ("mailbox " & Clean (Name)
+                   & " total_us=" & Img (Us (Ada.Calendar.Clock - T_Start))
+                   & " select_us=" & Img (D_Select)
+                   & " look_us=" & Img (D_Look)
+                   & " uids_us=" & Img (D_Uids)
+                   & " loop_us=" & Img (D_Loop)
+                   & " body_us=" & Img (D_Body)
+                   & " store_us=" & Img (D_Store)
+                   & " score_us=" & Img (D_Score)
+                   & " flag_us=" & Img (D_Flag)
+                   & " del_us=" & Img (D_Prune)
+                   & " modseq=" & Img (Long_Long_Integer (Mod_Seq))
+                   & " skipped=0"
+                   & " listed=" & Img (Long_Long_Integer (Seen))
+                   & " new=" & Img (Long_Long_Integer (N_New))
+                   & " scored=" & Img (Long_Long_Integer (N_Scored))
+                   & " flagged=" & Img (Long_Long_Integer (N_Flag))
+                   & " bytes=" & Img (Bytes));
          end;
       end;
       Channel.Put ("+" & Tab & Persona & Tab & Clean (Name) & Tab
@@ -1369,17 +1780,25 @@ package body Mail_Imap is
          Why     : aliased char_array (1 .. Why_Size) := [others => nul];
          --  Security 3: the host is a JMAP server or its session URL.
          Is_Jmap : constant Boolean := Cell (3) = "3";
-         S       : constant System.Address :=
-           (if Is_Jmap
-            then J_Open (C_Host, C_User, C_Pass, Why'Address, Why_Size)
-            else I_Open (C_Host, int'Value (Cell (2)), int'Value (Cell (3)),
-                         C_User, C_Pass, Why'Address, Why_Size));
+         S       : System.Address;
+         T_Start : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+         T_Tmp   : Ada.Calendar.Time;
+         D_Open, D_List, D_Flush, D_Status, D_Boxes, D_Prune, D_Close :
+           Long_Long_Integer := 0;
          use type System.Address;
       begin
+         T_Tmp := Ada.Calendar.Clock;
+         S := (if Is_Jmap
+               then J_Open (C_Host, C_User, C_Pass, Why'Address, Why_Size)
+               else I_Open (C_Host, int'Value (Cell (2)), int'Value (Cell (3)),
+                            C_User, C_Pass, Why'Address, Why_Size));
+         D_Open := Us (Ada.Calendar.Clock - T_Tmp);
          Free (C_Host);
          Free (C_User);
          Free (C_Pass);
          if S = System.Null_Address then
+            Trace ("account " & Clean (Shown) & " open failed after "
+                   & Img (Us (Ada.Calendar.Clock - T_Start)) & " us");
             Channel.Put ("!" & Tab & Clean (Shown) & ": " & To_Ada (Why));
             return;
          end if;
@@ -1391,10 +1810,14 @@ package body Mail_Imap is
             return;
          end if;
          declare
-            Listed : constant chars_ptr :=
-              C_List (S, Why'Address, Why_Size);
+            Listed : chars_ptr;
+            T_List : constant Ada.Calendar.Time := Ada.Calendar.Clock;
          begin
+            Listed := C_List (S, Why'Address, Why_Size);
+            D_List := Us (Ada.Calendar.Clock - T_List);
             if Listed = Null_Ptr then
+               Trace ("account " & Clean (Shown) & " list failed after "
+                      & Img (Us (Ada.Calendar.Clock - T_Start)) & " us");
                Channel.Put ("!" & Tab & Clean (Shown) & ": " & To_Ada (Why));
                C_Close (S);
                return;
@@ -1427,8 +1850,10 @@ package body Mail_Imap is
                C_Free_Text (Listed);
                if Length (Make_Op) > 0 then
                   Server_Op (S, Base, List);
+                  Marks.Clear;
                   I := List'Last + 1;
                else
+                  T_Tmp := Ada.Calendar.Clock;
                   if not Jmap then
                      Flush_Sent (S, Base, Sent);  -- JMAP files it as it sends
                   end if;
@@ -1454,62 +1879,93 @@ package body Mail_Imap is
                                                 Why'Address, Why_Size) /= 0
                            then
                               Flush (S, Dir, Base, Name, List (J), V, Trash);
+                              Marks.Exclude (Base & Tab & Name);
                            end if;
                            Free (Box);
                            J := Stop + 1;
                         end;
                      end loop;
                   end;
+                  D_Flush := Us (Ada.Calendar.Clock - T_Tmp);
                end if;
-               while I <= List'Last and then not Channel.Stopped loop
-                  declare
-                     Stop : constant Natural :=
-                       Ada.Strings.Fixed.Index
-                         (List (I .. List'Last), [1 => LF]);
-                     Name : constant String := List (I + 4 .. Stop - 1);
-                  begin
-                     if List (I + 2) = '0' then
-                        begin
-                           declare
-                              Dir : constant String := Local_Path (Base, Name, List (I));
-                              Out_Of : constant Boolean :=
-                                not Subscribed.Is_Empty
-                                and then Name /= "INBOX"
-                                and then not Subscribed.Contains (Name);
+               Fresh_Marks.Clear;
+               if not Jmap and then not Channel.Stopped
+                 and then Has_Marks (Base)
+               then
+                  T_Tmp := Ada.Calendar.Clock;
+                  Load_Statuses (S, Base);
+                  D_Status := Us (Ada.Calendar.Clock - T_Tmp);
+               end if;
+               T_Tmp := Ada.Calendar.Clock;
+               --  INBOX first: the mailbox the user is waiting for shows up
+               --  after one mailbox, not after the whole list.
+               for Pass in 0 .. 1 loop
+                  I := List'First;
+                  while I <= List'Last and then not Channel.Stopped loop
+                     declare
+                        Stop : constant Natural :=
+                          Ada.Strings.Fixed.Index
+                            (List (I .. List'Last), [1 => LF]);
+                        Name : constant String := List (I + 4 .. Stop - 1);
+                        Want : constant Boolean := Name = "INBOX";
+                     begin
+                        if (Pass = 0) = Want and then List (I + 2) = '0' then
                            begin
-                              if Out_Of and then Dir /= "" then
-                                 Mark_Unsubscribed (Dir);
-                                 raise Skip_Mailbox;
-                              elsif Dir /= "" then
-                                 Clear_Mark (Dir);
-                              end if;
+                              declare
+                                 Dir : constant String := Local_Path (Base, Name, List (I));
+                                 Out_Of : constant Boolean :=
+                                   not Subscribed.Is_Empty
+                                   and then Name /= "INBOX"
+                                   and then not Subscribed.Contains (Name);
+                              begin
+                                 if Out_Of and then Dir /= "" then
+                                    Mark_Unsubscribed (Dir);
+                                    raise Skip_Mailbox;
+                                 elsif Dir /= "" then
+                                    Clear_Mark (Dir);
+                                 end if;
+                              end;
+                              Copy_Mailbox
+                                (S, Clean (Shown), Base, Name, List (I), Limit,
+                                 Parent => Ada.Strings.Fixed.Index
+                                   (List, Tab & Name & List (I)) > 0,
+                                 Unselectable => Unselectable,
+                                 Cutoff => (if Name = "INBOX" or else Name = Junk
+                                            then Cutoff else 0));
+                           exception
+                              when Skip_Mailbox =>
+                                 null;
+                              when Error : others =>
+                                 Channel.Put
+                                   ("!" & Tab & Clean (Name) & ": "
+                                    & Clean (Ada.Exceptions.Exception_Message
+                                               (Error)));
                            end;
-                           Copy_Mailbox
-                             (S, Clean (Shown), Base, Name, List (I), Limit,
-                              Parent => Ada.Strings.Fixed.Index
-                                (List, Tab & Name & List (I)) > 0,
-                              Unselectable => Unselectable,
-                              Cutoff => (if Name = "INBOX" or else Name = Junk
-                                         then Cutoff else 0));
-                        exception
-                           when Skip_Mailbox =>
-                              null;
-                           when Error : others =>
-                              Channel.Put
-                                ("!" & Tab & Clean (Name) & ": "
-                                 & Clean (Ada.Exceptions.Exception_Message
-                                            (Error)));
-                        end;
-                     end if;
-                     I := Stop + 1;
-                  end;
+                        end if;
+                        I := Stop + 1;
+                     end;
+                  end loop;
                end loop;
+               D_Boxes := Us (Ada.Calendar.Clock - T_Tmp);
                if Length (Make_Op) = 0 and then not Channel.Stopped then
+                  T_Tmp := Ada.Calendar.Clock;
                   Prune (Clean (Shown), Base, List, Unselectable);
+                  D_Prune := Us (Ada.Calendar.Clock - T_Tmp);
                end if;
             end;
          end;
+         T_Tmp := Ada.Calendar.Clock;
          C_Close (S);
+         D_Close := Us (Ada.Calendar.Clock - T_Tmp);
+         Trace ("account " & Clean (Shown)
+                & " total_us=" & Img (Us (Ada.Calendar.Clock - T_Start))
+                & " open_us=" & Img (D_Open)
+                & " list_us=" & Img (D_List)
+                & " flush_us=" & Img (D_Flush)
+                & " status_us=" & Img (D_Status)
+                & " boxes_us=" & Img (D_Boxes)
+                & " prune_us=" & Img (D_Prune)
+                & " close_us=" & Img (D_Close));
       end;
    end Check_Account;
 
@@ -1533,6 +1989,7 @@ package body Mail_Imap is
             declare
                Work : constant String := To_String (Current);
                I    : Positive := Work'First;
+               T_Check : constant Ada.Calendar.Time := Ada.Calendar.Clock;
             begin
                Current := Null_Unbounded_String;
                Make_Op := Null_Unbounded_String;
@@ -1563,6 +2020,8 @@ package body Mail_Imap is
                      I := Last + 2;
                   end;
                end loop;
+               Trace ("check total_us="
+                      & Img (Us (Ada.Calendar.Clock - T_Check)));
             end;
          exception
             when Error : others =>

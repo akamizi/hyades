@@ -11,8 +11,8 @@ package body Mail_Log is
    procedure Start is
       Dir  : constant String :=
         Ada.Environment_Variables.Value ("HOME", "")
-        & "/.local/state/GrumpyDove";
-      Path : constant String := Dir & "/grumpydove.log";
+        & "/.local/state/Hyades";
+      Path : constant String := Dir & "/hyades.log";
    begin
       Ada.Directories.Create_Path (Dir);
       if Ada.Directories.Exists (Path) then

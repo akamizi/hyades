@@ -31,7 +31,7 @@ package body Mail_Filing is
 
    function Root return String is
      (Ada.Environment_Variables.Value ("HOME", "")
-      & "/.local/share/GrumpyDove/filing");
+      & "/.local/share/Hyades/filing");
 
    --  A mailbox's word list, named by its Maildir's path.
    function Dir_Of (Mailbox : String) return String is

@@ -1,4 +1,4 @@
-/* All that GrumpyDove asks of libetpan. Answers come as malloc'ed text, freed
+/* All that Hyades asks of libetpan. Answers come as malloc'ed text, freed
    with gd_imap_free. On failure why says so; it never carries the password. */
 #ifndef IMAP_SHIM_H
 #define IMAP_SHIM_H
@@ -18,6 +18,14 @@ void gd_imap_close(gd_imap *session);
 char *gd_imap_list(gd_imap *session, char *why, size_t cap);
 int gd_imap_select(gd_imap *session, const char *mailbox, unsigned *validity,
                    unsigned *next, char *why, size_t cap);
+/* Like gd_imap_select, and when the server has CONDSTORE also the mailbox's
+   HIGHESTMODSEQ; *modseq is 0 if the server has none. */
+int gd_imap_select_mark(gd_imap *session, const char *mailbox,
+                        unsigned *validity, unsigned *next,
+                        unsigned long long *modseq, char *why, size_t cap);
+/* One LIST-STATUS for all mailboxes: "name<TAB>validity<TAB>next<TAB>modseq"
+   lines. NULL if the server does not offer LIST-STATUS or refuses. */
+char *gd_imap_list_status(gd_imap *session, char *why, size_t cap);
 /* "uid<TAB>flags" lines for uids from first on; flags as Maildir letters. */
 int gd_imap_store(gd_imap *session, unsigned uid, int add_seen, char *why, size_t cap);
 int gd_imap_move(gd_imap *session, unsigned uid, const char *mailbox, char *why, size_t cap);
@@ -31,6 +39,14 @@ char *gd_imap_uids(gd_imap *session, unsigned limit, char *why, size_t cap);
 /* The whole message; does not set \Seen. */
 char *gd_imap_body(gd_imap *session, unsigned uid, size_t *length, char *why,
                    size_t cap);
+
+/* The whole messages of several UIDs, fetched in one UID FETCH: index i of
+   the answers is uids[i]. A UID the server sent no body for has NULL data. */
+typedef struct gd_bodies gd_bodies;
+gd_bodies *gd_imap_bodies(gd_imap *session, const unsigned *uids, size_t count,
+                          char *why, size_t cap);
+const char *gd_bodies_data(gd_bodies *bodies, size_t index, size_t *length);
+void gd_bodies_free(gd_bodies *bodies);
 void gd_imap_free(char *text);
 
 #endif

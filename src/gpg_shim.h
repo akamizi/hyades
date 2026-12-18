@@ -1,4 +1,4 @@
-/* All that GrumpyDove asks of GPGME. Passphrases are gpg-agent's business. */
+/* All that Hyades asks of GPGME. Passphrases are gpg-agent's business. */
 #ifndef GPG_SHIM_H
 #define GPG_SHIM_H
 

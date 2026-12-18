@@ -273,11 +273,11 @@ package body Mail_Boxes is
    -- Summaries --
    ---------------
 
-   Summary_Name : constant String := "/.grumpydove-summary";
+   Summary_Name : constant String := "/.hyades-summary";
    --  3: every header read to its end. A summary of 1 or 2 was written
    --  from the first 16 KB of each header, which may lack a long mailing
    --  list header's From, Date or Subject: its mailbox is read again once.
-   Summary_Head : constant String := "grumpydove-summary 3";
+   Summary_Head : constant String := "hyades-summary 3";
    Tab          : constant Character := Character'Val (9);
 
    package Summary_Maps is new Ada.Containers.Indefinite_Hashed_Maps
@@ -931,7 +931,7 @@ package body Mail_Boxes is
       Limit : constant := 256 * 1024 * 1024;
       Fd    : File_Descriptor := Open_Read (Path, Binary);
       Temp  : constant String :=
-        Maildir_Of (Path) & "/tmp/" & File_Part (Path) & ".grumpydove";
+        Maildir_Of (Path) & "/tmp/" & File_Part (Path) & ".hyades";
       Raw   : Text_Access;
       Kept  : Unbounded_String;
       Ok    : Boolean := False;
@@ -1317,7 +1317,7 @@ package body Mail_Boxes is
         & "." & Trimmed (Integer'Image
                            (GNAT.OS_Lib.Pid_To_Integer
                               (GNAT.OS_Lib.Current_Process_Id)))
-        & "." & Trimmed (Sequence'Image) & ".grumpydove";
+        & "." & Trimmed (Sequence'Image) & ".hyades";
    end Fresh_Name;
 
    --  The file appears whole or not at all: tmp/ first, then one rename.

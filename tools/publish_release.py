@@ -47,10 +47,10 @@ def call(url, token, data=None, method="GET", kind="application/json"):
 def footer(version, rpm):
     return """
 Packages, built and tried on a clean system of each:
-- Debian 13: `grumpydove_{v}_debian13_amd64.deb` (`sudo apt install ./grumpydove_{v}_debian13_amd64.deb`)
-- Ubuntu 24.04: `grumpydove_{v}_ubuntu24.04_amd64.deb`
+- Debian 13: `hyades_{v}_debian13_amd64.deb` (`sudo apt install ./hyades_{v}_debian13_amd64.deb`)
+- Ubuntu 24.04: `hyades_{v}_ubuntu24.04_amd64.deb`
 - Fedora {f}: `{r}` (`sudo dnf install ./{r}`)
-- Any other Linux on x86_64 as new as Debian 12 (2023): `grumpydove-{v}-x86_64.AppImage`, with Qt and bogofilter inside; it needs GnuPG installed (`chmod +x grumpydove-{v}-x86_64.AppImage` and run it).
+- Any other Linux on x86_64 as new as Debian 12 (2023): `hyades-{v}-x86_64.AppImage`, with Qt and bogofilter inside; it needs GnuPG installed (`chmod +x hyades-{v}-x86_64.AppImage` and run it).
 
 `SHA256SUMS` lists the files' checksums. {stage}
 """.format(v=version, r=rpm, f=rpm.split(".fc")[-1].split(".")[0],
@@ -84,7 +84,7 @@ def main():
     body = open(notes, encoding="utf-8").read().rstrip() + "\n" + footer(version, rpms[0])
 
     release = call(API + "/tags/" + urllib.parse.quote(tag), token)
-    fields = {"tag_name": tag, "name": "GrumpyDove " + version, "body": body,
+    fields = {"tag_name": tag, "name": "Hyades " + version, "body": body,
               "prerelease": "beta" in version or "rc" in version, "draft": False}
     if release is None:
         release = call(API, token, json.dumps(fields).encode(), "POST")
@@ -100,7 +100,7 @@ def main():
             print("asset %s already there" % name)
             continue
         data = open(os.path.join(directory, name), "rb").read()
-        bound = "----grumpydove" + hashlib.sha1(data).hexdigest()[:16]
+        bound = "----hyades" + hashlib.sha1(data).hexdigest()[:16]
         payload = (("--%s\r\nContent-Disposition: form-data; name=\"attachment\"; "
                     "filename=\"%s\"\r\nContent-Type: application/octet-stream"
                     "\r\n\r\n") % (bound, name)).encode() + data + \

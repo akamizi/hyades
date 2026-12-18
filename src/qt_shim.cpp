@@ -11,6 +11,9 @@
 #include <hunspell.h>
 #include <QtPrintSupport>
 #include <QtWidgets>
+#include <QChildEvent>
+#include <QProxyStyle>
+#include <QStyleOption>
 
 #include <chrono>
 #include <cstdarg>
@@ -153,7 +156,14 @@ class IconSet {
              << one(dir + "SortByAttachment.bmp");
   }
 
-  QIcon large(int i) const { return pick(large_, i); }
+  QIcon large(int i, int size = 32) const {
+    if (i < 0 || i >= large_.size()) return QIcon();
+    if (size == 32) return large_[i];
+    const QPixmap tile = large_[i].pixmap(32, 32);
+    if (tile.isNull()) return QIcon();
+    return QIcon(tile.scaled(size, size, Qt::KeepAspectRatio,
+                             Qt::SmoothTransformation));
+  }
   QIcon small(int i) const { return pick(small_, i); }
   QIcon status(int i) const { return pick(status_, i); }
   QIcon tree(int i) const { return pick(tree_, i); }
@@ -219,7 +229,7 @@ QIcon rowIcon(int column, const QString &value) {
 
 // What a dragged summary carries: which program it comes from, the selection
 // of that program's active mailbox being what moves.
-const char *const drag_format = "application/x-grumpydove-messages";
+const char *const drag_format = "application/x-hyades-messages";
 
 QByteArray dragToken() { return QByteArray::number(QCoreApplication::applicationPid()); }
 
@@ -234,7 +244,7 @@ struct DateDisplay {
 DateDisplay date_display;
 
 void loadDateDisplay() {
-  const QSettings o("GrumpyDove", "GrumpyDove");
+  const QSettings o("Hyades", "Hyades");
   date_display.local = o.value("date/local", false).toBool();
   date_display.aged = o.value("date/aged", false).toBool();
   date_display.fixed = o.value("date/fixed", "%2 %1 %4").toString();
@@ -375,9 +385,9 @@ class Speller {
 
   void ignore(const QString &word) { ignored_ << word; }
 
-  // Add: in the personal list for good, ~/.local/share/GrumpyDove/words.
+  // Add: in the personal list for good, ~/.local/share/Hyades/words.
   void add(const QString &word) {
-    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/words");
+    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/Hyades/words");
     QDir().mkpath(QFileInfo(file).path());
     if (file.open(QIODevice::Append)) file.write((word + '\n').toUtf8());
     if (ready()) Hunspell_add(handle_, encode(word).constData());
@@ -387,7 +397,7 @@ class Speller {
 
  private:
   QStringList personal() const {
-    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/words");
+    QFile file(QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/Hyades/words");
     if (!file.open(QIODevice::ReadOnly)) return {};
     return QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts);
   }
@@ -460,7 +470,7 @@ QStringList label_names;
 QList<QColor> label_colors;
 
 void loadLabels() {
-  const QSettings settings("GrumpyDove", "GrumpyDove");
+  const QSettings settings("Hyades", "Hyades");
   static const QList<QColor> base{{204, 51, 0},  {0, 102, 204}, {0, 153, 51},
                                   {153, 0, 153}, {204, 136, 0}, {0, 136, 136},
                                   {102, 102, 102}};
@@ -715,8 +725,10 @@ QString folderPath(int i) {
 // main window keeps saveGeometry() in key.
 class PlaceMemory : public QObject {
  public:
-  PlaceMemory(QWidget *window, const QString &key, bool mdi)
-      : QObject(window), window_(window), key_(key), mdi_(mdi) {
+  PlaceMemory(QWidget *window, const QString &key, bool mdi,
+              bool withMaximized = true)
+      : QObject(window), window_(window), key_(key), mdi_(mdi),
+        withMaximized_(withMaximized) {
     timer_.setSingleShot(true);
     timer_.setInterval(500);
     QObject::connect(&timer_, &QTimer::timeout, this, [this] { flush(); });
@@ -748,8 +760,13 @@ class PlaceMemory : public QObject {
  private:
   void note() {
     if (mdi_) {
-      maximized_ = window_->isMaximized();
-      if (!maximized_) geometry_ = window_->geometry();
+      if (window_->isMaximized()) {
+        if (!withMaximized_) return;
+        maximized_ = true;
+      } else {
+        maximized_ = false;
+        geometry_ = window_->geometry();
+      }
     } else {
       bytes_ = window_->saveGeometry();
     }
@@ -759,18 +776,19 @@ class PlaceMemory : public QObject {
     timer_.stop();
     if (!dirty_) return;
     dirty_ = false;
-    QSettings o("GrumpyDove", "GrumpyDove");
+    QSettings o("Hyades", "Hyades");
     if (!mdi_) {
       o.setValue(key_, bytes_);
       return;
     }
-    o.setValue(key_ + "/maximized", maximized_);
+    if (withMaximized_) o.setValue(key_ + "/maximized", maximized_);
     if (geometry_.isValid()) o.setValue(key_ + "/geometry", geometry_);
   }
 
   QWidget *window_;
   QString key_;
   bool mdi_;
+  bool withMaximized_;
   QTimer timer_;
   bool dirty_ = false, maximized_ = false;
   QRect geometry_;
@@ -781,16 +799,86 @@ QString menuLabel(QString name) { return name.replace('&', "&&"); }
 
 const char *const empty_signature = "Standard";
 
+// Eudora's windows have roomy title bars and controls clear of the corners.
+// The stock styles glue the buttons to the edges and draw them too small.
+class MdiStyle : public QProxyStyle {
+ public:
+  explicit MdiStyle(QStyle *base) : QProxyStyle(base) {}
+
+  int pixelMetric(PixelMetric metric, const QStyleOption *option,
+                  const QWidget *widget) const override {
+    switch (metric) {
+      case PM_TitleBarHeight: return bar_;
+      case PM_TitleBarButtonSize: return button_;
+      case PM_TitleBarButtonIconSize: return icon_;
+      default: return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+  }
+
+  QSize sizeFromContents(ContentsType type, const QStyleOption *option,
+                         const QSize &size, const QWidget *widget) const override {
+    if (type == CT_MdiControls)
+      return QSize(2 * margin_ + 3 * button_ + 2 * gap_, button_ + 2 * pad_);
+    return QProxyStyle::sizeFromContents(type, option, size, widget);
+  }
+
+  QRect subControlRect(ComplexControl control, const QStyleOptionComplex *option,
+                       SubControl sub, const QWidget *widget) const override {
+    const QRect rect = option->rect;
+    const int y = rect.top() + (rect.height() - button_) / 2;
+    if (control == CC_MdiControls) {
+      const auto at = [&](int index) {
+        return QRect(rect.left() + margin_ + index * (button_ + gap_), y,
+                     button_, button_);
+      };
+      if (sub == SC_MdiMinButton) return at(0);
+      if (sub == SC_MdiNormalButton) return at(1);
+      if (sub == SC_MdiCloseButton) return at(2);
+    } else if (control == CC_TitleBar) {
+      const QRect close(rect.right() - margin_ - button_ + 1, y, button_, button_);
+      const QRect max(close.left() - gap_ - button_, y, button_, button_);
+      const QRect min(max.left() - gap_ - button_, y, button_, button_);
+      const QRect sys(rect.left() + margin_, y, button_, button_);
+      const auto *tb = qstyleoption_cast<const QStyleOptionTitleBar *>(option);
+      const bool minimized = tb && (tb->titleBarState & Qt::WindowMinimized);
+      const bool maximized = tb && (tb->titleBarState & Qt::WindowMaximized);
+      switch (sub) {
+        case SC_TitleBarCloseButton: return close;
+        case SC_TitleBarMaxButton: return (minimized || maximized) ? QRect() : max;
+        case SC_TitleBarNormalButton: return (minimized || maximized) ? max : QRect();
+        case SC_TitleBarMinButton: return minimized ? QRect() : min;
+        case SC_TitleBarSysMenu: return sys;
+        case SC_TitleBarLabel: {
+          const int left = sys.right() + 8;
+          const int right = (minimized ? max : min).left() - gap_;
+          return QRect(left, rect.top(), qMax(0, right - left), rect.height());
+        }
+        default: break;
+      }
+    }
+    return QProxyStyle::subControlRect(control, option, sub, widget);
+  }
+
+ private:
+  static constexpr int bar_ = 30;
+  static constexpr int button_ = 24;
+  static constexpr int icon_ = 18;
+  static constexpr int margin_ = 6;
+  static constexpr int gap_ = 4;
+  static constexpr int pad_ = 3;
+};
+
 bool applyTheme(const QString &theme) {
-  QStyle *style = QStyleFactory::create(theme);
-  if (style == nullptr) return false;
-  QApplication::setStyle(style);
-  QApplication::setPalette(QApplication::style()->standardPalette());
+  QStyle *base = QStyleFactory::create(theme);
+  if (base == nullptr) return false;
+  const QPalette palette = base->standardPalette();
+  QApplication::setStyle(new MdiStyle(base));
+  QApplication::setPalette(palette);
   return true;
 }
 
 void saveTheme(const QString &theme) {
-  QSettings settings("GrumpyDove", "GrumpyDove");
+  QSettings settings("Hyades", "Hyades");
   settings.setValue("theme", theme);
   settings.sync();
   if (settings.status() != QSettings::NoError)
@@ -801,7 +889,7 @@ void saveTheme(const QString &theme) {
 // Style sheets (.qss) laid over the style: any file under this folder,
 // in subfolders as the Themes > Style Sheets menu shows them.
 QString sheetsDir() {
-  return QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/GrumpyDove/themes";
+  return QString::fromLocal8Bit(qgetenv("HOME")) + "/.local/share/Hyades/themes";
 }
 
 // The sheet at this path under sheetsDir(), or none for an empty one.
@@ -820,7 +908,7 @@ bool applySheet(const QString &relative) {
 }
 
 void restoreTheme() {
-  const QSettings settings("GrumpyDove", "GrumpyDove");
+  const QSettings settings("Hyades", "Hyades");
   const QString saved = settings.value("theme", "Windows").toString();
   if (!applyTheme(saved)) {
     logf("ERR theme: no style called %s, using Windows\n", qPrintable(saved));
@@ -847,7 +935,7 @@ class MailboxTree : public QTreeWidget {
   std::function<void(int, int)> moved;  // a mailbox or folder, and where to
 
  protected:
-  static constexpr const char *box_format = "application/x-grumpydove-mailbox";
+  static constexpr const char *box_format = "application/x-hyades-mailbox";
   static bool ours(const QMimeData *data) {
     return data->data(drag_format) == dragToken() ||
            data->data(box_format).startsWith(dragToken() + ":");
@@ -956,6 +1044,82 @@ extern "C" int gd_junk_poll(char *buf, int cap, int *running);
 extern "C" void gd_filing_start(const char *config, int len);
 extern "C" int gd_filing_poll(char *buf, int cap, int *running);
 
+// Eudora's minimized windows stay in a row at the bottom, in sight even
+// under a maximized window; Qt puts a maximized window over them.
+class MinimizedOnTop : public QObject {
+ public:
+  explicit MinimizedOnTop(QMdiArea &mdi) : QObject(&mdi), mdi_(mdi) {
+    mdi_.viewport()->installEventFilter(this);
+    QObject::connect(&mdi_, &QMdiArea::subWindowActivated, this,
+                     [this](QMdiSubWindow *) { raiseSoon(); });
+    for (QMdiSubWindow *sub : mdi_.subWindowList()) watch(sub);
+  }
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    switch (event->type()) {
+      case QEvent::ChildAdded:
+      case QEvent::ChildPolished:
+        if (auto *sub = qobject_cast<QMdiSubWindow *>(
+                static_cast<QChildEvent *>(event)->child()))
+          watch(sub);
+        break;
+      case QEvent::ZOrderChange:
+      case QEvent::Show:
+      case QEvent::WindowActivate:
+      case QEvent::ActivationChange:
+        if (qobject_cast<QMdiSubWindow *>(object)) raiseSoon();
+        break;
+      default:
+        break;
+    }
+    return QObject::eventFilter(object, event);
+  }
+
+ private:
+  void watch(QMdiSubWindow *sub) {
+    if (watched_.contains(sub)) return;
+    watched_.insert(sub);
+    sub->installEventFilter(this);
+    QObject::connect(sub, &QObject::destroyed, this,
+                     [this, sub] { watched_.remove(sub); });
+    QObject::connect(sub, &QMdiSubWindow::windowStateChanged, this,
+                     [this](Qt::WindowStates, Qt::WindowStates) { raiseSoon(); });
+    raiseSoon();
+  }
+
+  // Bottom to top: a minimized window is covered once a normal one is above.
+  bool covered() const {
+    bool minimized = false;
+    for (QMdiSubWindow *sub : mdi_.subWindowList(QMdiArea::StackingOrder)) {
+      if (!sub->isVisible()) continue;
+      if (sub->isMinimized()) {
+        minimized = true;
+      } else if (minimized) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void raiseSoon() {
+    if (scheduled_ || raising_) return;
+    scheduled_ = true;
+    QTimer::singleShot(0, this, [this] {
+      scheduled_ = false;
+      if (!covered()) return;
+      raising_ = true;
+      for (QMdiSubWindow *sub : mdi_.subWindowList())
+        if (sub->isVisible() && sub->isMinimized()) sub->raise();
+      raising_ = false;
+    });
+  }
+
+  QMdiArea &mdi_;
+  QSet<QMdiSubWindow *> watched_;
+  bool scheduled_ = false, raising_ = false;
+};
+
 class Interface {
  public:
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
@@ -967,12 +1131,13 @@ class Interface {
       const qint64 ms = started.restart();
       if (ms >= 50) logf("start: %s took %lld ms", what, ms);
     };
-    window_.setWindowTitle("GrumpyDove");
+    window_.setWindowTitle("Hyades");
     window_.resize(1100, 720);
     window_.restoreGeometry(
-        QSettings("GrumpyDove", "GrumpyDove").value("main/geometry").toByteArray());
+        QSettings("Hyades", "Hyades").value("main/geometry").toByteArray());
     window_.setCentralWidget(&mdi_);
     mdi_.setBackground(QColor(128, 128, 128));
+    new MinimizedOnTop(mdi_);
     QObject::connect(&mdi_, &QMdiArea::subWindowActivated, &window_,
                      [this](QMdiSubWindow *active) {
                        logf("active window: %s",
@@ -1018,7 +1183,7 @@ class Interface {
     window_.installEventFilter(close_guard_);
     // The tool windows as they were left, before the mailboxes open over them;
     // those whose rows are read on opening are opened, not just shown.
-    wazoo_.restore(QSettings("GrumpyDove", "GrumpyDove"));
+    wazoo_.restore(QSettings("Hyades", "Hyades"));
     step("tool windows' places");
     // Right-click on a tool's tab: its Wazoo menu; elsewhere, Qt's own.
     window_.setContextMenuPolicy(Qt::CustomContextMenu);
@@ -1048,7 +1213,7 @@ class Interface {
     });
     auto_check_->start(60 * 1000);
     window_.statusBar()->showMessage("For Help, press F1");
-    if (QSettings("GrumpyDove", "GrumpyDove").value("help/tips", true).toBool() &&
+    if (QSettings("Hyades", "Hyades").value("help/tips", true).toBool() &&
         QGuiApplication::platformName() != "offscreen")
       QTimer::singleShot(800, &window_, [this] { tipOfTheDay(); });
     window_.show();
@@ -2197,7 +2362,7 @@ class Interface {
     if (!gd_junk_available()) active->setToolTip("bogofilter is not installed");
     QObject::connect(active, &QAction::toggled, &window_, [this](bool on) {
       filing_on_ = on;
-      QSettings("GrumpyDove", "GrumpyDove").setValue("filing/on", on);
+      QSettings("Hyades", "Hyades").setValue("filing/on", on);
       logf("filters by similarity: %s", on ? "on" : "off");
       say(on ? "Filters on: new mail goes where messages like it are"
              : "Filters off: new mail stays in In");
@@ -2255,7 +2420,7 @@ class Interface {
     QObject::connect(sheets, &QMenu::aboutToShow, &window_, [sheets] {
       sheets->clear();
       const QString chosen =
-          QSettings("GrumpyDove", "GrumpyDove").value("stylesheet").toString();
+          QSettings("Hyades", "Hyades").value("stylesheet").toString();
       auto *group = new QActionGroup(sheets);
       const auto choice = [&](QMenu *in, const QString &label, const QString &relative) {
         QAction *action = in->addAction(menuLabel(label));
@@ -2265,7 +2430,7 @@ class Interface {
         QObject::connect(action, &QAction::triggered, sheets, [relative] {
           QTimer::singleShot(0, qApp, [relative] {
             if (!applySheet(relative)) return;
-            QSettings("GrumpyDove", "GrumpyDove").setValue("stylesheet", relative);
+            QSettings("Hyades", "Hyades").setValue("stylesheet", relative);
           });
         });
       };
@@ -2313,14 +2478,16 @@ class Interface {
     add(help, "&Commands", Qt::Key_F1, [this] { showCommands(); });
     add(help, "&Tip of the Day", {}, [this] { tipOfTheDay(); });
     add(help, "&Report a Bug", {}, [this] {
-      followLink("https://git.keinpfusch.net/loweel/grumpydove/issues/new");
+      followLink("https://github.com/akamizi/hyades/issues/new");
     });
     add(help, "&Insert System Configuration", {}, [this] { insertSystemConfiguration(); });
-    add(help, "&About GrumpyDove", {}, [this] {
-      QMessageBox::about(&window_, "About GrumpyDove",
-                         "GrumpyDove " GD_VERSION "\n\nA mail client in the manner of Eudora "
+    add(help, "&About Hyades", {}, [this] {
+      QMessageBox::about(&window_, "About Hyades",
+                         "Hyades " HY_VERSION "\n\nA mail client in the manner of Eudora "
                          "Pro for Windows, written in Ada and Qt.\n\n"
-                         "Author: Uriel Fanelli uriel@keinpfusch.net\n"
+                         "Original program: GrumpyDove, by Uriel Fanelli "
+                         "uriel@keinpfusch.net\n"
+                         "Thanks to Uriel Fanelli for GrumpyDove.\n"
                          "https://git.keinpfusch.net/loweel/grumpydove.git");
     });
   }
@@ -2329,7 +2496,11 @@ class Interface {
     QToolBar *bar = window_.addToolBar("Main");
     main_bar_ = bar;
     bar->setMovable(false);
-    bar->setIconSize(QSize(32, 32));
+    bar->setIconSize(QSize(36, 36));
+    bar->setStyleSheet(
+        "QToolBar { spacing: 4px; padding: 2px; }"
+        "QToolButton { padding: 3px; }"
+        "QToolBar::separator { width: 10px; margin: 4px 2px; }");
     struct Tool {
       int index;  // -1 is a separator
       const char *tip;
@@ -2368,7 +2539,7 @@ class Interface {
         bar->addSeparator();
         continue;
       }
-      QAction *action = bar->addAction(icons->large(tool.index), tool.tip);
+      QAction *action = bar->addAction(icons->large(tool.index, 36), tool.tip);
       tool_actions_ << qMakePair(action, tool.index);
       auto run = tool.run;
       const QString tip = tool.tip;
@@ -2412,7 +2583,7 @@ class Interface {
     if (!offline_ || now < grace_) return true;
     if (!ask) return false;
     if (QMessageBox::question(&window_, "Working Offline",
-                              "GrumpyDove is working offline.\nConnect for " +
+                              "Hyades is working offline.\nConnect for " +
                                   what + "?") != QMessageBox::Yes) {
       say("Offline: " + what + " not done");
       return false;
@@ -2425,7 +2596,7 @@ class Interface {
   void setOffline(bool on) {
     offline_ = on;
     grace_ = 0;
-    QSettings("GrumpyDove", "GrumpyDove").setValue("offline", on);
+    QSettings("Hyades", "Hyades").setValue("offline", on);
     offline_label_->setVisible(on);
     if (offline_action_) offline_action_->setChecked(on);
     logf("work offline: %d", int(on));
@@ -2435,7 +2606,7 @@ class Interface {
   // ------- Options, as Eudora 7's manual, pp. 289-340 -------
 
   void loadOptions() {
-    const QSettings o("GrumpyDove", "GrumpyDove");
+    const QSettings o("Hyades", "Hyades");
     offline_ = o.value("offline", false).toBool();
     immediate_ = o.value("immediate", false).toBool();
     send_on_check_ = o.value("sendoncheck", false).toBool();
@@ -2503,7 +2674,7 @@ class Interface {
     junk_book_ = o.value("junk/book", true).toBool();
     junk_add_ = o.value("junk/add", false).toBool();
     uuencode_ = o.value("attach/uuencode", false).toBool();
-    attach_dir_ = o.value("attach/dir", QDir::homePath() + "/Downloads/GrumpyDove").toString();
+    attach_dir_ = o.value("attach/dir", QDir::homePath() + "/Downloads/Hyades").toString();
     text_in_body_ = o.value("attach/textbody", false).toBool();
     delete_saved_ = o.value("attach/deletesaved", false).toBool();
     complete_history_ = o.value("complete/history", true).toBool();
@@ -2537,10 +2708,10 @@ class Interface {
   void applyDisplay() {
     if (main_bar_) {
       main_bar_->setVisible(show_toolbar_);
-      const int size = large_buttons_ ? 32 : 16;
+      const int size = large_buttons_ ? 36 : 16;
       main_bar_->setIconSize(QSize(size, size));
       for (const auto &tool : tool_actions_)
-        tool.first->setIcon(large_buttons_ ? icons->large(tool.second)
+        tool.first->setIcon(large_buttons_ ? icons->large(tool.second, size)
                                            : icons->small(tool.second));
     }
     window_.statusBar()->setVisible(show_status_);
@@ -3019,7 +3190,7 @@ class Interface {
     if (!sameAccount(a, before) && !(a.from == before.from && !have && mail.isEmpty()))
       stored = storeAccount(have ? 0 : -1, a);
 
-    QSettings o("GrumpyDove", "GrumpyDove");
+    QSettings o("Hyades", "Hyades");
     const auto keep = [&o](const char *key, QCheckBox *box, bool &member) {
       member = box->isChecked();
       o.setValue(key, member);
@@ -3440,6 +3611,66 @@ class Interface {
     say(QString("Marked %1 messages as read").arg(marked));
   }
 
+  // Mailboxes' context menu: every message under the folder goes to Trash,
+  // as Delete sends the chosen ones, so Undelete can bring them back.
+  void deleteAllMessages(int folder) {
+    const int trash = folderNamed("Trash");
+    if (trash < 0) {
+      logf("ERR delete all: there is no Trash mailbox");
+      notBuilt("Delete without a Trash mailbox");
+      return;
+    }
+    struct BoxWork {
+      int box;
+      QVector<int> ids;
+    };
+    QVector<BoxWork> work;
+    int total = 0, unread = 0, queued = 0;
+    for (int box : boxesUnder(folder)) {
+      if (box == trash) continue;  // Empty Trash is its own command
+      long total_k = 0;
+      const int rows = cb_.open(box, &total_k);
+      if (rows <= 0) continue;
+      BoxWork here{box, {}};
+      for (int row = 0; row < rows; ++row) {
+        here.ids << cb_.id_of(box, row);
+        char buf[64];
+        const int n = cb_.cell(box, row, Status, buf, sizeof buf);
+        const QString status = QString::fromUtf8(buf, qMax(0, n));
+        if (status == QString::fromUtf8("\u2022")) ++unread;
+        if (status == "Q") ++queued;
+      }
+      total += here.ids.size();
+      if (!here.ids.isEmpty()) work << here;
+    }
+    if (total == 0) {
+      say(folders[folder].name + " has no messages");
+      return;
+    }
+    const QString what =
+        work.size() == 1 ? folders[work.first().box].name : folders[folder].name;
+    QString text = QString("Delete all %1 messages in %2?").arg(total).arg(what);
+    text += "\n\nThey go to Trash, where Undelete can bring them back.";
+    if (warn_unread_ && unread > 0)
+      text += QString("\n%1 of them are unread.").arg(unread);
+    if (warn_queued_ && queued > 0)
+      text += QString("\n%1 of them are queued to be sent.").arg(queued);
+    QMessageBox ask(QMessageBox::Question, "Delete All Messages", text,
+                    QMessageBox::Yes | QMessageBox::No, &window_);
+    ask.setDefaultButton(QMessageBox::No);
+    if (ask.exec() != QMessageBox::Yes) return;
+    for (const BoxWork &each : work) noteOriginsFor(each.box, each.ids);
+    int moved = 0;
+    for (const BoxWork &each : work)
+      for (int id : each.ids) moved += cb_.move(each.box, id, trash);
+    for (const BoxWork &each : work) refresh(each.box);
+    refresh(trash);
+    countStat("deleted", moved);
+    say(QString("Moved %1 messages to Trash").arg(moved));
+    logf("delete all: %d of %d from %s to Trash", moved, total,
+         qPrintable(folders[folder].name));
+  }
+
   void mailboxMenu(const QPoint &at) {
     QTreeWidgetItem *item = mail_tree_->itemAt(at);
     const int folder = item ? item->data(0, Qt::UserRole).toInt() : 0;  // Local
@@ -3475,13 +3706,19 @@ class Interface {
         show_off->setChecked(show_unsubscribed_);
       }
     }
-    QAction *all_read = nullptr;
+    QAction *all_read = nullptr, *delete_all = nullptr;
     if (item) {
       int unread = 0;
-      for (int box : boxesUnder(folder)) unread += cb_.unread(box);
+      bool has_mail = false;
+      for (int box : boxesUnder(folder)) {
+        unread += cb_.unread(box);
+        if (box != folderNamed("Trash")) has_mail = true;
+      }
       if (!menu.isEmpty()) menu.addSeparator();
       all_read = menu.addAction("Mark All as Read");
       all_read->setEnabled(unread > 0);
+      delete_all = menu.addAction("Delete All Messages");
+      delete_all->setEnabled(has_mail);
     }
     if (menu.isEmpty()) return;
     if (folder == folderNamed("Trash")) {
@@ -3492,9 +3729,11 @@ class Interface {
     if (!chosen) return;
     if (chosen == all_read) {
       markAllRead(folder);
+    } else if (chosen == delete_all) {
+      deleteAllMessages(folder);
     } else if (chosen == show_off) {
       show_unsubscribed_ = !show_unsubscribed_;
-      QSettings("GrumpyDove", "GrumpyDove").setValue("box/unsubscribed", show_unsubscribed_);
+      QSettings("Hyades", "Hyades").setValue("box/unsubscribed", show_unsubscribed_);
       fillTree();
     } else if (chosen == sub) {
       serverOp(folder, off ? "SUBSCRIBE" : "UNSUBSCRIBE", "");
@@ -3659,7 +3898,7 @@ class Interface {
     if (QFile::exists(from + ".html")) QFile::rename(from + ".html", signaturePath(to) + ".html");
     if (default_sig_ == name) {
       default_sig_ = to;
-      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/signature", to);
+      QSettings("Hyades", "Hyades").setValue("compose/signature", to);
     }
     for (Composer &c : composers_)
       if (c.signature->currentText() == name) {
@@ -3678,7 +3917,7 @@ class Interface {
     QFile::remove(signaturePath(name) + ".html");
     if (default_sig_ == name) {
       default_sig_ = "Standard";
-      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/signature", default_sig_);
+      QSettings("Hyades", "Hyades").setValue("compose/signature", default_sig_);
     }
     refreshSignatures();
   }
@@ -3688,7 +3927,7 @@ class Interface {
   void buildTools() {
     wazoo_.sub_created = [this](const QString &name, QMdiSubWindow *sub) {
       const QString memory = "wazoo/" + name;
-      const QSettings o("GrumpyDove", "GrumpyDove");
+      const QSettings o("Hyades", "Hyades");
       const QRect area = mdi_.viewport()->rect();
       if (o.value(memory + "/geometry").toRect().isValid()) {
         placeSub(sub, memory);
@@ -3729,7 +3968,7 @@ class Interface {
 
   // Where the MDI window kept under memory was, inside the area as it is now.
   void placeSub(QMdiSubWindow *sub, const QString &memory) {
-    const QSettings o("GrumpyDove", "GrumpyDove");
+    const QSettings o("Hyades", "Hyades");
     QRect place = o.value(memory + "/geometry").toRect();
     // Inside the area as it is now: the main window may have shrunk.
     const QRect area = mdi_.viewport()->rect();
@@ -3743,7 +3982,7 @@ class Interface {
 
   // The arrangement of the tool windows, for the next start.
   void keepTools() {
-    QSettings settings("GrumpyDove", "GrumpyDove");
+    QSettings settings("Hyades", "Hyades");
     wazoo_.save(settings);
     settings.sync();
     if (settings.status() != QSettings::NoError)
@@ -4271,15 +4510,22 @@ class Interface {
     return QFileInfo(QString::fromUtf8(where, n)).fileName().section(":2,", 0, 0);
   }
 
-  void noteOrigins(int folder) {
-    if (!view_ || folder < 0) return;
+  void noteOriginsFor(int folder, const QVector<int> &ids) {
+    if (folder < 0 || ids.isEmpty()) return;
     QSettings origins(originsPath(), QSettings::IniFormat);
     const QString from = folderPath(folder);
-    for (int row : selectedRows()) {
-      const QString base = baseName(folder, view_->model->id(row));
+    for (int id : ids) {
+      const QString base = baseName(folder, id);
       if (!base.isEmpty())
         origins.setValue("from/" + QString::fromLatin1(QUrl::toPercentEncoding(base)), from);
     }
+  }
+
+  void noteOrigins(int folder) {
+    if (!view_ || folder < 0) return;
+    QVector<int> ids;
+    for (int row : selectedRows()) ids << view_->model->id(row);
+    noteOriginsFor(folder, ids);
   }
 
   // Message > Undelete: the messages chosen in Trash go back where they were
@@ -4351,8 +4597,8 @@ class Interface {
   // Eudora's files had; what it may keep is files left half-written in tmp/
   // by a program that died, gone after 36 hours as the Maildir rules say.
   void compactMailboxes() {
-    const QString root = qEnvironmentVariableIsSet("GRUMPYDOVE_MAIL")
-                             ? qEnvironmentVariable("GRUMPYDOVE_MAIL")
+    const QString root = qEnvironmentVariableIsSet("HYADES_MAIL")
+                             ? qEnvironmentVariable("HYADES_MAIL")
                              : QDir::homePath() + "/Mail";
     const QDateTime old = QDateTime::currentDateTime().addSecs(-36 * 3600);
     int removed = 0;
@@ -4445,7 +4691,7 @@ class Interface {
 
   QString bookPath() const {
     return QString::fromLocal8Bit(qgetenv("HOME")) +
-           "/.local/share/GrumpyDove/addressbook";
+           "/.local/share/Hyades/addressbook";
   }
 
   void loadBook() {
@@ -5337,7 +5583,7 @@ class Interface {
 
   QString keyBackupPath() const {
     return QString::fromLocal8Bit(qgetenv("HOME")) +
-           "/.local/state/GrumpyDove/removed-keys.asc";
+           "/.local/state/Hyades/removed-keys.asc";
   }
 
   // Public keys go to the backup first: no copy, no removal.
@@ -6633,7 +6879,7 @@ class Interface {
   // Local mail: the system's mailbox for this user, /var/mail/<user> unless
   // Options say otherwise ("local/spool"), taken into Local's In.
   QString localSpool() const {
-    const QString set = QSettings("GrumpyDove", "GrumpyDove").value("local/spool").toString();
+    const QString set = QSettings("Hyades", "Hyades").value("local/spool").toString();
     if (!set.isEmpty()) return set;
     const struct passwd *pw = getpwuid(getuid());
     return pw ? QString("/var/mail/") + QString::fromLocal8Bit(pw->pw_name) : QString();
@@ -6804,7 +7050,7 @@ class Interface {
         count == 1 ? QString("New mail") : QString("%1 new messages").arg(count);
     const QString body =
         count == 1 ? (who + "\n" + about).toHtmlEscaped() : QString();
-    call << QString("GrumpyDove") << notice_id_ << QString("grumpydove") << summary
+    call << QString("Hyades") << notice_id_ << QString("hyades") << summary
          << body << QStringList() << QVariantMap() << qint32(-1);
     auto *watch = new QDBusPendingCallWatcher(
         QDBusConnection::sessionBus().asyncCall(call), &window_);
@@ -6964,7 +7210,7 @@ class Interface {
     wazoo_.show("tasks");
     // Eudora's height for it, the first time, unless a saved layout says.
     if (first && wazoo_.mode("tasks") == wazoo::Mode::Docked &&
-        !QSettings("GrumpyDove", "GrumpyDove").contains("wazoo/layout"))
+        !QSettings("Hyades", "Hyades").contains("wazoo/layout"))
       window_.resizeDocks({wazoo_.dock("tasks")}, {80}, Qt::Vertical);
     tasks_sized_ = true;
     tasks_table_->setFocus();
@@ -7267,7 +7513,7 @@ class Interface {
         QInputDialog::getText(&window_, "Save Search", "Name:", QLineEdit::Normal, {}, &ok)
             .trimmed();
     if (!ok || name.isEmpty()) return;
-    QSettings o("GrumpyDove", "GrumpyDove");
+    QSettings o("Hyades", "Hyades");
     const QString p = "find/saved/" + QString::fromLatin1(QUrl::toPercentEncoding(name)) + "/";
     const int place = find_scope_->currentData().toInt();
     o.setValue(p + "name", name);
@@ -7284,7 +7530,7 @@ class Interface {
 
   void fillSavedSearches(QMenu *menu) {
     menu->clear();
-    QSettings o("GrumpyDove", "GrumpyDove");
+    QSettings o("Hyades", "Hyades");
     o.beginGroup("find/saved");
     const QStringList keys = o.childGroups();
     QList<QPair<QString, QString>> names;
@@ -7304,14 +7550,14 @@ class Interface {
       const QString key = entry.second, name = entry.first;
       QObject::connect(remove->addAction(menuLabel(name)), &QAction::triggered, &window_,
                        [this, key, name] {
-        QSettings("GrumpyDove", "GrumpyDove").remove("find/saved/" + key);
+        QSettings("Hyades", "Hyades").remove("find/saved/" + key);
         say("Saved search deleted: " + name);
       });
     }
   }
 
   void runSavedSearch(const QString &key) {
-    const QSettings o("GrumpyDove", "GrumpyDove");
+    const QSettings o("Hyades", "Hyades");
     const QString p = "find/saved/" + key + "/";
     openFind();
     const auto pick = [](QComboBox *box, int index) {
@@ -7544,14 +7790,14 @@ class Interface {
     for (QMdiSubWindow *sub : mdi_.subWindowList(QMdiArea::StackingOrder))
       for (const auto &entry : views_)
         if (entry.second.sub == sub) open << folderPath(entry.first);
-    QSettings("GrumpyDove", "GrumpyDove").setValue("box/open", open);
+    QSettings("Hyades", "Hyades").setValue("box/open", open);
   }
 
   // At start, the mailboxes open at the last exit, each where it was, the
   // one on top last; a mailbox gone since is skipped.
   void reopen() {
     const QStringList open =
-        QSettings("GrumpyDove", "GrumpyDove").value("box/open").toStringList();
+        QSettings("Hyades", "Hyades").value("box/open").toStringList();
     for (const QString &path : open)
       for (int i : shown)
         if (folderPath(i) == path) {
@@ -7585,7 +7831,7 @@ class Interface {
     }
   }
 
-  // Eudora's Link History: the addresses opened from GrumpyDove, newest
+  // Eudora's Link History: the addresses opened from Hyades, newest
   // first, kept in link-history.tsv (time, address), at most 500.
   struct Link {
     QDateTime when;
@@ -7765,7 +8011,7 @@ class Interface {
     // Subject stretches to the edge: it has no width of its own.
     const int widths[Columns] = {22, 22, 22, 56, 180, qMax(175, date_width), 52, 0, 40};
     {
-      const QSettings o("GrumpyDove", "GrumpyDove");
+      const QSettings o("Hyades", "Hyades");
       for (int column = 0; column < Columns; ++column)
         if (column != Subject)
           header->resizeSection(
@@ -7780,7 +8026,7 @@ class Interface {
                        if (column == Subject || size <= 0 || !header->isVisible() ||
                            !(QGuiApplication::mouseButtons() & Qt::LeftButton))
                          return;
-                       QSettings("GrumpyDove", "GrumpyDove")
+                       QSettings("Hyades", "Hyades")
                            .setValue(QString("box/width%1").arg(column), size);
                      });
     header->setSortIndicator(Date, Qt::AscendingOrder);
@@ -7877,7 +8123,7 @@ class Interface {
     });
     applyMailbox(view);
     view_ = &view;
-    if (QSettings("GrumpyDove", "GrumpyDove").value(memory + "/maximized").toBool())
+    if (QSettings("Hyades", "Hyades").value(memory + "/maximized").toBool())
       sub->showMaximized();
     else
       sub->show();
@@ -7909,14 +8155,29 @@ class Interface {
     return QFontDatabase::systemFont(QFontDatabase::FixedFont);
   }
 
-  QMdiSubWindow *child(QWidget *page, const QString &title, QWidget *focus) {
+  QMdiSubWindow *child(QWidget *page, const QString &title, QWidget *focus,
+                       const QString &memory = QString()) {
     QMdiSubWindow *sub = mdi_.addSubWindow(page);
     sub->setAttribute(Qt::WA_DeleteOnClose);
     sub->setWindowTitle(title);
-    sub->resize(640, 420);
-    // A cascade from the corner, rather than Qt's placing past the visible area.
-    const int step = int(mdi_.subWindowList().size()) % 10;
-    sub->move(24 + 24 * step, 24 + 24 * step);
+    if (!memory.isEmpty()) {
+      QSize size = windowSize();
+      const QRect area = mdi_.viewport()->rect();
+      if (area.isValid()) {
+        size = size.boundedTo(area.size());
+        sub->resize(size);
+        sub->move(area.topLeft() + QPoint(qMax(0, (area.width() - size.width()) / 2),
+                                          qMax(0, (area.height() - size.height()) / 2)));
+      } else {
+        sub->resize(size);
+      }
+      placeSub(sub, memory);
+    } else {
+      sub->resize(640, 420);
+      // A cascade from the corner, rather than Qt's placing past the visible area.
+      const int step = int(mdi_.subWindowList().size()) % 10;
+      sub->move(24 + 24 * step, 24 + 24 * step);
+    }
     sub->show();
     focus->setFocus();
     return sub;
@@ -8000,14 +8261,10 @@ class Interface {
       outer->addWidget(text);
     }
 
-    QMdiSubWindow *sub = child(page, who + ", " + subject, text);
-    QSize size = windowSize();
-    if (zoom_) {
-      const QFontMetrics metrics(sheetFont());
-      const int lines = int(content.count('\n')) + 4;
-      size.setHeight(qMin(metrics.lineSpacing() * lines + 70, mdi_.height() - 30));
-    }
-    sub->resize(size);
+    const QString memory = "message/window";
+    QMdiSubWindow *sub = child(page, who + ", " + subject, text, memory);
+    if (zoom_) sub->showMaximized();
+    new PlaceMemory(sub, memory, true, false);
     messages_[sub] = OpenMessage{folder, id, text, bar, html_view};
     watchSignature(folder, id, content);
     QObject::connect(sub, &QObject::destroyed, &window_,
@@ -8137,7 +8394,7 @@ class Interface {
   QString fromLine() const {
     if (!as_from_.isEmpty()) return as_from_;
     if (account_ready_ && !accounts_.isEmpty()) return accounts_[0].from;
-    return QSettings("GrumpyDove", "GrumpyDove").value("from").toString();
+    return QSettings("Hyades", "Hyades").value("from").toString();
   }
 
   QString selfAddress() const {
@@ -8283,7 +8540,7 @@ class Interface {
 
   QString dataPath(const QString &name) const {
     return QString::fromLocal8Bit(qgetenv("HOME")) +
-           "/.local/share/GrumpyDove/" + name;
+           "/.local/share/Hyades/" + name;
   }
 
   QString fileText(const QString &path) const {
@@ -8853,7 +9110,7 @@ class Interface {
 
   // Where opened attachments are written, emptied at every start.
   static QString openedPath() {
-    return QString::fromLocal8Bit(qgetenv("HOME")) + "/.cache/GrumpyDove/attachments";
+    return QString::fromLocal8Bit(qgetenv("HOME")) + "/.cache/Hyades/attachments";
   }
 
   // A program or a script, by its name or by its first bytes: these are
@@ -9504,14 +9761,14 @@ class Interface {
         "Message > Undelete puts the messages chosen in Trash back where they came from.",
         "Right-click a signature or a stationery for New, Rename and Delete.",
         "Task Errors keeps what went wrong in the background until you delete it.",
-        "Work Offline (File menu) keeps GrumpyDove off the network until you say.",
+        "Work Offline (File menu) keeps Hyades off the network until you say.",
         "Shift with Send swaps Send Immediately and Queue For Delivery for that message.",
     };
     return all;
   }
 
   void tipOfTheDay() {
-    QSettings o("GrumpyDove", "GrumpyDove");
+    QSettings o("Hyades", "Hyades");
     int next = o.value("help/tip", 0).toInt();
     QDialog dialog(&window_);
     dialog.setWindowTitle("Tip of the Day");
@@ -9547,8 +9804,8 @@ class Interface {
       return;
     }
     const QString text =
-        QString("GrumpyDove %1, Qt %2, %3 (%4 %5), %6\n")
-            .arg(GD_VERSION, qVersion(), QSysInfo::prettyProductName(), QSysInfo::kernelType(),
+        QString("Hyades %1, Qt %2, %3 (%4 %5), %6\n")
+            .arg(HY_VERSION, qVersion(), QSysInfo::prettyProductName(), QSysInfo::kernelType(),
                  QSysInfo::kernelVersion(), QGuiApplication::platformName());
     QTextCursor cursor = c->text->textCursor();
     if (c->text->inHeader(cursor)) cursor.movePosition(QTextCursor::End);
@@ -9830,7 +10087,7 @@ class Interface {
     QFile::rename(dataPath("stationery-html/" + name), dataPath("stationery-html/" + to));
     if (default_stationery_ == name) {
       default_stationery_ = to;
-      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/stationery", to);
+      QSettings("Hyades", "Hyades").setValue("compose/stationery", to);
     }
     for (Composer &c : composers_)
       if (c.stationery == name) c.stationery = to;
@@ -9845,7 +10102,7 @@ class Interface {
     QFile::remove(dataPath("stationery-html/" + name));
     if (default_stationery_ == name) {
       default_stationery_.clear();
-      QSettings("GrumpyDove", "GrumpyDove").setValue("compose/stationery", QString());
+      QSettings("Hyades", "Hyades").setValue("compose/stationery", QString());
     }
     refreshStationery();
   }
@@ -10156,7 +10413,7 @@ long long since_start_ms() {
 // One client at a time: two would share the mailboxes and the server queue.
 // The lock goes with the process, so a crash leaves none behind.
 extern "C" int gd_single_instance(void) {
-  const QByteArray path = qgetenv("HOME") + "/.local/state/GrumpyDove/lock";
+  const QByteArray path = qgetenv("HOME") + "/.local/state/Hyades/lock";
   const int fd = ::open(path.constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
   if (fd < 0) return 1;  // no lock file to be had: better open than refuse
   if (::flock(fd, LOCK_EX | LOCK_NB) == 0) return 1;  // fd stays open for life
@@ -10166,10 +10423,10 @@ extern "C" int gd_single_instance(void) {
 
 extern "C" void gd_already_open(void) {
   static int argc = 1;
-  static char name[] = "grumpydove";
+  static char name[] = "hyades";
   static char *argv[] = {name, nullptr};
   QApplication application(argc, argv);
-  QMessageBox::information(nullptr, "GrumpyDove", "GrumpyDove is already open.");
+  QMessageBox::information(nullptr, "Hyades", "Hyades is already open.");
 }
 
 extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
@@ -10200,18 +10457,18 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
   try {
     qInstallMessageHandler(qtMessage);
     static int argc = 1;
-    static char name[] = "grumpydove";
+    static char name[] = "hyades";
     static char *argv[] = {name, nullptr};
     const QByteArray traces = qgetenv("HOME") +
-                              "/.local/state/GrumpyDove/exceptions.log";
+                              "/.local/state/Hyades/exceptions.log";
     const int traces_fd = ::open(traces.constData(),
                                  O_CREAT | O_WRONLY | O_APPEND, 0600);
     if (traces_fd >= 0) ::dup2(traces_fd, 2);
     Application application(argc, argv);
     // GNOME finds the dock's icon through the .desktop file of this name.
-    QGuiApplication::setDesktopFileName("grumpydove");
+    QGuiApplication::setDesktopFileName("hyades");
     QApplication::setWindowIcon(QIcon(QCoreApplication::applicationDirPath() +
-                                      "/../icons/grumpydove.png"));
+                                      "/../icons/hyades.png"));
     restoreTheme();
 
     const IconSet icon_set;

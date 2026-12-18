@@ -72,7 +72,7 @@ steps:
       - cp -a /drone/src /tmp/b && cd /tmp/b
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make deb JOBS=4
-      - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_debian13_amd64.deb
+      - cp bin/hyades_*_amd64.deb /drone/src/dist/hyades_$${V}_debian13_amd64.deb
 
   - name: ubuntu24.04
     image: ubuntu:24.04
@@ -83,7 +83,7 @@ steps:
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make deb JOBS=4
-      - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_ubuntu24.04_amd64.deb
+      - cp bin/hyades_*_amd64.deb /drone/src/dist/hyades_$${V}_ubuntu24.04_amd64.deb
 
   - name: fedora
     image: fedora:latest
@@ -92,7 +92,7 @@ steps:
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - dnf install -y -q make >/dev/null
       - make rpm JOBS=4
-      - cp bin/grumpydove-*.x86_64.rpm /drone/src/dist/grumpydove-$V-1.fc$(rpm -E %fedora).x86_64.rpm
+      - cp bin/hyades-*.x86_64.rpm /drone/src/dist/hyades-$V-1.fc$(rpm -E %fedora).x86_64.rpm
 
   # The AppImage, on the oldest Debian it is for: it runs where the C
   # library is as new as this one's, or newer.
@@ -104,7 +104,7 @@ steps:
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
       - apt-get update -qq && apt-get install -y -qq make >/dev/null
       - make appimage JOBS=4
-      - cp bin/grumpydove-*-x86_64.AppImage /drone/src/dist/
+      - cp bin/hyades-*-x86_64.AppImage /drone/src/dist/
 
   # Each package installed on a clean system: no library missing, and the
   # program starts and keeps running.
@@ -113,7 +113,7 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
+      - apt-get update -qq && apt-get install -y -qq ./dist/hyades_*_debian13_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-ubuntu24.04
@@ -121,13 +121,13 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
+      - apt-get update -qq && apt-get install -y -qq ./dist/hyades_*_ubuntu24.04_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-fedora
     image: fedora:latest
     commands:
-      - dnf install -y -q ./dist/grumpydove-*.x86_64.rpm >/dev/null
+      - dnf install -y -q ./dist/hyades-*.x86_64.rpm >/dev/null
       - sh tools/try_installed.sh
 
   # The AppImage on clean systems given only what any desktop has: OpenGL,
@@ -138,19 +138,19 @@ steps:
       DEBIAN_FRONTEND: noninteractive
     commands:
       - apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
-      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
+      - sh tools/try_appimage.sh dist/hyades-*-x86_64.AppImage
 
   - name: try-appimage-fedora
     image: fedora:latest
     commands:
       - dnf install -y -q mesa-libEGL libglvnd-opengl libglvnd-glx fontconfig freetype harfbuzz libSM libICE libwayland-client libX11 libX11-xcb libxcb gnupg2 >/dev/null
-      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
+      - sh tools/try_appimage.sh dist/hyades-*-x86_64.AppImage
 
   - name: try-appimage-arch
     image: archlinux:latest
     commands:
       - pacman -Sy --noconfirm --needed libglvnd fontconfig freetype2 harfbuzz libsm libice wayland libx11 libxcb gnupg >/dev/null
-      - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
+      - sh tools/try_appimage.sh dist/hyades-*-x86_64.AppImage
 
   - name: publish
     image: python:3.12-alpine

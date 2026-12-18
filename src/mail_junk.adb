@@ -28,7 +28,7 @@ package body Mail_Junk is
 
    function Word_Dir return String is
      (Ada.Environment_Variables.Value ("HOME", "")
-      & "/.local/share/GrumpyDove/bogofilter");
+      & "/.local/share/Hyades/bogofilter");
 
    Program : constant GNAT.OS_Lib.String_Access := Locate_Exec_On_Path ("bogofilter");
 

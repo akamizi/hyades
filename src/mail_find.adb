@@ -19,7 +19,7 @@ package body Mail_Find is
    LF  : constant Character := Character'Val (10);
    Tab : constant Character := Character'Val (9);
 
-   Index_Name  : constant String := "/.grumpydove-text";
+   Index_Name  : constant String := "/.hyades-text";
    Max_Raw     : constant := 32 * 1024 * 1024;
    Max_Text    : constant := 1024 * 1024;
    Max_Hits    : constant := 10_000;

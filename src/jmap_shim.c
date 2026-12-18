@@ -94,7 +94,7 @@ static long http(gd_jmap *s, const char *user, const char *secret,
   char line[600];
   long status = 0;
   CURLcode code;
-  const char *ca = getenv("GRUMPYDOVE_CA_FILE");
+  const char *ca = getenv("HYADES_CA_FILE");
 
   (void)s;
   got->data = NULL;

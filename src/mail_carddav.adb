@@ -104,7 +104,7 @@ package body Mail_Carddav is
 
    function Books_Root return String is
      (Ada.Environment_Variables.Value ("HOME", "")
-      & "/.local/share/GrumpyDove/books");
+      & "/.local/share/Hyades/books");
 
    --  Letters, digits and ._- as they are, the rest as %XX: any resource and
    --  etag become one file name.

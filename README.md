@@ -1,6 +1,11 @@
-# GrumpyDove
+# Hyades
 
 A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt 6.
+
+Hyades is a fork of GrumpyDove by Uriel Fanelli, with thanks to the author
+of the original program: https://git.keinpfusch.net/loweel/grumpydove
+
+The fork is at https://github.com/akamizi/hyades.
 
 Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
 or JMAP, sends with SMTP or JMAP, keeps CardDAV address books, signs and encrypts with
@@ -10,37 +15,16 @@ asked.
 
 To enjoy the whole program, have `bogofilter` installed: the junk mail
 filter and the filters that file your mail rest on it, and without it
-both stay off. The packages pull it in; if you build GrumpyDove yourself,
+both stay off. The packages pull it in; if you build Hyades yourself,
 install it as well.
 
 This is a release candidate: version 1.0.0-rc25.
 
 ## Getting a package
 
-Ready-made packages for Debian 13, Ubuntu 24.04 and Fedora 45 are on the
-[releases page](https://git.keinpfusch.net/loweel/grumpydove/releases):
-
-```sh
-sudo apt install ./grumpydove_*_debian13_amd64.deb    # or the ubuntu24.04 one
-sudo dnf install ./grumpydove-*.fc45.x86_64.rpm
-```
-
-On any other Linux for x86_64 as new as Debian 12 (2023), such as Arch,
-openSUSE or Linux Mint, take the AppImage from the same page: one file,
-with Qt and bogofilter inside, that runs without installing anything but
-GnuPG, which you already have for your keys:
-
-```sh
-chmod +x grumpydove-*-x86_64.AppImage
-./grumpydove-*-x86_64.AppImage
-```
-
-Your system's own bogofilter, if it has one, is preferred to the one
-inside, so the word lists keep their format.
-
-Otherwise build the package on the machine that will use it, which takes
-a few minutes. A package fits the release it was built on, so build it on
-the same Debian, Ubuntu or Fedora where you will install it.
+There are no ready-made Hyades packages yet. Build one on the machine that
+will use it with `make deb`, `make rpm` or `make appimage`, or build and run
+it from the source tree with `make` and `bin/hyades`.
 
 ## Building
 
@@ -67,7 +51,7 @@ Gui, Widgets, PrintSupport), libetpan for IMAP, gpgme for OpenPGP and
 S/MIME, libcurl with GnuTLS for SMTP, JMAP and CardDAV, GnuTLS, libxml2,
 Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes with the sources in
 `third_party`, at the upstream commit its `VERSION` file names, with the one fix
-that file lists; it moves only with a release of GrumpyDove. With these installed, `make` builds `bin/grumpydove`,
+that file lists; it moves only with a release of Hyades. With these installed, `make` builds `bin/hyades`,
 which runs from where it is.
 
 At run time it also wants `gnupg` and `bogofilter` (junk mail and
@@ -82,20 +66,16 @@ filters), both required, and, if you want them, `pinentry-qt`, `gpgsm`
 
 ```sh
 sudo apt install git make
-git clone https://git.keinpfusch.net/loweel/grumpydove.git
-cd grumpydove
 make deb
-sudo apt install ./bin/grumpydove_*.deb
+sudo apt install ./bin/hyades_*.deb
 ```
 
 ### Fedora
 
 ```sh
 sudo dnf install git make
-git clone https://git.keinpfusch.net/loweel/grumpydove.git
-cd grumpydove
 make rpm
-sudo dnf install ./bin/grumpydove-*.rpm
+sudo dnf install ./bin/hyades-*.rpm
 ```
 
 A package made once can be copied to other machines running the same
@@ -103,7 +83,7 @@ release and installed there with the same last command.
 
 ### The AppImage
 
-`make appimage`, on Debian 12, makes `bin/grumpydove-<version>-x86_64.AppImage`
+`make appimage`, on Debian 12, makes `bin/hyades-<version>-x86_64.AppImage`
 with linuxdeploy and appimagetool, which it downloads at fixed versions
 and checks. Built on a newer system, it runs only on systems as new.
 
@@ -123,18 +103,16 @@ done
 (cd gprbuild && ./bootstrap.sh --with-xmlada=../xmlada \
     --with-kb=../gprconfig_kb --prefix=$HOME/.local)
 export PATH=$HOME/.local/bin:$PATH
-git clone https://git.keinpfusch.net/loweel/grumpydove.git
-cd grumpydove
 make
 make desktop
 ```
 
-`bin/grumpydove` runs from where it is; `make desktop` puts it in your
+`bin/hyades` runs from where it is; `make desktop` puts it in your
 applications menu.
 
 ## Running
 
-Start GrumpyDove from the applications menu, or with `grumpydove` in a
+Start Hyades from the applications menu, or with `hyades` in a
 terminal.
 
 Account passwords are kept in a file encrypted to your own PGP key, the
@@ -145,7 +123,7 @@ have none, make it with PGP > Generate Key Pair... or with:
 gpg --full-generate-key
 ```
 
-Mail lives in `~/Mail`, the log in `~/.local/state/GrumpyDove/grumpydove.log`.
+Mail lives in `~/Mail`, the log in `~/.local/state/Hyades/hyades.log`.
 
 File > Import copies the mail of Thunderbird, found by itself, or of mbox
 files, Maildirs and Eudora folders into new mailboxes under Local >
@@ -179,7 +157,7 @@ at first): what arrives in an account's In is scored, the score shown in
 the Junk column, and junk goes to the account's junk mailbox on the
 server. It learns from that mailbox and from the messages read in In, and
 from Message > Junk and Not Junk; its word list is in
-`~/.local/share/GrumpyDove/bogofilter`.
+`~/.local/share/Hyades/bogofilter`.
 
 Filters have no rules to write: they learn by watching you, with
 bogofilter too (Tools > Filters > Active, on at first). At first you file
@@ -201,7 +179,7 @@ It files only into the subscribed mailboxes of the account the message
 came to, on the same server, never into In, Out, Sent, Drafts, Junk or
 Trash. Tools > Filter Report shows each move, with Undo; Special > Filter
 Messages, or a mailbox's context menu, files messages already there. The
-word lists are in `~/.local/share/GrumpyDove/filing`.
+word lists are in `~/.local/share/Hyades/filing`.
 
 The Address Book takes nicknames and groups, as Eudora's did: a nickname
 written in To, Cc or Bcc becomes its addresses when the message is
@@ -252,7 +230,7 @@ the domains you name, inside the ones you watch, to more recipients than
 you allow, or is a Reply to All, as you choose. Tools > Statistics counts
 by day what came, went, was replied to, forwarded, redirected and
 deleted, for today, the last week, the month, the year and since the
-start; the counts stay in `~/.local/share/GrumpyDove/statistics.ini`.
+start; the counts stay in `~/.local/share/Hyades/statistics.ini`.
 
 Mailbox > New... and Transfer > New... make a mailbox (or, from Mailbox, a
 folder) wherever you choose; from Transfer, the messages chosen go into
@@ -260,14 +238,14 @@ it. Message > Reply to All With replies to everyone with a stationery.
 Window has Eudora's Tile Horizontal and Tile Vertical, Arrange Icons for
 the minimized windows and Send to Back. Help has Tip of the Day (also at
 start, until you turn it off), Report a Bug and Insert System
-Configuration, which writes GrumpyDove's version, Qt's and the system's
+Configuration, which writes Hyades's version, Qt's and the system's
 into the message being written.
 
 Link History (Tools > Link History, a tab beside the Address Book) keeps
-the web addresses you opened from GrumpyDove, newest first, at most 500:
+the web addresses you opened from Hyades, newest first, at most 500:
 double-click one to open it again, after the same question as any link;
 right-click for Copy Address, Delete and Clear All. It stays on this
-machine, in `~/.local/share/GrumpyDove/link-history.tsv`.
+machine, in `~/.local/share/Hyades/link-history.tsv`.
 
 The File Browser (Tools > File Browser, a tab beside Mailboxes) shows the
 files of your home folder: double-click a text file to open it in a text
@@ -286,7 +264,7 @@ the place by a name, and Edit > Find > Find Messages Using runs one again
 chosen in the mailbox in front, or in the folder that holds it; Search
 Web looks for it on the web, once you agree to the address.
 
-Deleting moves a message to Trash, and GrumpyDove notes where it came
+Deleting moves a message to Trash, and Hyades notes where it came
 from: Message > Undelete puts the messages chosen in Trash back there.
 Special > Purge Messages removes the ones chosen in Trash for good, as
 Empty Trash removes them all. Special > Compact Mailboxes is Eudora's, for
@@ -299,7 +277,7 @@ the next task that needs them asks for it again.
 Message > Change > Queueing chooses when queued messages go, as Eudora's:
 with the next Send Queued, or on or after a date and time. A message
 queued for later stays in Out through every Send Queued until its time;
-then, while GrumpyDove is open and online, it goes by itself, alone,
+then, while Hyades is open and online, it goes by itself, alone,
 within the minute. The time is kept in a private header that never goes
 out.
 
@@ -327,7 +305,7 @@ character every program shows. Edit > Clear removes the text chosen
 without the clipboard. Edit > Finish Address Book Entry (Ctrl+,), on a
 To, Cc or Bcc line, completes the name begun there into its address book
 entry, or tells the entries it could be. Eudora's Insert Picture is not
-here: GrumpyDove sends no images.
+here: Hyades sends no images.
 
 Signatures are as many as you like, each with its name, in the Signatures
 window (Tools > Signatures, a tab beside Mailboxes): double-click one to
@@ -347,8 +325,8 @@ for every new message.
 
 The Themes menu chooses the Qt style (Windows, Fusion...). Themes > Style
 Sheets lays a Qt style sheet over it: any `.qss` file under
-`~/.local/share/GrumpyDove/themes/`, its subfolders as submenus; None
-takes it away. GrumpyDove ships none: collections of `.qss` files made
+`~/.local/share/Hyades/themes/`, its subfolders as submenus; None
+takes it away. Hyades ships none: collections of `.qss` files made
 for Qt or PyQt applications work as they are. Whatever the style or the
 sheet, mail itself is read black on a white page, as it is written for one.
 
@@ -360,16 +338,17 @@ file); spelling needs a Hunspell dictionary, such as `hunspell-it` or
 ## Removing
 
 ```sh
-sudo apt remove grumpydove      # Debian
-sudo dnf remove grumpydove      # Fedora
+sudo apt remove hyades      # Debian
+sudo dnf remove hyades      # Fedora
 ```
 
-Your mail in `~/Mail` and your settings in `~/.local/share/GrumpyDove`
+Your mail in `~/Mail` and your settings in `~/.local/share/Hyades`
 stay where they are.
 
 ## Licence
 
-GrumpyDove is licensed under the EUPL 1.2 (`LICENSE.md`), except:
+Hyades, a fork of GrumpyDove by Uriel Fanelli, is licensed under the
+EUPL 1.2 (`LICENSE.md`), except:
 
 - `icons/`, the classic bitmaps from the released Eudora sources:
   BSD 3-Clause, © Computer History Museum (`icons/LICENSE`);

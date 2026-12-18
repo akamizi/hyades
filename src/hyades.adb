@@ -19,7 +19,7 @@ with Mail_Send;
 with Qt_Bridge;
 with System;
 
-procedure Grumpydove is
+procedure Hyades is
    Result : int;
 
    --  The workers were told to stop; one in the middle of a slow server's
@@ -72,7 +72,7 @@ begin
    GNAT.Exception_Traces.Trace_On (GNAT.Exception_Traces.Every_Raise);
    Mail_Log.Start;
    if Single_Instance = 0 then
-      Mail_Log.Write ("another GrumpyDove is open: this one leaves");
+      Mail_Log.Write ("another Hyades is open: this one leaves");
       Already_Open;
       return;
    end if;
@@ -155,4 +155,4 @@ exception
       Mail_Carddav.Cancel;
       Mail_Log.Write ("ERR " & Ada.Exceptions.Exception_Information (Error));
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
-end Grumpydove;
+end Hyades;
