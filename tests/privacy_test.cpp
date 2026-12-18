@@ -49,11 +49,51 @@ static void bad_redirect_falls_back() {
   CHECK(!b.changed && b.url == "https://tracker.example/r?redirect=javascript%3Aalert(1)");
 }
 
+static void kept_parameters_stay_intact() {
+  auto a = cleanLink("https://example.com/p?q=a%20b&utm_source=x#f");
+  CHECK(a.changed && a.url == "https://example.com/p?q=a%20b#f");
+  auto b = cleanLink("https://example.com/p?keep=%C3%A9&id=1&utm_source=x");
+  CHECK(b.changed && b.url == "https://example.com/p?keep=%C3%A9&id=1");
+  auto c = cleanLink("https://example.com/p?key=%7Efoo&utm_source=x");
+  CHECK(c.changed && c.url == "https://example.com/p?key=%7Efoo");
+}
+
+static QString wrap(const QString &url) {
+  return "https://tracker.example/r?redirect=" +
+         QString::fromLatin1(QUrl::toPercentEncoding(url));
+}
+
+static void redirect_chain_stops_after_three() {
+  const QString final = "https://final.example/";
+  auto three = cleanLink(wrap(wrap(wrap(final))));
+  CHECK(three.changed && three.url == final);
+  auto four = cleanLink(wrap(wrap(wrap(wrap(final)))));
+  CHECK(four.changed && four.url == wrap(final));
+}
+
+static void invalid_target_in_named_wrapper() {
+  const QString safe =
+      "https://nam10.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)&data=x";
+  auto a = cleanLink(safe);
+  CHECK(!a.changed && a.url == safe);
+  auto b = cleanLink("https://www.google.com/url?url=ftp%3A%2F%2Fexample.com%2F&sa=D");
+  CHECK(!b.changed);
+  auto c = cleanLink(
+      "https://smex-ctp.trendmicro.com/wis/clicktime/v1/query?url=javascript%3Aalert(1)");
+  CHECK(!c.changed);
+  const QString proof = "https://urldefense.com/v3/__javascript:alert(1)__;!!ABC!xyz$";
+  auto d = cleanLink(proof);
+  CHECK(!d.changed && d.url == proof);
+}
+
 int main() {
   plain_and_mailto_unchanged();
   tracking_parameters_removed();
   safe_links_and_redirects_unwrapped();
   bad_redirect_falls_back();
+  kept_parameters_stay_intact();
+  redirect_chain_stops_after_three();
+  invalid_target_in_named_wrapper();
   if (failures) { std::fprintf(stderr, "privacy_test: %d failed\n", failures); return 1; }
   std::printf("privacy_test: all passed\n");
   return 0;

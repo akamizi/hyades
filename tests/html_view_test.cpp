@@ -64,6 +64,7 @@ static void tracking_pixel_shape() {
   CHECK(HtmlView::isTrackingImage(ok, "5", "5", "", ""));
   CHECK(HtmlView::isTrackingImage(ok, "0", "2", "", ""));
   CHECK(HtmlView::isTrackingImage(ok, "", "", "max-width:1px", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "", "", "max-height:1px", ""));
   CHECK(HtmlView::isTrackingImage(ok, "", "", "", "cloudmagic-smart-beacon"));
   CHECK(HtmlView::isTrackingImage(
       "https://www.google-analytics.com/pixel.png", "", "", "", ""));
@@ -72,6 +73,7 @@ static void tracking_pixel_shape() {
 
   CHECK(!HtmlView::isTrackingImage(ok, "2", "13", "", ""));
   CHECK(!HtmlView::isTrackingImage(ok, "", "", "max-width:2px", ""));
+  CHECK(!HtmlView::isTrackingImage(ok, "", "", "max-height:2px", ""));
   CHECK(!HtmlView::isTrackingImage(
       "https://notgoogle-analytics.com/pixel.png", "", "", "", ""));
   CHECK(!HtmlView::isTrackingImage(ok, "600", "400", "", ""));
@@ -94,6 +96,29 @@ static void tracking_pixels_are_listed_apart() {
                      "https://example.com/tiny.gif"}));
 }
 
+static void tracker_limit_and_dedup() {
+  QString html;
+  for (int i = 0; i < 30; ++i)
+    html += QString("<img src='https://example.com/n%1.png' width='100' height='100'>")
+                .arg(i);
+  for (int i = 0; i < 30; ++i)
+    html += QString("<img src='https://example.com/t%1.gif' width='1' height='1'>").arg(i);
+  HtmlView v(html.toUtf8());
+  v.resize(400, 200);
+  v.heightForWidthDone(400);
+  CHECK(v.remote().size() == 30);
+  CHECK(v.trackers().size() == 20);
+  CHECK(v.remote().size() + v.trackers().size() == 50);
+
+  HtmlView m(
+      "<img src='https://example.com/mixed.gif' width='1' height='1'>"
+      "<img src='https://example.com/mixed.gif' width='600' height='400'>");
+  m.resize(400, 200);
+  m.heightForWidthDone(400);
+  CHECK(m.remote().isEmpty());
+  CHECK(m.trackers() == QStringList{"https://example.com/mixed.gif"});
+}
+
 static void css_background_stays_an_ordinary_image() {
   HtmlView v(
       "<div style=\"background-image:url('https://example.com/bg.png');"
@@ -111,6 +136,7 @@ int main(int argc, char **argv) {
   copy_puts_it_on_the_clipboard();
   tracking_pixel_shape();
   tracking_pixels_are_listed_apart();
+  tracker_limit_and_dedup();
   css_background_stays_an_ordinary_image();
   if (failures) std::fprintf(stderr, "html_view_test: %d failed\n", failures);
   else std::printf("html_view_test: all passed\n");
