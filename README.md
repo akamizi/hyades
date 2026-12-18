@@ -7,6 +7,42 @@ of the original program: https://git.keinpfusch.net/loweel/grumpydove
 
 The fork is at https://github.com/akamizi/hyades.
 
+## Hyades changes from GrumpyDove
+
+Hyades is based on GrumpyDove by Uriel Fanelli, with thanks to the
+original author. These are the changes since the fork:
+
+- **Identity and packages**: the program, binary, deb/rpm/AppImage
+  packages, desktop entry, window and icon are named Hyades; settings and
+  data live in `~/.local/share/Hyades`, the log in
+  `~/.local/state/Hyades/hyades.log`; environment variables are
+  `HYADES_MAIL`, `HYADES_CA_FILE` and `HYADES_IMAP_TRACE`. A new logo is
+  shown in the About box, at the foot of the mailboxes column and as the
+  desktop/window icon. Existing mailboxes and pending operations keep
+  their Maildir metadata and `X-GrumpyDove-*` headers.
+- **Faster, more reliable IMAP**: INBOX is checked first; CONDSTORE and
+  LIST-STATUS skip unchanged mailboxes; UID FETCH requests are batched
+  (up to 10 messages at a time); an optional IMAP trace is available
+  through `HYADES_IMAP_TRACE`; and the `CONSTRAINT_ERROR` in
+  `Mail_Imap.Mark_Maps.Delete` during Check Mail is fixed.
+- **Mailboxes**: the folder context menu has **Delete All Messages**,
+  which moves the messages to Trash with Undelete support, asking first
+  when unread or queued messages are involved.
+- **Interface**: message windows remember their position and size and open
+  maximized when "Zoom windows when opening" is set; title bars and the
+  toolbar are roomier with clearer buttons; minimized windows stay in
+  sight above maximized ones, and their restore/unminify buttons work.
+- **HTML privacy filters**: links are cleaned before opening — common
+  redirect wrappers (Outlook SafeLinks, Trend Micro, Google, Proofpoint
+  urldefense, generic `redirect`/`redirectUrl`) are unwrapped and tracking
+  parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_cid`, ...) are
+  removed — and the confirmation shows the cleaned address alongside the
+  original. Tracking pixels (tiny explicit dimensions, 1 px CSS maximum,
+  known beacon class, or analytics host) are listed apart from ordinary
+  remote images: the image bar shows both counts, **Load** fetches only
+  ordinary images and **Load Trackers** is an explicit second step, so
+  automatic image loading never fetches trackers.
+
 Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
 or JMAP, sends with SMTP or JMAP, keeps CardDAV address books, signs and encrypts with
 OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
