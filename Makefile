@@ -30,6 +30,9 @@ all:
 check:
 	mkdir -p obj
 	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
+		tests/privacy_test.cpp -o obj/privacy_test -lQt6Core
+	./obj/privacy_test
+	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/wazoo_test.cpp \
 		-o obj/wazoo_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/wazoo_test
