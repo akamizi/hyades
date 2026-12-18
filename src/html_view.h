@@ -8,6 +8,7 @@
 #define HTML_VIEW_H
 
 #include <QtWidgets>
+#include <QRegularExpression>
 #include <functional>
 #include <litehtml.h>
 
@@ -27,14 +28,68 @@ class HtmlView : public QWidget, public litehtml::document_container {
     p.setColor(QPalette::Window, Qt::white);
     setPalette(p);
     doc_ = litehtml::document::createFromString(html_.constData(), this);
+    if (doc_) {
+      scanTrackers();
+      for (const QString &key : pending_) noteRemote(key);
+    }
+    pending_.clear();
   }
 
   ~HtmlView() override { doc_.reset(); }
 
   std::function<void(const QString &)> link_clicked;
 
-  // The https images the message names, at most 50, none of them fetched.
+  // The https images the message names, at most 50 together, none fetched:
+  // ordinary remote images and the ones that look like tracking pixels.
   const QStringList &remote() const { return remote_; }
+  const QStringList &trackers() const { return trackers_; }
+
+  // FairEmail's conservative signs of a tracking image: tiny explicit size,
+  // a 1 px CSS max dimension, a known beacon class or analytics host.
+  static bool isTrackingImage(const QString &src, const QString &width,
+                              const QString &height, const QString &style,
+                              const QString &cssClass) {
+    if (!src.trimmed().startsWith("https://", Qt::CaseInsensitive))
+      return false;
+
+    const QStringList classes =
+        cssClass.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+    if (classes.contains("cloudmagic-smart-beacon")) return true;
+
+    for (const QString &part : style.split(';')) {
+      const int colon = part.indexOf(':');
+      if (colon < 0) continue;
+      const QString key = part.left(colon).trimmed().toLower();
+      QString value = part.mid(colon + 1).trimmed().toLower();
+      const int important = value.indexOf("!important");
+      if (important >= 0) value = value.left(important).trimmed();
+      if ((key == "max-width" || key == "max-height") && value.endsWith("px")) {
+        bool ok = false;
+        const int px = value.chopped(2).trimmed().toInt(&ok);
+        if (ok && px <= 1) return true;
+      }
+    }
+
+    const auto parsePx = [](const QString &raw, int *out) {
+      QString value = raw.trimmed().toLower();
+      if (value.endsWith("px")) value.chop(2);
+      bool ok = false;
+      const int px = value.trimmed().toInt(&ok);
+      if (!ok || px < 0) return false;
+      *out = px;
+      return true;
+    };
+    int w = 0, h = 0;
+    if (parsePx(width, &w) && parsePx(height, &h)) {
+      if (w == 0 && h != 0) w = h;
+      if (w != 0 && h == 0) h = w;
+      if (qint64(w) * h <= 25) return true;
+    }
+
+    const QString host = QUrl(src.trimmed()).host().toLower();
+    return host == "google-analytics.com" ||
+           host.endsWith(".google-analytics.com");
+  }
 
   void addImage(const QString &src, const QImage &image) {
     if (image.isNull()) return;
@@ -272,7 +327,14 @@ class HtmlView : public QWidget, public litehtml::document_container {
       if (comma > 0 && s.left(comma).endsWith(";base64", Qt::CaseInsensitive))
         image = QImage::fromData(QByteArray::fromBase64(s.mid(comma + 1).toLatin1()));
     } else if (s.startsWith("https://", Qt::CaseInsensitive)) {
-      if (!remote_.contains(key) && remote_.size() < 50) remote_ << key;
+      // litehtml calls load_image inside createFromString, before doc_ is
+      // assigned: hold those URLs until the tree can be scanned.
+      if (!doc_) {
+        if (pending_.size() < 50 && !pending_.contains(key)) pending_ << key;
+      } else {
+        if (!scanned_) scanTrackers();
+        noteRemote(key);
+      }
     }
     if (!image.isNull()) images_[key] = image;
   }
@@ -529,10 +591,42 @@ class HtmlView : public QWidget, public litehtml::document_container {
   bool dragging_ = false;
   bool collecting_ = false;
 
+  void scanTrackers() {
+    scanned_ = true;
+    if (!doc_) return;
+    std::function<void(const litehtml::element::ptr &)> visit =
+        [this, &visit](const litehtml::element::ptr &el) {
+          if (!el) return;
+          const char *tag = el->get_tagName();
+          if (tag && QString::fromLatin1(tag).compare("img", Qt::CaseInsensitive) == 0) {
+            const QString src =
+                QString::fromUtf8(el->get_attr("src", "")).trimmed();
+            if (isTrackingImage(src,
+                                QString::fromUtf8(el->get_attr("width", "")),
+                                QString::fromUtf8(el->get_attr("height", "")),
+                                QString::fromUtf8(el->get_attr("style", "")),
+                                QString::fromUtf8(el->get_attr("class", ""))))
+              tracker_keys_.insert(src);
+          }
+          for (const auto &child : el->children()) visit(child);
+        };
+    visit(doc_->root());
+  }
+
+  void noteRemote(const QString &key) {
+    if (remote_.contains(key) || trackers_.contains(key)) return;
+    if (remote_.size() + trackers_.size() >= 50) return;
+    (tracker_keys_.contains(key.trimmed()) ? trackers_ : remote_) << key;
+  }
+
   QByteArray html_;
   Inline inline_;
   QHash<QString, QImage> images_;
+  QSet<QString> tracker_keys_;
+  QStringList pending_;
+  bool scanned_ = false;
   QStringList remote_;
+  QStringList trackers_;
   litehtml::document::ptr doc_;
   int rendered_ = -1;
 };

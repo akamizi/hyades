@@ -56,11 +56,62 @@ static void copy_puts_it_on_the_clipboard() {
   CHECK(QGuiApplication::clipboard()->text() == "copy me");
 }
 
+static void tracking_pixel_shape() {
+  const QString ok = "https://example.com/x.gif";
+  CHECK(HtmlView::isTrackingImage(ok, "1", "1", "", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "0", "0", "", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "1px", "1px", "", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "5", "5", "", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "0", "2", "", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "", "", "max-width:1px", ""));
+  CHECK(HtmlView::isTrackingImage(ok, "", "", "", "cloudmagic-smart-beacon"));
+  CHECK(HtmlView::isTrackingImage(
+      "https://www.google-analytics.com/pixel.png", "", "", "", ""));
+  CHECK(HtmlView::isTrackingImage(
+      "https://sub.google-analytics.com/pixel.png", "", "", "", ""));
+
+  CHECK(!HtmlView::isTrackingImage(ok, "2", "13", "", ""));
+  CHECK(!HtmlView::isTrackingImage(ok, "", "", "max-width:2px", ""));
+  CHECK(!HtmlView::isTrackingImage(
+      "https://notgoogle-analytics.com/pixel.png", "", "", "", ""));
+  CHECK(!HtmlView::isTrackingImage(ok, "600", "400", "", ""));
+  CHECK(!HtmlView::isTrackingImage(ok, "1", "", "", ""));
+  CHECK(!HtmlView::isTrackingImage("images/pixel.gif", "1", "1", "", ""));
+}
+
+static void tracking_pixels_are_listed_apart() {
+  HtmlView v(
+      "<img src='https://example.com/photo.png' width='600' height='400'>"
+      "<img src='https://www.google-analytics.com/pixel.png' width='1' height='1'>"
+      "<img src='https://example.com/tiny.gif' width='1' height='1'>"
+      "<img src='https://example.com/photo.png'>"
+      "<img src='cid:abc'>");
+  v.resize(400, 200);
+  v.heightForWidthDone(400);
+  CHECK(v.remote() == QStringList{"https://example.com/photo.png"});
+  CHECK(v.trackers() ==
+        (QStringList{"https://www.google-analytics.com/pixel.png",
+                     "https://example.com/tiny.gif"}));
+}
+
+static void css_background_stays_an_ordinary_image() {
+  HtmlView v(
+      "<div style=\"background-image:url('https://example.com/bg.png');"
+      " height:20px\">x</div>");
+  v.resize(400, 200);
+  v.heightForWidthDone(400);
+  CHECK(v.remote().contains("https://example.com/bg.png"));
+  CHECK(!v.trackers().contains("https://example.com/bg.png"));
+}
+
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   select_all_takes_every_line();
   a_drag_chooses_from_the_press_to_the_release();
   copy_puts_it_on_the_clipboard();
+  tracking_pixel_shape();
+  tracking_pixels_are_listed_apart();
+  css_background_stays_an_ordinary_image();
   if (failures) std::fprintf(stderr, "html_view_test: %d failed\n", failures);
   else std::printf("html_view_test: all passed\n");
   return failures ? 1 : 0;
