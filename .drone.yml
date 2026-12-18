@@ -62,55 +62,65 @@ steps:
         fi
       - mkdir -p dist
 
-  # Each build in a copy of its own, so that obj/ and bin/ are not shared.
-  # The four builds run side by side, one core each (the builder has four):
-  # one after the other, the downloads alone took most of Drone's hour and
-  # the last tries were cut off. Each try waits only for its own package.
-  - name: debian13
+  # The builder images live on r.keinpfusch.net, which asks for a login the
+  # runner does not have: this step logs in on the node through its Docker
+  # and pulls them there, so the builds find them already on the node.
+  - name: builders
     depends_on: [check]
-    image: debian:13
+    image: docker:27-cli
     environment:
-      DEBIAN_FRONTEND: noninteractive
+      REGISTRY_USER:
+        from_secret: REGISTRY_USER
+      REGISTRY_PASS:
+        from_secret: REGISTRY_PASS
+    volumes:
+      - name: docker-sock
+        path: /var/run/docker.sock
+    commands:
+      - echo "$${REGISTRY_PASS}" | docker login r.keinpfusch.net -u "$${REGISTRY_USER}" --password-stdin
+      - for t in debian13 ubuntu24.04 fedora appimage-debian12; do docker pull -q r.keinpfusch.net/grumpydove-builder:$${t}-v1 || exit 1; done
+
+  # Each build in a copy of its own, so that obj/ and bin/ are not shared.
+  # The builds run on images with what building needs already installed
+  # (packaging/builder/Dockerfile, `make builders`), side by side, one core
+  # each (the builder has four); each try waits only for its own package.
+  # Every download gives up on a silent mirror after 20 seconds and tries
+  # again, up to ten times, rather than eating Drone's hour.
+  - name: debian13
+    depends_on: [builders]
+    image: r.keinpfusch.net/grumpydove-builder:debian13-v1
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make deb JOBS=1
+      - make package-deb JOBS=1
       - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_debian13_amd64.deb
 
   - name: ubuntu24.04
-    depends_on: [check]
-    image: ubuntu:24.04
-    environment:
-      DEBIAN_FRONTEND: noninteractive
+    depends_on: [builders]
+    image: r.keinpfusch.net/grumpydove-builder:ubuntu24.04-v1
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make deb JOBS=1
+      - make package-deb JOBS=1
       - cp bin/grumpydove_*_amd64.deb /drone/src/dist/grumpydove_$${V}_ubuntu24.04_amd64.deb
 
   - name: fedora
-    depends_on: [check]
-    image: fedora:latest
+    depends_on: [builders]
+    image: r.keinpfusch.net/grumpydove-builder:fedora-v1
     commands:
       - V=$(cat .release-version)
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
-      - dnf install -y -q make >/dev/null
-      - make rpm JOBS=1
+      - make package-rpm JOBS=1
       - cp bin/grumpydove-*.x86_64.rpm /drone/src/dist/grumpydove-$V-1.fc$(rpm -E %fedora).x86_64.rpm
 
   # The AppImage, on the oldest Debian it is for: it runs where the C
   # library is as new as this one's, or newer.
   - name: appimage
-    depends_on: [check]
-    image: debian:12
-    environment:
-      DEBIAN_FRONTEND: noninteractive
+    depends_on: [builders]
+    image: r.keinpfusch.net/grumpydove-builder:appimage-debian12-v1
     commands:
       - cp -a /drone/src /tmp/b && cd /tmp/b && rm -rf dist
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq make >/dev/null
-      - make appimage JOBS=1
+      - make package-appimage JOBS=1
       - cp bin/grumpydove-*-x86_64.AppImage /drone/src/dist/
 
   # Each package installed on a clean system: no library missing, and the
@@ -121,7 +131,7 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
+      - printf 'Acquire::Retries "10";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_debian13_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-ubuntu24.04
@@ -130,14 +140,14 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
+      - printf 'Acquire::Retries "10";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq ./dist/grumpydove_*_ubuntu24.04_amd64.deb >/dev/null
       - sh tools/try_installed.sh
 
   - name: try-fedora
     depends_on: [fedora]
     image: fedora:latest
     commands:
-      - dnf install -y -q ./dist/grumpydove-*.x86_64.rpm >/dev/null
+      - dnf install -y -q --setopt=retries=10 --setopt=timeout=20 ./dist/grumpydove-*.x86_64.rpm >/dev/null
       - sh tools/try_installed.sh
 
   # The AppImage on clean systems given only what any desktop has: OpenGL,
@@ -148,14 +158,14 @@ steps:
     environment:
       DEBIAN_FRONTEND: noninteractive
     commands:
-      - echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
+      - printf 'Acquire::Retries "10";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/80retries && apt-get update -qq && apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6 libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 gnupg >/dev/null
       - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: try-appimage-fedora
     depends_on: [appimage]
     image: fedora:latest
     commands:
-      - dnf install -y -q mesa-libEGL libglvnd-opengl libglvnd-glx fontconfig freetype harfbuzz libSM libICE libwayland-client libX11 libX11-xcb libxcb gnupg2 >/dev/null
+      - dnf install -y -q --setopt=retries=10 --setopt=timeout=20 mesa-libEGL libglvnd-opengl libglvnd-glx fontconfig freetype harfbuzz libSM libICE libwayland-client libX11 libX11-xcb libxcb gnupg2 >/dev/null
       - sh tools/try_appimage.sh dist/grumpydove-*-x86_64.AppImage
 
   - name: try-appimage-arch
@@ -180,3 +190,8 @@ steps:
       - if [ -z "$${T}" ]; then echo "no tag, nothing published"; exit 0; fi
       - cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
       - python3 -I tools/publish_release.py "$${T}" dist
+
+volumes:
+  - name: docker-sock
+    host:
+      path: /var/run/docker.sock

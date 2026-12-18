@@ -16,7 +16,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all check run clean desktop deps deb rpm-deps rpm appimage
+.PHONY: all check run clean desktop deps deb rpm-deps rpm appimage appimage-deps package-deb package-rpm package-appimage builders
 
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
@@ -53,26 +53,48 @@ deps:
 	$(SUDO) apt-get install -y --no-install-recommends $(DEPS)
 
 # The package, for the Debian this runs on.
-deb: deps
+deb: deps package-deb
+
+# The package alone, where what building needs is already there (Drone's
+# builder images, see packaging/builder/Dockerfile).
+package-deb:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-deb.sh $(VERSION)
 
 # What building needs, on Fedora.
 rpm-deps:
 	@command -v dnf >/dev/null || { echo "ERR no dnf here: make rpm is for Fedora, make deb for Debian and Ubuntu"; exit 1; }
-	$(SUDO) dnf install -y --setopt=install_weak_deps=False $(RPM_DEPS)
+	$(SUDO) dnf install -y --setopt=install_weak_deps=False --setopt=retries=10 --setopt=timeout=20 $(RPM_DEPS)
 
 # The package, for the Fedora this runs on.
-rpm: rpm-deps
+rpm: rpm-deps package-rpm
+
+package-rpm:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-rpm.sh $(VERSION)
 
 # The AppImage, for any Linux as new as the Debian 12 it is built on.
 APPIMAGE_DEPS := bogofilter qt6-wayland qt6-base-dev-tools curl ca-certificates file
-appimage: deps
+appimage: deps appimage-deps package-appimage
+
+appimage-deps:
 	$(SUDO) apt-get install -y --no-install-recommends $(APPIMAGE_DEPS)
+
+package-appimage:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-appimage.sh $(VERSION)
+
+# Drone's builder images, one per system it builds on, pushed to r.keinpfusch.net.
+# A change to DEPS, RPM_DEPS or APPIMAGE_DEPS: a new BUILDER_TAG here and in
+# .drone.yml, then make builders.
+BUILDER := r.keinpfusch.net/grumpydove-builder
+BUILDER_TAG := v1
+builders:
+	docker build -f packaging/builder/Dockerfile --build-arg BASE=debian:13 --build-arg KIND=deb -t $(BUILDER):debian13-$(BUILDER_TAG) .
+	docker build -f packaging/builder/Dockerfile --build-arg BASE=ubuntu:24.04 --build-arg KIND=deb -t $(BUILDER):ubuntu24.04-$(BUILDER_TAG) .
+	docker build -f packaging/builder/Dockerfile --build-arg BASE=fedora:latest --build-arg KIND=rpm -t $(BUILDER):fedora-$(BUILDER_TAG) .
+	docker build -f packaging/builder/Dockerfile --build-arg BASE=debian:12 --build-arg KIND=appimage -t $(BUILDER):appimage-debian12-$(BUILDER_TAG) .
+	for t in debian13 ubuntu24.04 fedora appimage-debian12; do docker push $(BUILDER):$$t-$(BUILDER_TAG) || exit 1; done
 
 run: all
 	./bin/grumpydove
