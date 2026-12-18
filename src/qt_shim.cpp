@@ -44,6 +44,10 @@ void logf(const char *format, ...) {
   if (log_line) log_line(line);
 }
 
+QString iconPath(const char *name) {
+  return QCoreApplication::applicationDirPath() + "/../icons/" + name;
+}
+
 void qtMessage(QtMsgType, const QMessageLogContext &, const QString &text) {
   logf("Qt: %s", qPrintable(text));
 }
@@ -2490,13 +2494,19 @@ class Interface {
     });
     add(help, "&Insert System Configuration", {}, [this] { insertSystemConfiguration(); });
     add(help, "&About Hyades", {}, [this] {
-      QMessageBox::about(&window_, "About Hyades",
-                         "Hyades " HY_VERSION "\n\nA mail client in the manner of Eudora "
-                         "Pro for Windows, written in Ada and Qt.\n\n"
-                         "Original program: GrumpyDove, by Uriel Fanelli "
-                         "uriel@keinpfusch.net\n"
-                         "Thanks to Uriel Fanelli for GrumpyDove.\n"
-                         "https://git.keinpfusch.net/loweel/grumpydove.git");
+      QMessageBox about(&window_);
+      about.setWindowTitle("About Hyades");
+      const QPixmap art(iconPath("hyades.png"));
+      if (!art.isNull())
+        about.setIconPixmap(art.scaled(112, 112, Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation));
+      about.setText("<b>Hyades " HY_VERSION "</b>");
+      about.setInformativeText(
+          "A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt.\n\n"
+          "Original program: GrumpyDove, by Uriel Fanelli uriel@keinpfusch.net\n"
+          "Thanks to Uriel Fanelli for GrumpyDove.\n"
+          "https://git.keinpfusch.net/loweel/grumpydove.git");
+      about.exec();
     });
   }
 
@@ -3810,7 +3820,27 @@ class Interface {
     buildPersonalities();
     wazoo_.show("personalities");
     wazoo_.show("mailboxes");  // last, so it is the tab in front
-    window_.resizeDocks({wazoo_.dock("mailboxes")}, {180}, Qt::Horizontal);
+    // Hyades's mark at the foot of the left column, as Eudora's was.
+    auto *brand = new QDockWidget(&window_);
+    brand->setObjectName("hyades-brand");
+    brand->setFeatures(QDockWidget::NoDockWidgetFeatures);
+    brand->setTitleBarWidget(new QWidget(brand));
+    brand->toggleViewAction()->setVisible(false);
+    auto *mark = new QLabel(brand);
+    mark->setAlignment(Qt::AlignCenter);
+    mark->setFixedHeight(132);
+    mark->setStyleSheet("background-color: #10192a;");
+    const QPixmap art(iconPath("hyades.png"));
+    if (!art.isNull())
+      mark->setPixmap(art.scaled(132, 132, Qt::KeepAspectRatio,
+                                 Qt::SmoothTransformation));
+    brand->setWidget(mark);
+    if (QDockWidget *mailboxes = wazoo_.dock("mailboxes")) {
+      window_.splitDockWidget(mailboxes, brand, Qt::Vertical);
+      window_.resizeDocks({mailboxes, brand}, {180, 180}, Qt::Horizontal);
+    } else {
+      window_.addDockWidget(Qt::LeftDockWidgetArea, brand);
+    }
     // On Wayland a floating dock cannot be dragged back: the Tools menu docks it.
     wazoo_.dock_floating_on_show = QGuiApplication::platformName().startsWith("wayland");
     buildTools();
@@ -10474,8 +10504,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
     Application application(argc, argv);
     // GNOME finds the dock's icon through the .desktop file of this name.
     QGuiApplication::setDesktopFileName("hyades");
-    QApplication::setWindowIcon(QIcon(QCoreApplication::applicationDirPath() +
-                                      "/../icons/hyades.png"));
+    QApplication::setWindowIcon(QIcon(iconPath("hyades.png")));
     restoreTheme();
 
     const IconSet icon_set;
