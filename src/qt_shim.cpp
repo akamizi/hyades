@@ -8287,7 +8287,8 @@ class Interface {
       auto *view = new HtmlView(html, inline_image);
       html_view = view;
       view->link_clicked = [this](const QString &url) { followLink(url); };
-      if (!view->remote().isEmpty()) outer->addWidget(remoteBar(view, auto_images_));
+      if (!view->remote().isEmpty() || !view->trackers().isEmpty())
+        outer->addWidget(remoteBar(view, auto_images_));
       auto *area = new QScrollArea;
       area->setWidgetResizable(true);
       area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -8338,31 +8339,55 @@ class Interface {
   }
 
   // Remote images wait for the user: one message, this once, https only.
-  // Automatic: Options > Display asks for them always, online only.
+  // Ordinary images have their own button; tracking pixels need Load Trackers.
+  // Automatic: Options > Display asks for the ordinary ones always, online only.
   QWidget *remoteBar(HtmlView *view, bool automatic) {
     auto *bar = new QWidget;
     auto *row = new QHBoxLayout(bar);
     row->setContentsMargins(4, 2, 4, 2);
-    const QStringList urls = view->remote();
-    auto *label = new QLabel(QString("Remote images blocked: %1").arg(urls.size()));
-    auto *load = new QPushButton("Load");
+    const QStringList normal = view->remote();
+    const QStringList track = view->trackers();
+    const int total = int(normal.size() + track.size());
+    auto *label = new QLabel(
+        track.isEmpty()
+            ? QString("Remote images blocked: %1").arg(total)
+            : QString("Remote images blocked: %1 (%2 trackers)")
+                  .arg(total).arg(track.size()));
+    QPushButton *load = nullptr;
+    QPushButton *load_trackers = nullptr;
     row->addWidget(label);
     row->addStretch();
-    row->addWidget(load);
-    QObject::connect(load, &QPushButton::clicked, &window_,
-                     [this, view, label, load, urls] {
-      if (!online("loading remote images")) return;
-      load->setEnabled(false);
-      label->setText(QString("Loading %1 remote images...").arg(urls.size()));
-      logf("images: loading %d remote", int(urls.size()));
+    if (!normal.isEmpty()) {
+      load = new QPushButton("Load");
+      row->addWidget(load);
+    }
+    if (!track.isEmpty()) {
+      load_trackers = new QPushButton("Load Trackers");
+      row->addWidget(load_trackers);
+    }
+    const int blocked_trackers = int(track.size());
+    auto run = [this, view, label, load, load_trackers, blocked_trackers](
+                   const QStringList &urls, bool trackers) {
+      if (!online(trackers ? "loading remote trackers" : "loading remote images"))
+        return;
+      if (load) load->setEnabled(false);
+      if (load_trackers) load_trackers->setEnabled(false);
+      label->setText(trackers
+                         ? QString("Loading %1 trackers...").arg(urls.size())
+                         : QString("Loading %1 remote images...").arg(urls.size()));
+      logf(trackers ? "images: loading %d trackers" : "images: loading %d remote",
+           int(urls.size()));
       const QPointer<HtmlView> to(view);
       const QPointer<QLabel> told(label);
-      std::thread([urls, to, told] {
+      const QPointer<QPushButton> load_guard(load);
+      const QPointer<QPushButton> trackers_guard(load_trackers);
+      std::thread([urls, to, told, load_guard, trackers_guard, trackers,
+                   blocked_trackers] {
         int loaded = 0, failed = 0;
-        size_t total = 0;
+        size_t total_bytes = 0;
         QString first_why;
         for (const QString &url : urls) {
-          if (total > 25u * 1024 * 1024) {
+          if (total_bytes > 25u * 1024 * 1024) {
             ++failed;
             continue;
           }
@@ -8373,7 +8398,7 @@ class Interface {
           QImage image;
           if (gd_fetch_https(address.constData(), 5 * 1024 * 1024, &data, &length,
                              why, sizeof why)) {
-            total += length;
+            total_bytes += length;
             image = QImage::fromData(QByteArray(data, qsizetype(length)));
             gd_fetch_free(data);
             if (image.isNull()) snprintf(why, sizeof why, "not an image");
@@ -8388,21 +8413,45 @@ class Interface {
             if (to) to->addImage(url, image);
           }, Qt::QueuedConnection);
         }
-        QMetaObject::invokeMethod(qApp, [told, loaded, failed, first_why] {
+        QMetaObject::invokeMethod(qApp, [told, load_guard, trackers_guard,
+                                         loaded, failed, first_why, trackers,
+                                         blocked_trackers] {
           if (failed > 0)
-            logf("ERR images: %d loaded, %d not: %s", loaded, failed,
-                 qPrintable(first_why));
+            logf(trackers ? "ERR images: %d trackers loaded, %d not: %s"
+                          : "ERR images: %d loaded, %d not: %s",
+                 loaded, failed, qPrintable(first_why));
           else
-            logf("images: %d loaded", loaded);
-          if (told)
-            told->setText(failed == 0
-                              ? QString("Remote images loaded: %1").arg(loaded)
-                              : QString("Remote images: %1 loaded, %2 not (%3)")
-                                    .arg(loaded).arg(failed).arg(first_why));
+            logf(trackers ? "images: %d trackers loaded" : "images: %d loaded",
+                 loaded);
+          if (load_guard) load_guard->setEnabled(true);
+          if (trackers_guard) trackers_guard->setEnabled(true);
+          if (!told) return;
+          if (trackers) {
+            told->setText(
+                failed == 0
+                    ? QString("Trackers loaded: %1").arg(loaded)
+                    : QString("Trackers: %1 loaded, %2 not (%3)")
+                          .arg(loaded).arg(failed).arg(first_why));
+          } else {
+            QString done =
+                failed == 0
+                    ? QString("Remote images loaded: %1").arg(loaded)
+                    : QString("Remote images: %1 loaded, %2 not (%3)")
+                          .arg(loaded).arg(failed).arg(first_why);
+            if (blocked_trackers > 0)
+              done += QString("; %1 trackers blocked").arg(blocked_trackers);
+            told->setText(done);
+          }
         }, Qt::QueuedConnection);
       }).detach();
-    });
-    if (automatic && !offline_)
+    };
+    if (load)
+      QObject::connect(load, &QPushButton::clicked, &window_,
+                       [run, normal] { run(normal, false); });
+    if (load_trackers)
+      QObject::connect(load_trackers, &QPushButton::clicked, &window_,
+                       [run, track] { run(track, true); });
+    if (automatic && !offline_ && load)
       QMetaObject::invokeMethod(load, "click", Qt::QueuedConnection);
     return bar;
   }
