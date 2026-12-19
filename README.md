@@ -54,13 +54,22 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build Hyades yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc26.
+This is a release candidate: version 1.0.0-rc27.
 
 ## Getting a package
 
-There are no ready-made Hyades packages yet. Build one on the machine that
-will use it with `make deb`, `make rpm` or `make appimage`, or build and run
-it from the source tree with `make` and `bin/hyades`.
+On Void Linux there is a signed package repository, with `hyades` and the
+`gprbuild` it needs to build:
+
+```sh
+echo 'repository=https://akamizi.github.io/void-hyades/current' \
+  | sudo tee /etc/xbps.d/20-hyades.conf
+sudo xbps-install -S hyades
+```
+
+On other systems, build one on the machine that will use it with
+`make deb`, `make rpm` or `make appimage`, or build and run it from the
+source tree with `make` and `bin/hyades`.
 
 ## Building
 
@@ -125,20 +134,13 @@ and checks. Built on a newer system, it runs only on systems as new.
 
 ### Void Linux
 
-There is no package for Void, but the program builds and runs there.
-Void has every library and the Ada compiler, not gprbuild, which is made
-first from AdaCore's sources:
+The program builds and runs there, and the repository above also carries
+`gprbuild`, which Void does not package. With the repository added:
 
 ```sh
-sudo xbps-install -S gcc-ada make git qt6-base-devel libetpan-devel \
-    gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
-    jansson-devel gnupg bogofilter
-for r in gprbuild xmlada gprconfig_kb; do
-    git clone --depth 1 --branch v25.0.0 https://github.com/AdaCore/$r.git
-done
-(cd gprbuild && ./bootstrap.sh --with-xmlada=../xmlada \
-    --with-kb=../gprconfig_kb --prefix=$HOME/.local)
-export PATH=$HOME/.local/bin:$PATH
+sudo xbps-install -S gcc-ada gprbuild make git qt6-base-devel \
+    libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel \
+    hunspell-devel jansson-devel gnupg bogofilter
 make
 make desktop
 ```
