@@ -11,7 +11,7 @@ project Hyades is
    Version    := External ("HY_VERSION", "dev");
 
    package Compiler is
-      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnatwa");
+      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnata", "-gnatwa");
       for Default_Switches ("C++") use
         ("-O2", "-g", "-std=c++17", "-fPIC",
          "-DHY_VERSION=""" & Version & """",
