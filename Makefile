@@ -16,7 +16,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all check run clean desktop deps deb rpm-deps rpm appimage
+.PHONY: all check prove run clean desktop deps deb rpm-deps rpm appimage
 
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
@@ -61,6 +61,13 @@ check:
 		../smtp_bridge.o ../spool_lock.o ../image_fetch.o ../gpg_shim.o \
 		-lhunspell-1.7 -lstdc++ -lgpgme -lcurl -letpan -lgnutls -lxml2 -ljansson
 	./obj/ada_test/boxes_test
+
+# The SPARK proof of the units marked SPARK_Mode. It needs gnatprove on PATH
+# and nothing else: the standalone FSF tarball of alire-project/GNAT-FSF-builds
+# is enough. Two provers and no step limit, because cvc5 alone hits the step
+# limit on this code and reports checks unproved that are proved.
+prove:
+	gnatprove -P hyades.gpr --prover=altergo,cvc5 --steps=0 --timeout=10
 
 # What building needs, on Debian.
 deps:

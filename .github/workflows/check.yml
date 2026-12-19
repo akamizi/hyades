@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: EUPL-1.2
+#
+# Build, tests and SPARK proof on every push to master and every pull
+# request. The Ada toolchain is not Ubuntu's (its gnat is too old for this
+# Ada 2022 code): pinned standalone tarballs from alire-project/GNAT-FSF-builds,
+# the same versions this project is developed and released with.
+
+name: check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ada toolchain
+        run: |
+          set -euo pipefail
+          base=https://github.com/alire-project/GNAT-FSF-builds/releases/download
+          mkdir -p "$HOME/opt/gnat" "$HOME/opt/gprbuild" "$HOME/opt/gnatprove"
+          curl -fsSL "$base/gnat-16.1.0-1/gnat-x86_64-linux-16.1.0-1.tar.gz" \
+            | tar xz -C "$HOME/opt/gnat" --strip-components=1
+          curl -fsSL "$base/gprbuild-26.0.0-1/gprbuild-x86_64-linux-26.0.0-1.tar.gz" \
+            | tar xz -C "$HOME/opt/gprbuild" --strip-components=1
+          curl -fsSL "$base/gnatprove-16.2.0-1/gnatprove-x86_64-linux-16.2.0-1.tar.gz" \
+            | tar xz -C "$HOME/opt/gnatprove" --strip-components=1
+
+      - name: System dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make qt6-base-dev \
+            libetpan-dev libgpgme-dev libcurl4-gnutls-dev libgnutls28-dev \
+            libxml2-dev libhunspell-dev libjansson-dev
+
+      - name: Build and tests
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/opt/gnat/bin:$HOME/opt/gprbuild/bin:/usr/local/bin:/usr/bin:/bin"
+          make check QT_INCLUDE=/usr/include/x86_64-linux-gnu/qt6
+
+      # gnatprove brings its own compiler, provers and gprbuild: its bin
+      # alone on PATH is enough, and no system Ada tool must interfere.
+      - name: SPARK proof
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/opt/gnatprove/bin:/usr/local/bin:/usr/bin:/bin"
+          make prove
