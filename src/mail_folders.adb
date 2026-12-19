@@ -11,6 +11,8 @@ with Mail_Log;
 
 package body Mail_Folders is
 
+   use type System.Address;
+
    package Dirs renames Ada.Directories;
    package Env renames Ada.Environment_Variables;
 
@@ -408,18 +410,33 @@ package body Mail_Folders is
       else Key & ".sbd");
 
    function Place (Folder : int; Buf : System.Address; Cap : int) return int is
-      Key    : constant String :=
-        To_String (Store.Item (Natural (Folder)).Key);
-      Inside : constant String := Key (Key'First + Root'Length + 1 .. Key'Last);
-      Slash  : constant Natural := Ada.Strings.Fixed.Index (Inside, "/");
-      Text   : constant String :=
-        (if Slash = 0 then Inside & Character'Val (9)
-         else Inside (Inside'First .. Slash - 1) & Character'Val (9)
-              & Stem (Inside (Slash + 1 .. Inside'Last)));
-      Target : String (1 .. Natural (Cap)) with Import, Address => Buf;
    begin
-      Target (1 .. Text'Length) := Text;
-      return int (Text'Length);
+      if Folder < 0 or else not Store.Has (Natural (Folder))
+        or else Cap <= 0 or else Buf = System.Null_Address
+      then
+         return 0;
+      end if;
+      declare
+         Key    : constant String :=
+           To_String (Store.Item (Natural (Folder)).Key);
+         Prefix : constant Natural := Root'Length + 1;
+         Inside : constant String :=
+           (if Key'Length > Prefix
+            then Key (Key'First + Prefix .. Key'Last) else "");
+         Slash  : constant Natural := Ada.Strings.Fixed.Index (Inside, "/");
+         Text   : constant String :=
+           (if Inside'Length = 0 then ""
+            elsif Slash = 0 then Inside & Character'Val (9)
+            else Inside (Inside'First .. Slash - 1) & Character'Val (9)
+                 & Stem (Inside (Slash + 1 .. Inside'Last)));
+         N      : constant Natural := Natural'Min (Text'Length, Natural (Cap));
+         Target : String (1 .. N) with Import, Address => Buf;
+      begin
+         if N > 0 then
+            Target := Text (Text'First .. Text'First + N - 1);
+         end if;
+         return int (N);
+      end;
    end Place;
 
    function Make_Folder
@@ -553,13 +570,18 @@ package body Mail_Folders is
       if Index < 0 or else not Store.Has (Natural (Index)) then
          return -1;
       end if;
+      if Cap <= 0 or else Buf = System.Null_Address then
+         return 0;
+      end if;
       declare
          F : constant Folder := Store.Item (Natural (Index));
          S : constant String := To_String (F.Name);
          N : constant Natural := Natural'Min (S'Length, Natural (Cap));
          Target : String (1 .. N) with Import, Address => Buf;
       begin
-         Target := S (S'First .. S'First + N - 1);
+         if N > 0 then
+            Target := S (S'First .. S'First + N - 1);
+         end if;
          Depth := int (F.Depth);
          return int (N);
       end;

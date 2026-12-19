@@ -32,6 +32,12 @@ check:
 	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
 		tests/privacy_test.cpp -o obj/privacy_test -lQt6Core
 	./obj/privacy_test
+	mkdir -p obj/ada_test
+	gcc -c -O2 -g src/spool_lock.c -o obj/ada_test/spool_lock.o
+	cd obj/ada_test && gnatmake -q -gnat2022 -O2 -g -I../../src \
+		-o ada_fixes_test ../../tests/ada_fixes_test.adb \
+		-largs spool_lock.o
+	./obj/ada_test/ada_fixes_test
 	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/wazoo_test.cpp \
 		-o obj/wazoo_test -lQt6Widgets -lQt6Gui -lQt6Core

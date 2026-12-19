@@ -15,4 +15,9 @@ package Mail_Pending is
    --  File was written in Goal by us: the server gets it at the next check.
    procedure Note_Copy (Goal, File : String);
 
+   --  Writes Name in Box's pending directory, replacing it atomically: the
+   --  record appears whole or not at all, and a failed write leaves any
+   --  previous one as it was. For Mail_Imap's Sent queue as well.
+   procedure Write_Record (Box, Name, Text : String);
+
 end Mail_Pending;

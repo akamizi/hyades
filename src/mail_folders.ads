@@ -46,7 +46,8 @@ package Mail_Folders is
    with Convention => C;
 
    --  An account's folder as "persona<TAB>place", the place relative to the
-   --  account and "" for the account's own line. Returns its length.
+   --  account and "" for the account's own line. Returns its length, at most
+   --  Cap; 0 for an invalid folder or no room.
    function Place (Folder : int; Buf : System.Address; Cap : int) return int
    with Convention => C;
 
@@ -58,7 +59,7 @@ package Mail_Folders is
    function Root return String;
 
    --  Writes the display name of folder Index (from 0) and returns its length,
-   --  or -1 past the last folder.
+   --  at most Cap, 0 for no room, or -1 past the last folder.
    function Folder_At
      (Index : int; Depth : out int; Buf : System.Address; Cap : int) return int
    with Convention => C;

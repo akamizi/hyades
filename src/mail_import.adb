@@ -22,13 +22,47 @@ package body Mail_Import is
    CR  : constant Character := Character'Val (13);
    Tab : constant Character := Character'Val (9);
 
+   --  One import job or one spool take at a time: both use the package's
+   --  Count, Skipped and Fresh_Name. The interface thread never waits on
+   --  this; a busy gate turns a request away instead.
+   protected Gate is
+      procedure Try_Import (Got : out Boolean);
+      procedure Try_Spool (Got : out Boolean);
+      procedure Release;
+   private
+      Busy : Boolean := False;
+   end Gate;
+
+   protected body Gate is
+      procedure Try_Import (Got : out Boolean) is
+      begin
+         Got := not Busy;
+         if Got then
+            Busy := True;
+         end if;
+      end Try_Import;
+
+      procedure Try_Spool (Got : out Boolean) is
+      begin
+         Got := not Busy;
+         if Got then
+            Busy := True;
+         end if;
+      end Try_Spool;
+
+      procedure Release is
+      begin
+         Busy := False;
+      end Release;
+   end Gate;
+
+   --  True only while the spool holds the gate: its errors go to the log,
+   --  not into the import window's lines.
+   Spool_Mode : Boolean := False;
+
    protected Channel is
       procedure Open;
       procedure Close;
-      --  For the spool, in the interface's thread: only with no import
-      --  running nor any of its lines left unread; Release lets it go.
-      procedure Claim (Got : out Boolean);
-      procedure Release;
       procedure Put (Line : String);
       procedure Take (Cap : Natural; Text : out Unbounded_String;
                       Busy : out Boolean);
@@ -52,21 +86,6 @@ package body Mail_Import is
       begin
          Running := False;
       end Close;
-
-      procedure Claim (Got : out Boolean) is
-      begin
-         Got := not Running and then Length (Lines) = 0;
-         if Got then
-            Running := True;
-            Stopping := False;
-         end if;
-      end Claim;
-
-      procedure Release is
-      begin
-         Lines := Null_Unbounded_String;  -- its lines are in the log already
-         Running := False;
-      end Release;
 
       procedure Put (Line : String) is
       begin
@@ -108,7 +127,9 @@ package body Mail_Import is
    procedure Problem (What : String) is
    begin
       Mail_Log.Write ("ERR import: " & What);
-      Channel.Put ("!" & Tab & Clean (What));
+      if not Spool_Mode then
+         Channel.Put ("!" & Tab & Clean (What));
+      end if;
    end Problem;
 
    function Trimmed (S : String) return String is
@@ -199,7 +220,7 @@ package body Mail_Import is
    procedure Progress (Box_Name : String) is
    begin
       Count := Count + 1;
-      if Count mod 500 = 0 then
+      if not Spool_Mode and then Count mod 500 = 0 then
          Channel.Put ("#" & Tab & Trimmed (Count'Image) & Tab & Clean (Box_Name));
       end if;
    end Progress;
@@ -210,6 +231,22 @@ package body Mail_Import is
       & (if Seen then "S" else ""));
 
    ----------------------------------------------------------------- mbox
+
+   --  Writes all of Data, for as long as the system takes short writes.
+   function Write_All (Fd : File_Descriptor; Data : String) return Boolean is
+      Sent : Natural := 0;
+      N    : Integer;
+   begin
+      while Sent < Data'Length loop
+         N := Write (Fd, Data (Data'First + Sent)'Address,
+                     Data'Length - Sent);
+         if N <= 0 then
+            return False;
+         end if;
+         Sent := Sent + N;
+      end loop;
+      return True;
+   end Write_All;
 
    --  One message going from an mbox to tmp/, then to cur/ with its flags.
    type Writer is record
@@ -293,9 +330,7 @@ package body Mail_Import is
             Header_State (W, Line);
          end if;
       end if;
-      if not W.Failed
-        and then Write (W.Fd, Full'Address, Full'Length) /= Full'Length
-      then
+      if not W.Failed and then not Write_All (W.Fd, Full) then
          W.Failed := True;
       end if;
    end Put_Line;
@@ -308,6 +343,7 @@ package body Mail_Import is
    begin
       if W.Fd /= Invalid_FD then
          Close (W.Fd);
+         W.Fd := Invalid_FD;
       end if;
       if W.Gone then
          Delete_File (Temp, Done);
@@ -336,6 +372,28 @@ package body Mail_Import is
       end;
    end Finish;
 
+   --  Drops a message that was being read when reading stopped or failed.
+   procedure Abort_Writer (W : in out Writer) is
+      Temp : constant String := To_String (W.Temp);
+      Done : Boolean;
+   begin
+      if W.Fd /= Invalid_FD then
+         Close (W.Fd);
+         W.Fd := Invalid_FD;
+      end if;
+      if Temp'Length > 0 and then Dirs.Exists (Temp) then
+         Delete_File (Temp, Done);
+      end if;
+      W.Temp := Null_Unbounded_String;
+      W.Header := True;
+      W.Seen := False;
+      W.Replied := False;
+      W.Flagged := False;
+      W.Gone := False;
+      W.Failed := False;
+      W.Has_State := False;
+   end Abort_Writer;
+
    --  A "From " line as mbox writers put before each message, with a time.
    function Separator (Line : String) return Boolean is
      (Line'Length > 5
@@ -346,15 +404,26 @@ package body Mail_Import is
    procedure Free is new Ada.Unchecked_Deallocation (String, Chunk);
 
    --  Default_Seen: for messages with no Status nor X-Mozilla-Status.
-   procedure Read_Mbox (Path, Box, Box_Name : String; Default_Seen : Boolean)
+   --  Ok is False on a read error or a cancelled read. Input_Fd lets the
+   --  spool read through its already locked descriptor; it is not closed.
+   procedure Read_Mbox
+     (Path, Box, Box_Name : String; Default_Seen : Boolean;
+      Ok : out Boolean;
+      Input_Fd : File_Descriptor := Invalid_FD)
    is
-      Fd         : constant File_Descriptor := Open_Read (Path, Binary);
-      Buf        : Chunk;
+      Owns_Fd : constant Boolean := Input_Fd = Invalid_FD;
+      Fd      : File_Descriptor :=
+        (if Owns_Fd then Open_Read (Path, Binary) else Input_Fd);
+      Buf        : Chunk := null;
       Carry      : Unbounded_String;
       Prev_Blank : Boolean := True;
       Started    : Boolean := False;
       Stop       : Boolean := False;
+      Read_Error : Boolean := False;
       W          : Writer;
+
+      function Cancelled return Boolean is
+        (not Spool_Mode and then Channel.Stopped);
 
       procedure Handle (Raw : String) is
          Line : constant String :=
@@ -364,11 +433,7 @@ package body Mail_Import is
          if Separator (Line) and then (Prev_Blank or else not Started) then
             if Started then
                Finish (W, Box, Box_Name, Default_Seen);
-            end if;
-            if Channel.Stopped then
                Started := False;
-               Stop := True;
-               return;
             end if;
             Begin_Message (W, Box);
             Started := True;
@@ -394,6 +459,7 @@ package body Mail_Import is
 
       N : Integer;
    begin
+      Ok := False;
       if Fd = Invalid_FD then
          Skipped := Skipped + 1;
          Problem ("cannot read " & Path);
@@ -401,13 +467,24 @@ package body Mail_Import is
       end if;
       Buf := new String (1 .. 1_048_576);
       loop
+         if Cancelled then
+            Stop := True;
+            exit;
+         end if;
          N := Read (Fd, Buf.all'Address, Buf'Length);
-         exit when N <= 0 or else Stop;
+         if N < 0 then
+            Read_Error := True;
+            exit;
+         end if;
+         exit when N = 0;
          declare
             I : Positive := 1;
          begin
             for J in 1 .. N loop
-               exit when Stop;
+               if Cancelled then
+                  Stop := True;
+                  exit;
+               end if;
                if Buf (J) = LF then
                   if Length (Carry) > 0 then
                      Append (Carry, Buf (I .. J - 1));
@@ -423,19 +500,51 @@ package body Mail_Import is
                Append (Carry, Buf (I .. N));
             end if;
          end;
+         exit when Stop;
       end loop;
-      if Length (Carry) > 0 and then not Stop then
-         Handle (To_String (Carry));
+
+      if Stop or else Read_Error then
+         if Started then
+            Abort_Writer (W);
+            Started := False;
+         end if;
+         if Read_Error then
+            Skipped := Skipped + 1;
+            Problem ("cannot read " & Path);
+         end if;
+         Ok := False;
+      else
+         if Length (Carry) > 0 then
+            Handle (To_String (Carry));
+         end if;
+         if Started then
+            Finish (W, Box, Box_Name, Default_Seen);
+            Started := False;
+         end if;
+         Ok := True;
       end if;
-      if Started then
-         Finish (W, Box, Box_Name, Default_Seen);
+      if Owns_Fd and then Fd /= Invalid_FD then
+         Close (Fd);
       end if;
-      Close (Fd);
-      Free (Buf);
+      Fd := Invalid_FD;
+      if Buf /= null then
+         Free (Buf);
+         Buf := null;
+      end if;
    exception
       when Error : others =>
-         Free (Buf);
-         Close (Fd);
+         Ok := False;
+         if Started then
+            Abort_Writer (W);
+         end if;
+         if Owns_Fd and then Fd /= Invalid_FD then
+            Close (Fd);
+         end if;
+         Fd := Invalid_FD;
+         if Buf /= null then
+            Free (Buf);
+            Buf := null;
+         end if;
          Problem (Path & ": " & Ada.Exceptions.Exception_Message (Error));
    end Read_Mbox;
 
@@ -459,7 +568,11 @@ package body Mail_Import is
       Before  : constant Natural := Count;
    begin
       Make_Box (Box);
-      Read_Mbox (Source, Box, Free_As, Default_Seen);
+      declare
+         Ok : Boolean;
+      begin
+         Read_Mbox (Source, Box, Free_As, Default_Seen, Ok);
+      end;
       Channel.Put ("+" & Tab & Clean (Free_As) & Tab
                    & Trimmed (Natural'Image (Count - Before)));
    end Mbox_Box;
@@ -521,7 +634,12 @@ package body Mail_Import is
                declare
                   Before : constant Natural := Count;
                begin
-                  Read_Mbox (Source & "/" & File, Into & "/" & As, As, False);
+                  declare
+                     Ok : Boolean;
+                  begin
+                     Read_Mbox (Source & "/" & File, Into & "/" & As, As,
+                                False, Ok);
+                  end;
                   Channel.Put ("+" & Tab & Clean (As) & Tab
                                & Trimmed (Natural'Image (Count - Before)));
                end;
@@ -666,8 +784,12 @@ package body Mail_Import is
       Buf := new String (1 .. 1_048_576);
       loop
          N := Read (Src, Buf.all'Address, Buf'Length);
-         exit when N <= 0;
-         if Write (Dst, Buf.all'Address, N) /= N then
+         if N < 0 then
+            Ok := False;
+            exit;
+         end if;
+         exit when N = 0;
+         if not Write_All (Dst, Buf (1 .. N)) then
             Ok := False;
             exit;
          end if;
@@ -841,7 +963,13 @@ package body Mail_Import is
                Problem (Ada.Exceptions.Exception_Information (Error));
          end;
          Channel.Close;
+         Gate.Release;
       end loop;
+   exception
+      when Error : others =>
+         Mail_Log.Write ("ERR import: " & Ada.Exceptions.Exception_Information (Error));
+         Channel.Close;
+         Gate.Release;
    end Worker;
 
    ----------------------------------------------------------------- spool
@@ -856,75 +984,224 @@ package body Mail_Import is
    with Import, Convention => C, External_Name => "gd_sync_under";
 
    function Take_Spool (Spool : System.Address; Len : int) return int is
-      Path  : String (1 .. Natural (Len)) with Import, Address => Spool;
-      Box   : constant String := Mail_Folders.Root & "/Local/INBOX";
-      C_Path : chars_ptr := New_String (Path);
-      C_Box  : chars_ptr := New_String (Box);
-      Lock  : aliased int := 0;
-      Fd    : int := -1;
-      Done  : int;
-      Got   : Boolean;
-      Taken : int := 0;
+      use type System.Address;
+      function Path_Text return String is
+      begin
+         if Len <= 0 or else Spool = System.Null_Address then
+            return "";
+         else
+            declare
+               S : String (1 .. Natural (Len)) with Import, Address => Spool;
+            begin
+               return S;
+            end;
+         end if;
+      end Path_Text;
+      Path       : constant String := Path_Text;
+      Box        : constant String := Mail_Folders.Root & "/Local/INBOX";
+      Stage      : Unbounded_String := Null_Unbounded_String;
+      C_Path     : chars_ptr := Null_Ptr;
+      C_Box      : chars_ptr := Null_Ptr;
+      Lock       : aliased int := 0;
+      Fd         : int := -1;
+      Done       : int;
+      Got        : Boolean := False;
+      Ok         : Boolean := False;
+      Owns_Gate  : Boolean := False;
+      Keep       : Boolean := False;  -- the spool is empty: files stay
+      Placement_Ok : Boolean := True;
+      Taken      : int := 0;
+      Moved      : Name_Lists.Vector;  -- files now in Box/cur
+
+      procedure Rollback is
+         Done_B : Boolean;
+      begin
+         if not Moved.Is_Empty then
+            for I in reverse Moved.First_Index .. Moved.Last_Index loop
+               declare
+                  File : constant String := Moved.Element (I);
+                  Src  : constant String := To_String (Stage) & "/cur/" & File;
+                  Dst  : constant String := Box & "/cur/" & File;
+               begin
+                  Rename_File (Dst, Src, Done_B);
+                  if not Done_B then
+                     Mail_Log.Write ("ERR spool: cannot put back " & File);
+                  end if;
+               end;
+            end loop;
+            Moved.Clear;
+         end if;
+      end Rollback;
+
+      procedure Clean_Up is
+      begin
+         if Length (Stage) > 0 and then Dirs.Exists (To_String (Stage)) then
+            begin
+               Dirs.Delete_Tree (To_String (Stage));
+            exception
+               when Error : others =>
+                  Mail_Log.Write ("ERR spool: staging: "
+                                  & Ada.Exceptions.Exception_Message (Error));
+            end;
+         end if;
+         if C_Path /= Null_Ptr then
+            Free (C_Path);
+            C_Path := Null_Ptr;
+         end if;
+         if C_Box /= Null_Ptr then
+            Free (C_Box);
+            C_Box := Null_Ptr;
+         end if;
+         if Owns_Gate then
+            Spool_Mode := False;
+            Gate.Release;
+            Owns_Gate := False;
+         end if;
+      end Clean_Up;
    begin
-      if Spool_Size (C_Path) <= 0 then  -- none, or empty: nothing to lock
-         Free (C_Path);
-         Free (C_Box);
+      if Path'Length = 0 then
          return 0;
       end if;
-      Channel.Claim (Got);
+      C_Path := New_String (Path);
+      if Spool_Size (C_Path) <= 0 then  -- none, or empty: nothing to lock
+         Free (C_Path);
+         C_Path := Null_Ptr;
+         return 0;
+      end if;
+      Gate.Try_Spool (Got);
       if not Got then  -- an import is running: next time
          Free (C_Path);
-         Free (C_Box);
+         C_Path := Null_Ptr;
          return -1;
       end if;
+      Owns_Gate := True;
+      Spool_Mode := True;
+      C_Box := New_String (Box);
       Fd := Spool_Lock (C_Path, Lock'Access);
       if Fd < 0 then
          Mail_Log.Write ("spool: " & Path & " is locked, or cannot be opened");
-         Channel.Release;
-         Free (C_Path);
-         Free (C_Box);
+         Fd := -1;
+         Clean_Up;
          return -1;
+      end if;
+      if Spool_Size (C_Path) <= 0 then  -- emptied before we got the lock
+         Done := Spool_Unlock (C_Path, Fd, Lock, 0);
+         Fd := -1;
+         Clean_Up;
+         return 0;
       end if;
       Count := 0;
       Skipped := 0;
-      Make_Box (Box);
-      Read_Mbox (Path, Box, "In", Default_Seen => False);
-      --  Emptied only with every message placed, and on the disk.
-      if Skipped = 0 and then Sync_Under (C_Box) /= 0 then
-         Done := Spool_Unlock (C_Path, Fd, Lock, 1);
-         Fd := -1;
-         if Done = 0 then
-            Mail_Log.Write ("ERR spool: " & Path & " could not be emptied");
+      loop
+         declare
+            Candidate : constant String :=
+              Mail_Folders.Root & "/Local/.import-spool-" & Fresh_Name;
+         begin
+            if not Dirs.Exists (Candidate) then
+               Stage := To_Unbounded_String (Candidate);
+               exit;
+            end if;
+         end;
+      end loop;
+      Make_Box (To_String (Stage));
+      Read_Mbox (Path, To_String (Stage), "In", False, Ok,
+                 File_Descriptor (Fd));
+      if Ok and then Skipped = 0 and then Count > 0 then
+         Make_Box (Box);
+         for File of Entries (To_String (Stage) & "/cur",
+                              Dirs.Ordinary_File)
+         loop
+            declare
+               Src    : constant String :=
+                 To_String (Stage) & "/cur/" & File;
+               Dst    : constant String := Box & "/cur/" & File;
+               Done_B : Boolean;
+            begin
+               if Dirs.Exists (Dst) then
+                  Mail_Log.Write ("ERR spool: " & Dst & " already exists");
+                  Placement_Ok := False;
+                  exit;
+               end if;
+               Rename_File (Src, Dst, Done_B);
+               if not Done_B then
+                  Mail_Log.Write ("ERR spool: cannot place " & File);
+                  Placement_Ok := False;
+                  exit;
+               end if;
+               Moved.Append (File);
+            end;
+         end loop;
+         if Placement_Ok and then Sync_Under (C_Box) = 0 then
+            Mail_Log.Write ("ERR spool: cannot sync " & Box);
+            Placement_Ok := False;
          end if;
-         Taken := int (Count);
-         Mail_Log.Write ("spool: " & Trimmed (Count'Image) & " messages from " & Path);
       else
          Mail_Log.Write ("ERR spool: " & Trimmed (Skipped'Image)
-                         & " messages not placed; " & Path & " left as it was");
+                         & " messages not placed; " & Path
+                         & " left as it was");
+         Placement_Ok := False;
+      end if;
+
+      if Placement_Ok then
+         Done := Spool_Unlock (C_Path, Fd, Lock, 1);
+         Fd := -1;
+         if Done < 0 then
+            Mail_Log.Write ("ERR spool: " & Path & " could not be emptied");
+            Rollback;
+            Taken := -1;
+         else
+            Keep := True;  -- the spool is empty; the placed files stay
+            Taken := int (Count);
+            if Done = 0 then
+               Mail_Log.Write ("ERR spool: " & Path
+                               & " emptied but not flushed");
+            else
+               Mail_Log.Write ("spool: " & Trimmed (Count'Image)
+                               & " messages from " & Path);
+            end if;
+         end if;
+      else
+         if not Moved.Is_Empty then
+            Rollback;
+         end if;
          Done := Spool_Unlock (C_Path, Fd, Lock, 0);  -- let go, as it was
          Fd := -1;
          Taken := -1;
       end if;
-      Channel.Release;
-      Free (C_Path);
-      Free (C_Box);
+      Clean_Up;
       return Taken;
    exception
       when Error : others =>
          Mail_Log.Write ("ERR spool: " & Ada.Exceptions.Exception_Message (Error));
+         if not Keep and then not Moved.Is_Empty then
+            Rollback;
+         end if;
          if Fd >= 0 then
             Done := Spool_Unlock (C_Path, Fd, Lock, 0);  -- left as it was
+            Fd := -1;
          end if;
-         Channel.Release;
+         Clean_Up;
          return -1;
    end Take_Spool;
 
    procedure Start (Config : System.Address; Len : int) is
-      C : String (1 .. Natural (Len)) with Import, Address => Config;
+      C     : String (1 .. Natural (Len)) with Import, Address => Config;
+      Got   : Boolean;
+      Owned : Boolean := False;
    begin
+      Gate.Try_Import (Got);
+      if not Got then
+         Channel.Put ("!" & Tab & "an import is already running");
+         return;
+      end if;
+      Owned := True;
       Worker.Run (C);
+      Owned := False;
    exception
       when others =>
+         if Owned then
+            Gate.Release;
+         end if;
          Channel.Put ("!" & Tab & "the import could not start");
    end Start;
 

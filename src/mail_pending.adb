@@ -5,6 +5,7 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with GNAT.OS_Lib;
+with Interfaces.C; use Interfaces.C;
 
 with Mail_Folders;
 with Mail_Log;
@@ -16,6 +17,9 @@ package body Mail_Pending is
 
    Pending : constant String := "/.grumpydove-pending";
    LF      : constant Character := Character'Val (10);
+
+   function Sync (Fd : int) return int
+   with Import, Convention => C, External_Name => "fsync";
 
    function Starts (S, Head : String) return Boolean is
      (S'Length >= Head'Length
@@ -66,17 +70,30 @@ package body Mail_Pending is
 
    function Read_Text (Path : String) return String is
       use GNAT.OS_Lib;
-      Fd : constant File_Descriptor := Open_Read (Path, Binary);
+      Fd   : constant File_Descriptor := Open_Read (Path, Binary);
+      Size : Long_Integer;
    begin
       if Fd = Invalid_FD then
          return "";
       end if;
-      declare
-         Data : String (1 .. Natural (File_Length (Fd)));
-         Got  : constant Integer := Read (Fd, Data'Address, Data'Length);
-      begin
+      Size := File_Length (Fd);
+      if Size <= 0 then
          Close (Fd);
-         return Data (1 .. Natural'Max (Got, 0));
+         return "";
+      end if;
+      declare
+         Data : String (1 .. Natural (Size));
+         Got  : Natural := 0;
+         N    : Integer;
+      begin
+         while Got < Data'Length loop
+            N := Read (Fd, Data (Data'First + Got)'Address,
+                       Data'Length - Got);
+            exit when N <= 0;
+            Got := Got + N;
+         end loop;
+         Close (Fd);
+         return Data (1 .. Got);
       end;
    end Read_Text;
 
@@ -196,22 +213,49 @@ package body Mail_Pending is
       end if;
    end Remember;
 
-   procedure Write (Box, Name, Text : String) is
+   procedure Write_Record (Box, Name, Text : String) is
       use GNAT.OS_Lib;
-      Fd   : File_Descriptor;
-      Size : Integer;
+      Dir    : constant String := Box & Pending;
+      Final  : constant String := Dir & "/" & Name;
+      Temp   : constant String := Final & ".tmp";
+      Fd     : File_Descriptor := Invalid_FD;
+      Written : Natural := 0;
+      N      : Integer;
+      Done   : Boolean;
    begin
-      Dirs.Create_Path (Box & Pending);
-      Fd := Create_File (Box & Pending & "/" & Name, Binary);
+      Dirs.Create_Path (Dir);
+      Fd := Create_File (Temp, Binary);
       if Fd = Invalid_FD then
          raise Program_Error with "cannot write " & Name;
       end if;
-      Size := Write (Fd, Text'Address, Text'Length);
-      Close (Fd);
-      if Size /= Text'Length then
-         raise Program_Error with "cannot write " & Name;
+      while Written < Text'Length loop
+         N := Write (Fd, Text (Text'First + Written)'Address,
+                     Text'Length - Written);
+         if N <= 0 then
+            raise Program_Error with "cannot write " & Name;
+         end if;
+         Written := Written + N;
+      end loop;
+      if Sync (int (Fd)) /= 0 then
+         raise Program_Error with "cannot sync " & Name;
       end if;
-   end Write;
+      Close (Fd);
+      Fd := Invalid_FD;
+      Rename_File (Temp, Final, Done);
+      if not Done then
+         raise Program_Error with "cannot place " & Name;
+      end if;
+   exception
+      when others =>
+         if Fd /= Invalid_FD then
+            Close (Fd);
+            Fd := Invalid_FD;
+         end if;
+         if Dirs.Exists (Temp) then
+            Delete_File (Temp, Done);
+         end if;
+         raise;
+   end Write_Record;
 
    procedure Remove (Box, Name : String) is
    begin
@@ -232,7 +276,7 @@ package body Mail_Pending is
          Mail_Log.Write ("pending: " & Path & " is still moving, its flag goes with it");
       elsif Uid /= "" and then In_Account (Path) then
          Remove (Box, Uid & (if Seen then ".unseen" else ".seen"));
-         Write (Box, Uid & (if Seen then ".seen" else ".unseen"), "");
+         Write_Record (Box, Uid & (if Seen then ".seen" else ".unseen"), "");
       end if;
    exception
       when Error : others =>
@@ -265,14 +309,14 @@ package body Mail_Pending is
                   Moves_Of.Reference (Account_Of (Was)).Exclude (Base_Of (File));
                end if;
             else
-               Write (Home, Uid & ".move", Goal & LF & Base_Of (File));
+               Write_Record (Home, Uid & ".move", Goal & LF & Base_Of (File));
                Remember (Home, Uid & ".move", Base_Of (File));
             end if;
          end;
       end if;
       --  From elsewhere the server has no copy yet: the file goes up from Goal.
       if In_Account (Goal) and then (Carried or else not Same) then
-         Write (Goal, File & ".append", File);
+         Write_Record (Goal, File & ".append", File);
       end if;
    exception
       when Error : others =>
@@ -282,7 +326,7 @@ package body Mail_Pending is
    procedure Note_Copy (Goal, File : String) is
    begin
       if In_Account (Goal) then
-         Write (Goal, File & ".append", File);
+         Write_Record (Goal, File & ".append", File);
       end if;
    exception
       when Error : others =>

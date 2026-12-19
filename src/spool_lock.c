@@ -65,17 +65,22 @@ int gd_spool_lock(const char *spool, int *dotlock) {
 }
 
 /* Empties the spool when asked (all of it read and placed), then lets it
-   go. */
+   go. Returns -1 if the spool could not be truncated and is still as it
+   was, 0 if it was emptied but not flushed to disk, 1 when all went well. */
 int gd_spool_unlock(const char *spool, int fd, int dotlock, int empty) {
   char lock[PATH_MAX];
-  int ok = 1;
+  int state = 1;
 
-  if (empty && ftruncate(fd, 0) != 0) ok = 0;
-  if (empty && fsync(fd) != 0) ok = 0;
+  if (empty) {
+    if (ftruncate(fd, 0) != 0)
+      state = -1;
+    else if (fsync(fd) != 0)
+      state = 0;
+  }
   close(fd); /* the fcntl lock goes with it */
   if (dotlock && snprintf(lock, sizeof lock, "%s.lock", spool) < (int)sizeof lock)
     unlink(lock);
-  return ok;
+  return state;
 }
 
 /* The spool's size, or -1 if there is none. */

@@ -16,6 +16,7 @@ with Interfaces.C.Strings;
 with Mail_Folders;
 with Mail_Junk;
 with Mail_Log;
+with Mail_Pending;
 
 package body Mail_Imap is
 
@@ -574,18 +575,30 @@ package body Mail_Imap is
 
    function Read_File (Path : String) return String is
       use GNAT.OS_Lib;
-      Fd : constant File_Descriptor := Open_Read (Path, Binary);
+      Fd   : constant File_Descriptor := Open_Read (Path, Binary);
+      Size : Long_Integer;
    begin
       if Fd = Invalid_FD then
          return "";
       end if;
-      declare
-         Size : constant Natural := Natural (File_Length (Fd));
-         Data : String (1 .. Size);
-         Got  : constant Integer := Read (Fd, Data'Address, Size);
-      begin
+      Size := File_Length (Fd);
+      if Size <= 0 then
          Close (Fd);
-         return Data (1 .. Natural'Max (Got, 0));
+         return "";
+      end if;
+      declare
+         Data : String (1 .. Natural (Size));
+         Got  : Natural := 0;
+         N    : Integer;
+      begin
+         while Got < Data'Length loop
+            N := Read (Fd, Data (Data'First + Got)'Address,
+                       Data'Length - Got);
+            exit when N <= 0;
+            Got := Got + N;
+         end loop;
+         Close (Fd);
+         return Data (1 .. Got);
       end;
    end Read_File;
 
@@ -619,7 +632,16 @@ package body Mail_Imap is
                        [Ordinary_File => True, others => False]);
          while More_Entries (Search) loop
             Get_Next_Entry (Search, Item);
-            Result.Include (Simple_Name (Item));
+            declare
+               Name : constant String := Simple_Name (Item);
+            begin
+               --  Write_Record's half-made file is not a record yet.
+               if Name'Length < 4
+                 or else Name (Name'Last - 3 .. Name'Last) /= ".tmp"
+               then
+                  Result.Include (Name);
+               end if;
+            end;
          end loop;
          End_Search (Search);
       end if;
@@ -749,11 +771,18 @@ package body Mail_Imap is
          Path  : constant String := Dir & Pending & "/" & File;
          Dot   : constant Natural :=
            Ada.Strings.Fixed.Index (File, ".", Ada.Strings.Backward);
-         Stem  : constant String := File (File'First .. Dot - 1);
-         Kind  : constant String := File (Dot + 1 .. File'Last);
+         Stem  : constant String :=
+           (if Dot <= File'First then "" else File (File'First .. Dot - 1));
+         Kind  : constant String :=
+           (if Dot = 0 or else Dot >= File'Last then ""
+            else File (Dot + 1 .. File'Last));
          Ok    : Boolean := False;
          Done  : Boolean;
       begin
+         if Stem = "" or else Kind = "" then
+            Delete_File (Path, Done);  -- not one of ours
+            return;
+         end if;
          if Kind = "seen" or else Kind = "unseen" then
             Ok := C_Store (S, Stem,
                            (if Kind = "seen" then 1 else 0),
@@ -872,8 +901,11 @@ package body Mail_Imap is
             Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
          end if;
       exception
-         when Constraint_Error =>
-            Delete_File (Path, Done);  -- a name that is no UID
+         when Error : others =>
+            --  Leave it for the next check rather than lose it to a read
+            --  or parse failure.
+            Channel.Put ("!" & Tab & Clean (Name) & ": "
+                         & Ada.Exceptions.Exception_Message (Error));
       end Run;
    begin
       for File of Pending_Files (Dir) loop
@@ -2045,18 +2077,9 @@ package body Mail_Imap is
    procedure Create (Config : System.Address; Len : int) renames Start;
 
    procedure Queue_Sent (Persona, Wire_Text, Name : String) is
-      use GNAT.OS_Lib;
-      Dir : constant String := Mail_Folders.Root & "/" & Persona & Pending;
-      Fd  : File_Descriptor;
-      Ok  : Integer;
    begin
-      Ada.Directories.Create_Path (Dir);
-      Fd := Create_File (Dir & "/" & Name & ".append", Binary);
-      if Fd /= Invalid_FD then
-         Ok := Write (Fd, Wire_Text'Address, Wire_Text'Length);
-         Close (Fd);
-         pragma Unreferenced (Ok);
-      end if;
+      Mail_Pending.Write_Record
+        (Mail_Folders.Root & "/" & Persona, Name & ".append", Wire_Text);
    end Queue_Sent;
 
    function Poll (Buf : System.Address; Cap : int; Running : out int) return int
