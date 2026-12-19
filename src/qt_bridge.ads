@@ -114,6 +114,9 @@ package Qt_Bridge is
       Items  : System.Address; Items_Len : int)
    with Convention => C;
 
+   type Set_Trash_Fn is access procedure (Folder, Mark_Read : int)
+   with Convention => C;
+
    function Run
      (Folder    : Folder_Fn;
       Open      : Open_Fn;
@@ -170,7 +173,8 @@ package Qt_Bridge is
       Status      : Set_Fn;
       Send_At     : Set_Fn;
       Due         : Place_Fn;
-      Purge       : Row_Of_Fn) return int
+      Purge       : Row_Of_Fn;
+      Set_Trash   : Set_Trash_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

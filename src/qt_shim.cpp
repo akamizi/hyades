@@ -128,6 +128,7 @@ struct Callbacks {
   gd_set_fn send_at;
   gd_place_fn due;
   gd_row_of_fn purge;
+  gd_trash_fn set_trash;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -1281,6 +1282,7 @@ class Interface {
     loadFolders();
     fillTree();
     fillFolderMenus();
+    updateTrash();
   }
 
   // Menus may be on the screen when mail arrives: deleteLater, not delete.
@@ -2646,6 +2648,7 @@ class Interface {
     warn_unread_ = o.value("warn/unread", true).toBool();
     warn_queued_ = o.value("warn/queued", true).toBool();
     warn_trash_ = o.value("warn/trash", true).toBool();
+    trash_read_ = o.value("view/trashread", true).toBool();
     warn_subject_ = o.value("warn/subject", true).toBool();
     warn_quit_ = o.value("warn/quit", true).toBool();
     wrap_ = o.value("compose/wrap", true).toBool();
@@ -2718,6 +2721,7 @@ class Interface {
     spelling.original = o.value("spell/original", true).toBool();
     spelling.warn = o.value("spell/warn", false).toBool();
     loadLabels();
+    updateTrash();
   }
 
   void applyDisplay() {
@@ -2966,6 +2970,8 @@ class Interface {
     f->addRow("Mark previewed messages as read after:", v_read);
     QCheckBox *v_next = check(f, "Automatically open next message", open_next_);
     QCheckBox *v_zoom = check(f, "Zoom windows when opening", zoom_);
+    QCheckBox *v_trash_read =
+        check(f, "Mark messages moved to Trash as read", trash_read_);
 
     f = page("Mailboxes", "Mailbox windows.");
     f->addRow(new QLabel("Show Mailbox Columns:"));
@@ -3273,6 +3279,7 @@ class Interface {
     preview_secs_ = v_read->value();
     o.setValue("view/previewread", preview_secs_);
     keep("view/opennext", v_next, open_next_);
+    keep("view/trashread", v_trash_read, trash_read_);
     keep("view/zoom", v_zoom, zoom_);
     for (int column = 0; column < Columns; ++column)
       keep(qPrintable(QString("box/column%1").arg(column)), columns[column],
@@ -3292,6 +3299,7 @@ class Interface {
     keep("junk/add", j_add, junk_add_);
     if (junk_on_ && !junk_was_on) trainJunk();  // the first lessons, from what is here
     fillTree();
+    updateTrash();
     uuencode_ = a_method->currentIndex() == 1;
     o.setValue("attach/uuencode", uuencode_);
     attach_dir_ = a_dir->text();
@@ -4130,6 +4138,11 @@ class Interface {
     for (int i : shown)
       if (folders[i].name == name) return i;
     return -1;
+  }
+
+  // Tells Ada which mailbox is Trash and whether moves into it mark read.
+  void updateTrash() {
+    cb_.set_trash(folderNamed("Trash"), trash_read_ ? 1 : 0);
   }
 
   // The folder of the mailbox window that a pointer in views_ belongs to.
@@ -10397,6 +10410,7 @@ class Interface {
        to_into_cc_ = false;
   int win_width_ = 80, win_height_ = 20, preview_secs_ = 2;
   bool preview_ = false, open_next_ = false, zoom_ = false;
+  bool trash_read_ = true;  // Options > Viewing Mail: moved to Trash is read
   bool column_shown_[Columns] = {true, true, true, true, true, true, true, true, true};
   bool grid_ = false, count_selected_ = false, close_with_box_ = false,
        fumlub_ = false, drag_transfer_ = true, drag_select_ = true,
@@ -10546,7 +10560,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
            gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread,
                       gd_set_fn status, gd_set_fn send_at, gd_place_fn due,
-                      gd_row_of_fn purge) {
+                      gd_row_of_fn purge, gd_trash_fn set_trash) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -10578,7 +10592,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
                   has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
-                  unread, status, send_at, due, purge});
+                  unread, status, send_at, due, purge, set_trash});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

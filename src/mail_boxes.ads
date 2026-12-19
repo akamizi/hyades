@@ -135,6 +135,13 @@ package Mail_Boxes is
    procedure Commit (Folder : int)
    with Convention => C;
 
+   --  Which mailbox is Trash, and whether a message moved into it is
+   --  marked read. Set from C++ when the folders are read and when the
+   --  option changes; a folder keeps its number for as long as the
+   --  program runs, so the number stays valid.
+   procedure Set_Trash (Folder, Mark_Read : int)
+   with Convention => C;
+
    --  Unlinks every message of the mailbox; returns how many went.
    function Empty (Folder : int) return int
    with Convention => C;

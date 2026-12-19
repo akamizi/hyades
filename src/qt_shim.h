@@ -29,6 +29,7 @@ typedef int (*gd_compose_fn)(int out_box, const char *sheet, int len,
                              int origin_id, int draft, char *status, int cap);
 typedef int (*gd_id_of_fn)(int folder, int row);
 typedef int (*gd_row_of_fn)(int folder, int id);
+typedef void (*gd_trash_fn)(int folder, int mark_read);
 typedef void (*gd_find_start_fn)(const char *query, int len);
 typedef int (*gd_find_poll_fn)(char *buf, int cap, int *running);
 typedef void (*gd_find_cancel_fn)(void);
@@ -71,7 +72,7 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html,
            gd_text_fn images, gd_text_fn attachments, gd_text_fn path,
            gd_can_hold_fn unread, gd_set_fn status, gd_set_fn send_at,
-           gd_place_fn due, gd_row_of_fn purge);
+           gd_place_fn due, gd_row_of_fn purge, gd_trash_fn set_trash);
 
 #ifdef __cplusplus
 }

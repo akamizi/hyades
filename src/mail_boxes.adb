@@ -99,6 +99,11 @@ package body Mail_Boxes is
 
    Sort_Down   : Boolean := False;
 
+   --  Set from C++: which mailbox is Trash, and whether a message moved
+   --  into it is marked read (Options > Viewing Mail).
+   Trash_Folder : int := -1;
+   Trash_Mark   : Boolean := False;
+
    procedure Report (What : String) is
    begin
       Mail_Log.Write ("ERR mailbox: " & What);
@@ -1216,6 +1221,12 @@ package body Mail_Boxes is
          Report (Ada.Exceptions.Exception_Information (Error));
    end Set_Status;
 
+   procedure Set_Trash (Folder, Mark_Read : int) is
+   begin
+      Trash_Folder := Folder;
+      Trash_Mark := Mark_Read /= 0;
+   end Set_Trash;
+
    function Move (Folder, Id, Target : int) return int is
    begin
       declare
@@ -1223,7 +1234,11 @@ package body Mail_Boxes is
       Goal : constant String := Mail_Folders.Path_Of (Target);
       M    : Message := B.Messages (Positive (Id));
       Was  : constant String := To_String (M.Path);
-      Now  : constant String := Goal & "/cur/" & File_Part (Was);
+      Name : constant String :=
+        (if Target = Trash_Folder and then Trash_Mark
+         then Flagged (File_Part (Was), True)
+         else File_Part (Was));
+      Now  : constant String := Goal & "/cur/" & Name;
       begin
       if Goal = "" or else Folder = Target or else M.Gone then
          Report ("cannot move " & Was & " to folder" & Target'Image);
@@ -1239,6 +1254,9 @@ package body Mail_Boxes is
       if Boxes (Target) /= null then
          M.Gone := False;
          M.Path := To_Unbounded_String (Now);
+         if Target = Trash_Folder and then Trash_Mark then
+            M.Status := Status_Of (Name, False);
+         end if;
          Boxes (Target).Messages.Append (M);
          Boxes (Target).Total := Boxes (Target).Total + long (M.Size_K);
       end if;
