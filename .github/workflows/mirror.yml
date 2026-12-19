@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: EUPL-1.2
+#
+# One-way mirror to Codefloe: every push to master and every tag v* is
+# pushed again to ssh://git@codefloe.com/mizi/hyades.git, branches and tags
+# alike; refs that exist only on Codefloe are removed at the next run.
+# GitHub is the only writer: do not push to Codefloe by hand.
+#
+# Needs the secret CODEFLOE_SSH_KEY: the private half of an ed25519 key
+# whose public half is a deploy key with write access on mizi/hyades.
+
+name: mirror
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-codefloe
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror to Codefloe
+        env:
+          SSH_KEY: ${{ secrets.CODEFLOE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # Codefloe's host key, pinned on 2026-12-19; check it with
+          # ssh-keyscan -t ed25519 codefloe.com before trusting this file.
+          printf '%s\n' 'codefloe.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF0iVzx4KlQQGYTrEmXBaBQstbwMowbgAEXziPk5DST5' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          # All of GitHub's branches and tags as local refs, and nothing
+          # else: --mirror pushes exactly these and prunes the rest.
+          git fetch origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+          git for-each-ref --format='delete %(refname)' refs/remotes refs/pull \
+            | git update-ref --stdin
+          git remote add codefloe ssh://git@codefloe.com/mizi/hyades.git
+          git push --mirror codefloe
