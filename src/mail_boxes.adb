@@ -458,25 +458,67 @@ package body Mail_Boxes is
                  & Ada.Exceptions.Exception_Information (Error));
    end Append_Summary;
 
+   function Sync (Fd : int) return int
+   with Import, Convention => C, External_Name => "fsync";
+
+   --  The directory synced as well, so a rename survives a crash: without
+   --  it the file is safe but its new name may be lost.
+   function Synced (Dir : String) return Boolean is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Dir, Binary);
+      Ok : Boolean;
+   begin
+      if Fd = Invalid_FD then
+         return False;
+      end if;
+      Ok := Sync (int (Fd)) = 0;
+      Close (Fd);
+      return Ok;
+   end Synced;
+
    procedure Write_Summary (Dir : String; B : Box_Access) is
-      use Ada.Text_IO;
+      use GNAT.OS_Lib;
       Path : constant String := Dir & Summary_Name;
       Temp : constant String := Path & ".tmp";
-      File : File_Type;
-      Done : Boolean;
+      LF   : constant Character := Character'Val (10);
+      Fd   : File_Descriptor := Invalid_FD;
+      Ok   : Boolean := False;
    begin
-      Create (File, Out_File, Temp);
-      Put_Line (File, Summary_Head);
-      for M of B.Messages loop
-         Put_Line (File, Entry_Line (Base_Of (File_Part (To_String (M.Path))), M));
-      end loop;
-      Close (File);
-      GNAT.OS_Lib.Rename_File (Temp, Path, Done);
-      if not Done then
-         Report ("cannot rename " & Temp);
+      Fd := Create_File (Temp, Binary);
+      if Fd = Invalid_FD then
+         Report ("cannot create " & Temp);
+         return;
+      end if;
+      declare
+         Text : Unbounded_String := To_Unbounded_String (Summary_Head & LF);
+      begin
+         for M of B.Messages loop
+            Append
+              (Text,
+               Entry_Line (Base_Of (File_Part (To_String (M.Path))), M) & LF);
+         end loop;
+         declare
+            Flat : constant String := To_String (Text);
+         begin
+            Ok := Write (Fd, Flat'Address, Flat'Length) = Flat'Length
+              and then Sync (int (Fd)) = 0;
+         end;
+      end;
+      Close (Fd);
+      Fd := Invalid_FD;
+      if Ok then
+         Rename_File (Temp, Path, Ok);
+      end if;
+      if Ok and then not Synced (Dir) then
+         Report ("cannot sync " & Dir);
+      elsif not Ok then
+         Report ("cannot write " & Path);
       end if;
    exception
       when Error : others =>
+         if Fd /= Invalid_FD then
+            Close (Fd);
+         end if;
          Report ("cannot write " & Path & ": "
                  & Ada.Exceptions.Exception_Information (Error));
    end Write_Summary;
@@ -955,9 +997,6 @@ package body Mail_Boxes is
       when Error : others =>
          Report (Ada.Exceptions.Exception_Information (Error));
    end Mark_Read;
-
-   function Sync (Fd : int) return int
-   with Import, Convention => C, External_Name => "fsync";
 
    --  Replaces field Name (lower case) by Line, or removes it if Line is "".
    --  The file on disk changes in one rename, or not at all.

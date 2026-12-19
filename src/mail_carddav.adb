@@ -560,6 +560,24 @@ package body Mail_Carddav is
       End_Search (Search);
    end Scan_Local;
 
+   function Fsync (Fd : int) return int
+   with Import, Convention => C, External_Name => "fsync";
+
+   --  The directory synced as well, so a rename survives a crash: without
+   --  it the file is safe but its new name may be lost.
+   function Synced (Dir : String) return Boolean is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Dir, Binary);
+      Ok : Boolean;
+   begin
+      if Fd = Invalid_FD then
+         return False;
+      end if;
+      Ok := Fsync (int (Fd)) = 0;
+      Close (Fd);
+      return Ok;
+   end Synced;
+
    procedure Store (Dir, Resource, Etag, Data : String) is
       use GNAT.OS_Lib;
       Final : constant String :=
@@ -571,10 +589,14 @@ package body Mail_Carddav is
       if Fd = Invalid_FD then
          raise Program_Error with "cannot write in the address book";
       end if;
-      Ok := Write (Fd, Data'Address, Data'Length) = Data'Length;
+      Ok := Write (Fd, Data'Address, Data'Length) = Data'Length
+        and then Fsync (int (Fd)) = 0;
       Close (Fd);
       if Ok then
          Rename_File (Temp, Final, Ok);
+      end if;
+      if Ok and then not Synced (Dir) then
+         raise Program_Error with "cannot sync the address book";
       end if;
       if not Ok then
          Delete_File (Temp, Ok);

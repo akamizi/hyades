@@ -21,6 +21,21 @@ package body Mail_Pending is
    function Sync (Fd : int) return int
    with Import, Convention => C, External_Name => "fsync";
 
+   --  The directory synced as well, so a rename survives a crash: without
+   --  it the file is safe but its new name may be lost.
+   function Synced (Dir : String) return Boolean is
+      use GNAT.OS_Lib;
+      Fd : constant File_Descriptor := Open_Read (Dir, Binary);
+      Ok : Boolean;
+   begin
+      if Fd = Invalid_FD then
+         return False;
+      end if;
+      Ok := Sync (int (Fd)) = 0;
+      Close (Fd);
+      return Ok;
+   end Synced;
+
    function Starts (S, Head : String) return Boolean is
      (S'Length >= Head'Length
       and then S (S'First .. S'First + Head'Length - 1) = Head);
@@ -244,6 +259,9 @@ package body Mail_Pending is
       Rename_File (Temp, Final, Done);
       if not Done then
          raise Program_Error with "cannot place " & Name;
+      end if;
+      if not Synced (Dir) then
+         raise Program_Error with "cannot sync " & Dir;
       end if;
    exception
       when others =>
