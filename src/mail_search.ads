@@ -14,6 +14,8 @@ package Mail_Search with SPARK_Mode is
    --  An empty Needle holds only for Not_Contains.
    function Holds (Text, Needle : String; Match : Match_Kind) return Boolean
    with Pre => Text'First >= 1 and then Text'Last <= Max_Length
-               and then Needle'First >= 1 and then Needle'Last <= Max_Length;
+               and then Needle'First >= 1 and then Needle'Last <= Max_Length,
+        Post => (if Needle'Length = 0 or else Needle'Length > Text'Length
+                 then Holds'Result = (Match = Not_Contains));
 
 end Mail_Search;

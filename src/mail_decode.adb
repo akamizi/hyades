@@ -88,6 +88,10 @@ package body Mail_Decode with SPARK_Mode is
                Last := Natural'Min (K - 1, Raw'Last);
                if Last = 0 then
                   First := Raw'First;
+               else
+                  --  Clamp so that the returned slice is never backwards,
+                  --  even if Name itself contained a line feed.
+                  First := Positive'Min (I + Name'Length + 1, Last + 1);
                end if;
             end;
             return;

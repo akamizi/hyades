@@ -24,19 +24,23 @@ package Mail_Decode with SPARK_Mode is
      (Raw, Name : String; First : out Positive; Last : out Natural)
    with Pre  => Sane (Raw) and then Name'First = 1
                 and then Name'Length in 1 .. 100,
-        Post => Last = 0 or else (First >= Raw'First and then Last <= Raw'Last);
+        Post => (if Last = 0
+                 then First = Raw'First
+                 else First >= Raw'First
+                      and then First <= Last + 1
+                      and then Last <= Raw'Last);
 
    --  Quoted-printable; In_Header also reads '_' as a space (RFC 2047).
    procedure From_Quoted
      (S : String; In_Header : Boolean; Result : out String; Last : out Natural)
    with Pre  => Sane (S) and then Result'First = 1
                 and then Result'Length >= S'Length,
-        Post => Last <= S'Length;
+        Post => Last <= S'Length and then Last <= Result'Length;
 
    --  Base64; characters outside the alphabet are skipped.
    procedure From_Base64 (S : String; Result : out String; Last : out Natural)
    with Pre  => Sane (S) and then Result'First = 1
                 and then Result'Length >= S'Length,
-        Post => Last <= S'Length;
+        Post => Last <= S'Length and then Last <= Result'Length;
 
 end Mail_Decode;
