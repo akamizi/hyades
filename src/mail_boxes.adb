@@ -1,7 +1,9 @@
 with Ada.Calendar;
 with Ada.Calendar.Formatting;
 with Ada.Characters.Handling;
+with Ada.Containers;
 with Ada.Containers.Generic_Array_Sort;
+with Ada.Containers.Hashed_Maps;
 with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Vectors;
 with Ada.Directories;
@@ -56,9 +58,18 @@ package body Mail_Boxes is
      (Key_Type => String, Element_Type => Positive, Hash => Ada.Strings.Hash,
       Equivalent_Keys => "=");
 
+   function Id_Hash (Id : Positive) return Ada.Containers.Hash_Type is
+     (Ada.Containers.Hash_Type (Id));
+
+   --  Row_Of's inverse of Order, kept in step with it.
+   package Row_Maps is new Ada.Containers.Hashed_Maps
+     (Key_Type => Positive, Element_Type => Positive, Hash => Id_Hash,
+      Equivalent_Keys => "=");
+
    type Box is record
       Messages : Message_Vectors.Vector;
       Order    : Order_Access;
+      Rows     : Row_Maps.Map;
       Total    : long := 0;
       --  Id_Named's index of Messages (1 .. Named): Ids never move, and the
       --  vector only grows, so the index only grows with it.
@@ -66,8 +77,22 @@ package body Mail_Boxes is
       Named    : Natural := 0;
    end record;
    type Box_Access is access Box;
+   procedure Free_Box is new Ada.Unchecked_Deallocation (Box, Box_Access);
 
    Boxes : array (int range 0 .. 4095) of Box_Access;
+
+   --  Unread's counts, reused while cur and new are untouched: a delivery,
+   --  a flag's rename or a removal moves the directory's mtime.  The path
+   --  is kept because a folder keeps its number across a rename.
+   type Unread_Mark is record
+      Path      : Unbounded_String;
+      Cur_Stamp : Ada.Calendar.Time;
+      New_Stamp : Ada.Calendar.Time;
+      Count     : Natural := 0;
+      Valid     : Boolean := False;
+   end record;
+
+   Unread_Cache : array (int range 0 .. 4095) of Unread_Mark;
 
    Bullet : constant String :=
      Character'Val (16#E2#) & Character'Val (16#80#) & Character'Val (16#A2#);
@@ -538,6 +563,15 @@ package body Mail_Boxes is
       Array_Type   => Order_Array,
       "<"          => Earlier);
 
+   --  Row_Of's inverse of Order, rebuilt wherever Order changes.
+   procedure Index_Rows (B : Box_Access) is
+   begin
+      B.Rows.Clear;
+      for I in B.Order'Range loop
+         B.Rows.Include (B.Order (I), I);
+      end loop;
+   end Index_Rows;
+
    function Open (Folder : int; Total_K : out long) return int is
    begin
       Total_K := 0;
@@ -838,6 +872,7 @@ package body Mail_Boxes is
             end;
          end loop;
          Sort_Order (B.Order.all);
+         Index_Rows (B);
          Free_Keys (Keys);
       end;
    exception
@@ -1237,6 +1272,7 @@ package body Mail_Boxes is
             B.Order (Count) := I;
          end if;
       end loop;
+      Index_Rows (B);
    exception
       when Error : others =>
          Report (Ada.Exceptions.Exception_Information (Error));
@@ -1534,7 +1570,16 @@ package body Mail_Boxes is
    function Forget (Folder : int) return int is
    begin
       if Folder in Boxes'Range then
-         Boxes (Folder) := null;
+         Unread_Cache (Folder).Valid := False;
+         if Boxes (Folder) /= null then
+            declare
+               B : Box_Access := Boxes (Folder);
+            begin
+               Boxes (Folder) := null;
+               Free (B.Order);
+               Free_Box (B);
+            end;
+         end if;
       end if;
       return 0;
    end Forget;
@@ -1677,8 +1722,17 @@ package body Mail_Boxes is
 
    function Unread (Folder : int) return int is
       use GNAT.Directory_Operations;
+      use Ada.Calendar;
       Path  : constant String := Mail_Folders.Path_Of (Folder);
       Count : Natural := 0;
+
+      --  A stamp no real directory has, for one that is not there: Look skips
+      --  it too, and no real mtime is this.
+      No_Stamp : constant Time := Time_Of (1901, 1, 1, 0.0);
+
+      function Stamp (Dir : String) return Time is
+        (if Dirs.Exists (Dir) then Dirs.Modification_Time (Dir)
+         else No_Stamp);
 
       procedure Look (Dir : String; From_New : Boolean) is
          Handle : Dir_Type;
@@ -1704,9 +1758,40 @@ package body Mail_Boxes is
       if Path = "" then
          return 0;
       end if;
-      Look (Path & "/cur", False);
-      Look (Path & "/new", True);
-      return int (Count);
+      declare
+         --  Taken before the count: a change during it is caught by the
+         --  next call's comparison, never hidden by it.
+         Cur_Stamp : constant Time := Stamp (Path & "/cur");
+         New_Stamp : constant Time := Stamp (Path & "/new");
+      begin
+         if Folder in Unread_Cache'Range then
+            declare
+               Mark : Unread_Mark renames Unread_Cache (Folder);
+            begin
+               if Mark.Valid
+                 and then Mark.Path = To_Unbounded_String (Path)
+                 and then Mark.Cur_Stamp = Cur_Stamp
+                 and then Mark.New_Stamp = New_Stamp
+               then
+                  return int (Mark.Count);
+               end if;
+            end;
+         end if;
+         Look (Path & "/cur", False);
+         Look (Path & "/new", True);
+         if Folder in Unread_Cache'Range then
+            declare
+               Mark : Unread_Mark renames Unread_Cache (Folder);
+            begin
+               Mark.Path := To_Unbounded_String (Path);
+               Mark.Cur_Stamp := Cur_Stamp;
+               Mark.New_Stamp := New_Stamp;
+               Mark.Count := Count;
+               Mark.Valid := True;
+            end;
+         end if;
+         return int (Count);
+      end;
    exception
       when Error : others =>
          Report ("Unread: " & Ada.Exceptions.Exception_Information (Error));
@@ -1943,13 +2028,11 @@ package body Mail_Boxes is
    function Row_Of (Folder, Id : int) return int is
    begin
       declare
-         Order : Order_Array renames Boxes (Folder).Order.all;
+         B : constant Box_Access := Boxes (Folder);
       begin
-         for I in Order'Range loop
-            if Order (I) = Positive (Id) then
-               return int (I - 1);
-            end if;
-         end loop;
+         if B.Rows.Contains (Positive (Id)) then
+            return int (B.Rows.Element (Positive (Id)) - 1);
+         end if;
       end;
       return 0;
    exception

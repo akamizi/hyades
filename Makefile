@@ -54,6 +54,13 @@ check:
 		tests/html_view_test.cpp $(LITEHTML_OBJS) \
 		-o obj/html_view_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/html_view_test
+	# Mail_Boxes' test links the program's C shims, so make all comes first.
+	cd obj/ada_test && gnatmake -q -gnat2022 -O2 -g -I../../src \
+		-o boxes_test ../../tests/boxes_test.adb \
+		-largs ../imap_shim.o ../jmap_shim.o ../carddav_shim.o \
+		../smtp_bridge.o ../spool_lock.o ../image_fetch.o ../gpg_shim.o \
+		-lhunspell-1.7 -lstdc++ -lgpgme -lcurl -letpan -lgnutls -lxml2 -ljansson
+	./obj/ada_test/boxes_test
 
 # What building needs, on Debian.
 deps:
