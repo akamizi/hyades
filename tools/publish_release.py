@@ -8,7 +8,10 @@ then downloads them back and checks them against SHA256SUMS.
 
 FORGEJO_TOKEN holds an access token that may write the repository, or
 else FORGEJO_USER and FORGEJO_PASSWORD a login; neither is ever printed. A release the tag already has is kept and its text replaced,
-and only the files it lacks are uploaded, so that a run may be repeated."""
+and its files replaced by this run's, so that a run may be repeated: a
+build run again makes packages that differ byte for byte (they hold the
+time they were built), so files left from a run before would not match
+this run's SHA256SUMS."""
 
 import base64
 import hashlib
@@ -93,12 +96,12 @@ def main():
         release = call(API + "/%d" % release["id"], token,
                        json.dumps(fields).encode(), "PATCH")
         print("release %d kept, its text replaced" % release["id"])
-    have = {a["name"] for a in release.get("assets", [])}
+    for asset in release.get("assets", []):
+        if asset["name"] in files:
+            call(API + "/%d/assets/%d" % (release["id"], asset["id"]), token, method="DELETE")
+            print("asset %s of a run before removed" % asset["name"])
 
     for name in files:
-        if name in have:
-            print("asset %s already there" % name)
-            continue
         data = open(os.path.join(directory, name), "rb").read()
         bound = "----grumpydove" + hashlib.sha1(data).hexdigest()[:16]
         payload = (("--%s\r\nContent-Disposition: form-data; name=\"attachment\"; "
