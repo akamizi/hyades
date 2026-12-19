@@ -28,7 +28,7 @@ int gd_spool_lock(const char *spool, int *dotlock) {
   *dotlock = 0;
   if (snprintf(lock, sizeof lock, "%s.lock", spool) >= (int)sizeof lock) return -1;
   for (tries = 0; tries < 50; ++tries) {
-    int l = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int l = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (l >= 0) {
       close(l);
       *dotlock = 1;

@@ -15,6 +15,7 @@ with Mail_Imap;
 with Mail_Import;
 with Mail_Junk;
 with Mail_Log;
+with Mail_Mode;
 with Mail_Send;
 with Qt_Bridge;
 with System;
@@ -67,6 +68,9 @@ procedure Hyades is
    procedure Already_Open
    with Import, Convention => C, External_Name => "gd_already_open";
 begin
+   --  Before anything creates a file: everything from here on is
+   --  owner-only, files 0600 and directories 0700, subprocesses included.
+   Mail_Mode.Owner_Only;
    GNAT.Exception_Traces.Set_Trace_Decorator
      (GNAT.Traceback.Symbolic.Symbolic_Traceback'Access);
    GNAT.Exception_Traces.Trace_On (GNAT.Exception_Traces.Every_Raise);
