@@ -5,7 +5,9 @@ A mail client in the manner of Eudora Pro for Windows, written in Ada and Qt 6.
 Hyades is a fork of GrumpyDove by Uriel Fanelli, with thanks to the author
 of the original program: https://git.keinpfusch.net/loweel/grumpydove
 
-The fork is at https://github.com/akamizi/hyades.
+The fork is at https://github.com/akamizi/hyades. On Void Linux it is
+also packaged, signed, in its own repository:
+https://akamizi.github.io/void-hyades/current (see *Getting a package*).
 
 ## Hyades changes from GrumpyDove
 
@@ -42,6 +44,31 @@ original author. These are the changes since the fork:
   remote images: the image bar shows both counts, **Load** fetches only
   ordinary images and **Load Trackers** is an explicit second step, so
   automatic image loading never fetches trackers.
+- **Trash**: messages moved to Trash are marked as read, as an option in
+  Options > Viewing Mail, on by default.
+- **Safer connections and files**: IMAP verifies the server's certificate
+  (GnuTLS, with SNI), JMAP, CardDAV and image fetching are https-only, and
+  plain SMTP is accepted only on this machine; folder placement is clamped
+  to its buffer, pending records and Sent messages are written atomically,
+  and the spool import is transactional, with staging and rollback.
+- **Less memory and less work**: forgotten mailboxes are freed instead of
+  leaked, unread counts are cached while a mailbox's directories are
+  untouched, row lookups use an index instead of scanning the whole list,
+  and the log is written through a protected object instead of a file
+  shared between tasks with no lock.
+- **Files you own, writes that survive a crash**: the umask is set to 077
+  before anything creates a file, so mail, pending records, summaries and
+  the log come out 0600 and directories 0700, subprocesses included; a
+  temporary file is synced before its rename and the directory after it,
+  so a power loss loses neither the content nor the name.
+- **Proved and checked**: the SPARK contracts in mail decoding, text and
+  search are tightened and all 675 checks are proved with GNATprove
+  (`make prove`), and contracts are checked at runtime too (-gnata), so a
+  broken precondition raises instead of passing silently.
+- **Releases on GitHub**: every push and every pull request is built,
+  tested and proved on GitHub Actions, every push and tag is mirrored to
+  Codefloe, and the Void package is built and signed by the void-hyades
+  repository.
 
 Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
 or JMAP, sends with SMTP or JMAP, keeps CardDAV address books, signs and encrypts with
