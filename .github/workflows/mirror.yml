@@ -43,10 +43,12 @@ jobs:
           # ssh-keyscan -t ed25519 codefloe.com before trusting this file.
           printf '%s\n' 'codefloe.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF0iVzx4KlQQGYTrEmXBaBQstbwMowbgAEXziPk5DST5' > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-          # All of GitHub's branches and tags as local refs, and nothing
-          # else: --mirror pushes exactly these and prunes the rest.
+          # checkout leaves master checked out, and git refuses to fetch into the
+          # branch that is checked out: detach HEAD first.
+          git checkout --detach
+          # All of GitHub's branches and tags as local refs.
           git fetch origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
-          git for-each-ref --format='delete %(refname)' refs/remotes refs/pull \
-            | git update-ref --stdin
           git remote add codefloe ssh://git@codefloe.com/mizi/hyades.git
-          git push --mirror codefloe
+          # Push exactly heads and tags (refs/remotes and refs/pull are never
+          # in these refspecs) and prune what Codefloe has that GitHub lost.
+          git push --prune codefloe '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
