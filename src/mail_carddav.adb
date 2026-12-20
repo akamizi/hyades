@@ -46,7 +46,9 @@ package body Mail_Carddav is
    procedure C_Cancel (Stop : int)
    with Import, Convention => C, External_Name => "gd_dav_cancel";
 
-   function Chmod (Path : char_array; Mode : unsigned) return int
+   --  chmod as a procedure: the result is not wanted, since a failure
+   --  leaves the umask's mode in place and contacts are not secrets of ours.
+   procedure Chmod (Path : char_array; Mode : unsigned)
    with Import, Convention => C, External_Name => "chmod";
 
    protected Channel is
@@ -616,9 +618,7 @@ package body Mail_Carddav is
          return;
       end if;
       Dirs.Create_Path (Dir);
-      if Chmod (To_C (Dir), 8#700#) /= 0 then
-         null;  -- the umask's mode stays; contacts are not secrets of ours
-      end if;
+      Chmod (To_C (Dir), 8#700#);
       declare
          R : constant Reply :=
            Request ("PROPFIND", Base, User, Password, 1, Xml, Data => Etags);
