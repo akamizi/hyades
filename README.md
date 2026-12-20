@@ -9,6 +9,11 @@ The fork is at https://github.com/akamizi/hyades. On Void Linux it is
 also packaged, signed, in its own repository:
 https://akamizi.github.io/void-hyades/current (see *Getting a package*).
 
+![Hyades showing the In mailbox](docs/screenshot.png)
+
+The screenshot shows fictional messages on the reserved example.com,
+example.org and example.net domains; no real mail is pictured.
+
 ## Hyades changes from GrumpyDove
 
 Hyades is based on GrumpyDove by Uriel Fanelli, with thanks to the
