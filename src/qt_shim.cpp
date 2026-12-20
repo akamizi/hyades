@@ -1155,6 +1155,39 @@ class MinimizedOnTop : public QObject {
   bool scheduled_ = false, raising_ = false;
 };
 
+// A subwindow stays inside the MDI area when the area changes size: a
+// tiling window manager resizes the main window often, and a mailbox opened
+// while the area was larger would otherwise keep its old geometry and show
+// its contents past the right edge. Maximized subwindows follow the area by
+// themselves; minimized ones are kept in sight by MinimizedOnTop.
+class SubWindowsInside : public QObject {
+ public:
+  explicit SubWindowsInside(QMdiArea &mdi) : QObject(&mdi), mdi_(mdi) {
+    mdi_.viewport()->installEventFilter(this);
+  }
+
+ protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::Resize) {
+      const QRect area = mdi_.viewport()->rect();
+      for (QMdiSubWindow *sub : mdi_.subWindowList()) {
+        if (!sub->isVisible() || sub->isMaximized() || sub->isMinimized()) continue;
+        QRect kept(sub->geometry());
+        kept.setSize(kept.size().boundedTo(area.size()));
+        kept.moveTo(qBound(area.left(), kept.left(),
+                           area.right() - kept.width() + 1),
+                    qBound(area.top(), kept.top(),
+                           area.bottom() - kept.height() + 1));
+        if (kept != sub->geometry()) sub->setGeometry(kept);
+      }
+    }
+    return QObject::eventFilter(object, event);
+  }
+
+ private:
+  QMdiArea &mdi_;
+};
+
 class Interface {
  public:
   explicit Interface(Callbacks callbacks) : cb_(callbacks) {
@@ -1173,6 +1206,7 @@ class Interface {
     window_.setCentralWidget(&mdi_);
     mdi_.setBackground(QColor(128, 128, 128));
     new MinimizedOnTop(mdi_);
+    new SubWindowsInside(mdi_);
     QObject::connect(&mdi_, &QMdiArea::subWindowActivated, &window_,
                      [this](QMdiSubWindow *active) {
                        logf("active window: %s",
