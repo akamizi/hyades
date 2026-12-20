@@ -2998,8 +2998,8 @@ class Interface {
     f = page("Mailboxes", "Mailbox windows.");
     f->addRow(new QLabel("Show Mailbox Columns:"));
     static const char *const column_names[Columns] = {
-        "Status", "Priority", "Attachment", "Label", "Sender", "Date", "Size", "Subject",
-        "Junk"};
+        "Status", "Star", "Priority", "Attachment", "Label", "Sender", "Date", "Size",
+        "Subject", "Junk"};
     QList<QCheckBox *> columns;
     for (int column = 0; column < Columns; ++column)
       columns << check(f, column_names[column], column_shown_[column]);
@@ -8086,15 +8086,15 @@ class Interface {
     QHeaderView *header = table->horizontalHeader();
     header->setHighlightSections(false);
     header->setMinimumSectionSize(16);
-    header->setStretchLastSection(true);
     // The widths the user dragged last, in any mailbox; else ones that fit,
     // the date with a zone and the sort arrow.
     const int date_width =
         table->fontMetrics().horizontalAdvance(
             shownDate("29 Dec 2026 22:59:59 -0800")) +
-        28;
+        44;
     // Subject stretches to the edge: it has no width of its own.
-    const int widths[Columns] = {22, 22, 22, 56, 180, qMax(175, date_width), 52, 0, 40};
+    const int widths[Columns] = {22, 44, 22, 22, 56, 180,
+                                 qMax(175, date_width), 52, 0, 40};
     {
       const QSettings o("Hyades", "Hyades");
       for (int column = 0; column < Columns; ++column)
@@ -8103,8 +8103,7 @@ class Interface {
               column,
               qMax(16, o.value(QString("box/width%1").arg(column), widths[column]).toInt()));
     }
-    // The junk score comes after the status, as in Eudora.
-    header->moveSection(header->visualIndex(Junk), 1);
+    header->setSectionResizeMode(Subject, QHeaderView::Stretch);
     QObject::connect(header, &QHeaderView::sectionResized, header,
                      [header](int column, int, int size) {
                        // Only the user's drags, not hiding nor stretching.
@@ -10438,7 +10437,8 @@ class Interface {
   int win_width_ = 80, win_height_ = 20, preview_secs_ = 2;
   bool preview_ = false, open_next_ = false, zoom_ = false;
   bool trash_read_ = true;  // Options > Viewing Mail: moved to Trash is read
-  bool column_shown_[Columns] = {true, true, true, true, true, true, true, true, true};
+  bool column_shown_[Columns] = {true, true, true, true, true, true,
+                                 true, true, true, true};
   bool grid_ = false, count_selected_ = false, close_with_box_ = false,
        fumlub_ = false, drag_transfer_ = true, drag_select_ = true,
        show_unsubscribed_ = true;
