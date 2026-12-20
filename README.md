@@ -88,7 +88,7 @@ filter and the filters that file your mail rest on it, and without it
 both stay off. The packages pull it in; if you build Hyades yourself,
 install it as well.
 
-This is a release candidate: version 1.0.0-rc29.
+This is a release candidate: version 1.0.0-rc30.
 
 ## Getting a package
 
