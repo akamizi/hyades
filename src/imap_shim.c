@@ -744,6 +744,11 @@ int gd_imap_store(gd_imap *s, unsigned uid, int add_seen, char *why, size_t cap)
   return store_flag(s, uid, mailimap_flag_new_seen(), add_seen, why, cap);
 }
 
+int gd_imap_store_flagged(gd_imap *s, unsigned uid, int add, char *why,
+                          size_t cap) {
+  return store_flag(s, uid, mailimap_flag_new_flagged(), add, why, cap);
+}
+
 /* MOVE if the server has it. Otherwise COPY, then \\Deleted, then an expunge
    of that one message only: never of what someone else marked. */
 int gd_imap_move(gd_imap *s, unsigned uid, const char *mailbox, char *why,

@@ -28,6 +28,7 @@ int gd_imap_select_mark(gd_imap *session, const char *mailbox,
 char *gd_imap_list_status(gd_imap *session, char *why, size_t cap);
 /* "uid<TAB>flags" lines for uids from first on; flags as Maildir letters. */
 int gd_imap_store(gd_imap *session, unsigned uid, int add_seen, char *why, size_t cap);
+int gd_imap_store_flagged(gd_imap *session, unsigned uid, int add, char *why, size_t cap);
 int gd_imap_move(gd_imap *session, unsigned uid, const char *mailbox, char *why, size_t cap);
 int gd_imap_append(gd_imap *session, const char *mailbox, int seen, const char *data, size_t length, char *why, size_t cap);
 int gd_imap_rename(gd_imap *session, const char *from, const char *to, char *why, size_t cap);

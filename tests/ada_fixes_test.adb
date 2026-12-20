@@ -227,6 +227,30 @@ procedure Ada_Fixes_Test is
                 "pending raised " & Ada.Exceptions.Exception_Name (Error));
    end Test_Pending;
 
+   procedure Test_Star_Pending is
+      Box     : constant String := Root & "/acct";
+      Pending : constant String := Box & "/.grumpydove-pending";
+   begin
+      Mail_Pending.Note_Starred (Box & "/cur/imap.1.12345:2,S", True);
+      Check (Dirs.Exists (Pending & "/12345.starred")
+             and then not Dirs.Exists (Pending & "/12345.unstarred"),
+             "star pending: .starred record written");
+      Mail_Pending.Note_Starred (Box & "/cur/imap.1.12345:2,FS", False);
+      Check (Dirs.Exists (Pending & "/12345.unstarred")
+             and then not Dirs.Exists (Pending & "/12345.starred"),
+             "star pending: the opposite record replaces it");
+      Mail_Pending.Note_Starred
+        (Root & "/Local/INBOX/cur/imap.1.999:2,S", True);
+      Check (not Dirs.Exists
+               (Root & "/Local/INBOX/.grumpydove-pending/999.starred"),
+             "star pending: nothing is written outside accounts");
+   exception
+      when Error : others =>
+         Check (False, "star pending raised "
+                & Ada.Exceptions.Exception_Name (Error) & ": "
+                & Ada.Exceptions.Exception_Message (Error));
+   end Test_Star_Pending;
+
    procedure Spool (Text : String) is
    begin
       Write_File (Base & "/spool", Text);
@@ -273,6 +297,7 @@ begin
    Prepare;
    Test_Place;
    Test_Pending;
+   Test_Star_Pending;
    Test_Spool;
    if Dirs.Exists (Base) then
       Dirs.Delete_Tree (Base);

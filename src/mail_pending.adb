@@ -301,6 +301,26 @@ package body Mail_Pending is
          Mail_Log.Write ("ERR pending: " & Ada.Exceptions.Exception_Message (Error));
    end Note_Seen;
 
+   procedure Note_Starred (Path : String; Starred : Boolean) is
+      Uid : constant String := Uid_Of (File_Part (Path));
+      Box : constant String := Box_Of (Path);
+   begin
+      if Uid /= "" and then In_Account (Path)
+        and then Origin_Of (Account_Of (Path), Base_Of (File_Part (Path))) /= ""
+      then
+         --  Its UID here is another mailbox's: the star goes up with the
+         --  move, read from this file's name just before it.
+         Mail_Log.Write ("pending: " & Path & " is still moving, its star goes with it");
+      elsif Uid /= "" and then In_Account (Path) then
+         Remove (Box, Uid & (if Starred then ".unstarred" else ".starred"));
+         Write_Record
+           (Box, Uid & (if Starred then ".starred" else ".unstarred"), "");
+      end if;
+   exception
+      when Error : others =>
+         Mail_Log.Write ("ERR pending: " & Ada.Exceptions.Exception_Message (Error));
+   end Note_Starred;
+
    procedure Note_Move (Was, Goal : String) is
       File : constant String := File_Part (Was);
       Uid  : constant String := Uid_Of (File);

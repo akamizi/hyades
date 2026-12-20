@@ -174,7 +174,8 @@ package Qt_Bridge is
       Send_At     : Set_Fn;
       Due         : Place_Fn;
       Purge       : Row_Of_Fn;
-      Set_Trash   : Set_Trash_Fn) return int
+      Set_Trash   : Set_Trash_Fn;
+      Star        : Set_Fn) return int
    with Import, Convention => C, External_Name => "gd_run";
 
 end Qt_Bridge;

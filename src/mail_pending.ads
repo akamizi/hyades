@@ -9,6 +9,9 @@ package Mail_Pending is
    --  Path is a message's file after the change. Does nothing outside accounts.
    procedure Note_Seen (Path : String; Seen : Boolean);
 
+   --  The same for the star: the Flagged flag goes up at the next check.
+   procedure Note_Starred (Path : String; Starred : Boolean);
+
    --  Was is where a message's file stood; Goal is the Maildir it is in now.
    procedure Note_Move (Was, Goal : String);
 

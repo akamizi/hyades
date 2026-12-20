@@ -124,7 +124,7 @@ procedure Boxes_Test is
       Rows := Mail_Boxes.Open (Folder, Total_K);
       Check (Rows = 3, "Open returns 3 rows");
       Check_Rows (Rows, "Row_Of agrees with Id_Of on every row");
-      Mail_Boxes.Sort (Folder, 7, 0);
+      Mail_Boxes.Sort (Folder, 8, 0);
       Check_Rows (Rows, "Row_Of still agrees after Sort");
    exception
       when Error : others =>
@@ -168,12 +168,81 @@ procedure Boxes_Test is
                 & Ada.Exceptions.Exception_Message (Error));
    end Test_Forget;
 
+   function Cell_Text (Row, Column : int) return String is
+      Buf : aliased String (1 .. 512);
+      N   : constant int :=
+        Mail_Boxes.Cell (Folder, Row, Column, Buf'Address, Buf'Length);
+   begin
+      return (if N <= 0 then "" else Buf (1 .. Natural (N)));
+   end Cell_Text;
+
+   function Row_Of_Subject (Subject : String) return int is
+   begin
+      for R in 0 .. 255 loop
+         exit when Cell_Text (int (R), 8) = "" and then R > 0;
+         if Cell_Text (int (R), 8) = Subject then
+            return int (R);
+         end if;
+      end loop;
+      return -1;
+   end Row_Of_Subject;
+
+   procedure Test_Star is
+      Total_K : long;
+      Rows    : int;
+      Row     : int;
+      Star    : constant String :=
+        Character'Val (16#E2#) & Character'Val (16#98#) & Character'Val (16#85#);
+   begin
+      --  A message arriving with the Flagged flag already in its name.
+      Write_File (Box & "/cur/1700000005.M5P5Q5.host:2,FS", Message ("five"));
+      Check (Mail_Boxes.Forget (Folder) = 0, "star: Forget before reopen");
+      Rows := Mail_Boxes.Open (Folder, Total_K);
+      Check (Rows = 5, "star: Open returns 5 rows");
+      Row := Row_Of_Subject ("five");
+      Check (Row >= 0, "star: the starred message is found");
+      Check (Cell_Text (Row, 1) = Star, "star: the Flagged flag shows the star");
+
+      --  The columns around the star keep their meaning (renumbering).
+      Row := Row_Of_Subject ("two");
+      Check (Row >= 0, "star: message two is found");
+      Check (Cell_Text (Row, 1) = "", "star: an unstarred message shows no star");
+      Check (Cell_Text (Row, 2) = "3", "columns: Priority is column 2");
+      Check (Cell_Text (Row, 4) = "", "columns: Label is column 4");
+      Check (Cell_Text (Row, 8) = "two", "columns: Subject is column 8");
+      Check (Cell_Text (Row, 9) = "", "columns: Junk is column 9");
+
+      --  Toggling renames the file and the cell follows.
+      Mail_Boxes.Set_Starred (Folder, Row, 1);
+      Check (Dirs.Exists (Box & "/cur/1700000002.M2P2Q2.host:2,FS"),
+             "star: Set_Starred renames the file with the F flag");
+      Check (Cell_Text (Row, 1) = Star, "star: the cell shows the star at once");
+      Mail_Boxes.Set_Starred (Folder, Row, 0);
+      Check (Dirs.Exists (Box & "/cur/1700000002.M2P2Q2.host:2,S"),
+             "star: clearing renames the file without the F flag");
+      Check (Cell_Text (Row, 1) = "", "star: the cell clears at once");
+
+      --  The flag is read back from the name at the next load.
+      Mail_Boxes.Set_Starred (Folder, Row, 1);
+      Check (Mail_Boxes.Forget (Folder) = 0, "star: Forget after toggling");
+      Rows := Mail_Boxes.Open (Folder, Total_K);
+      Row := Row_Of_Subject ("two");
+      Check (Row >= 0 and then Cell_Text (Row, 1) = Star,
+             "star: the star survives a reopen");
+   exception
+      when Error : others =>
+         Check (False, "star raised "
+                & Ada.Exceptions.Exception_Name (Error) & ": "
+                & Ada.Exceptions.Exception_Message (Error));
+   end Test_Star;
+
 begin
    Prepare;
    if Folder >= 0 then
       Test_Rows;
       Test_Unread;
       Test_Forget;
+      Test_Star;
    end if;
    if Dirs.Exists (Base) then
       Dirs.Delete_Tree (Base);

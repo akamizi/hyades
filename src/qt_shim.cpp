@@ -71,7 +71,8 @@ class Application : public QApplication {
 };
 
 enum Column {
-  Status, Priority, Attachment, Label, Who, Date, Size, Subject, Junk, Columns
+  Status, Star, Priority, Attachment, Label, Who, Date, Size, Subject, Junk,
+  Columns
 };
 
 struct Callbacks {
@@ -129,6 +130,7 @@ struct Callbacks {
   gd_place_fn due;
   gd_row_of_fn purge;
   gd_trash_fn set_trash;
+  gd_set_fn star;
 };
 
 // Positions in the original bitmap strips, from Eudora's own sources.
@@ -583,11 +585,13 @@ class MailModel : public QAbstractTableModel {
 
   QVariant headerData(int section, Qt::Orientation orientation,
                       int role) const override {
-    static const char *const labels[Columns] = {"",    "",     "",  "Label", "Who",
-                                                "Date", "KB", "Subject", "Junk"};
+    static const char *const labels[Columns] = {"",    "Star", "",     "",
+                                                "Label", "Who", "Date", "KB",
+                                                "Subject", "Junk"};
     if (role == Qt::DecorationRole && orientation == Qt::Horizontal &&
-        section <= Attachment)
-      return icons->header(section);
+        (section == Status || section == Priority || section == Attachment))
+      // The icon strips hold Status, Priority, Attachment in this order.
+      return icons->header(section == Status ? 0 : section == Priority ? 1 : 2);
     if (role != Qt::DisplayRole || orientation != Qt::Horizontal) return {};
     return QString::fromLatin1(labels[section]);
   }
@@ -628,6 +632,16 @@ class MailModel : public QAbstractTableModel {
   void setLabel(int row, int value) {
     cb_.label(folder_, row, value);
     emit dataChanged(index(row, Label), index(row, Label));
+  }
+
+  void setStarred(int row, int value) {
+    cb_.star(folder_, row, value);
+    emit dataChanged(index(row, Star), index(row, Star));
+  }
+
+  // The cell says the star, or nothing.
+  bool starredOf(int row) const {
+    return text(row, Star) == QString::fromUtf8("★");
   }
 
   void setStatus(int row, int value) {
@@ -2327,6 +2341,7 @@ class Interface {
     for (int value = 1; value <= 7; ++value)
       label_actions_ << add(label, menuLabel(label_names[value - 1]), {},
                             [this, value] { setLabel(value); });
+    add(change, "&Star", {}, [this] { toggleStar(); });
     // Eudora's statuses: those of a message received, then those of one
     // written here, in Out; Set_Status refuses to cross from one to the other.
     QMenu *status = change->addMenu("&Status");
@@ -4468,6 +4483,11 @@ class Interface {
 
   void setLabel(int value) {
     for (int row : selectedRows()) view_->model->setLabel(row, value);
+  }
+
+  void toggleStar() {
+    for (int row : selectedRows())
+      view_->model->setStarred(row, view_->model->starredOf(row) ? 0 : 1);
   }
 
   // Message > Change > Queueing, as Eudora's: the queued messages chosen in
@@ -10560,7 +10580,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
            gd_text_fn attachments, gd_text_fn path, gd_can_hold_fn unread,
                       gd_set_fn status, gd_set_fn send_at, gd_place_fn due,
-                      gd_row_of_fn purge, gd_trash_fn set_trash) {
+                      gd_row_of_fn purge, gd_trash_fn set_trash,
+                      gd_set_fn star) {
   log_line = log;
   try {
     qInstallMessageHandler(qtMessage);
@@ -10592,7 +10613,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
                   has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
-                  unread, status, send_at, due, purge, set_trash});
+                  unread, status, send_at, due, purge, set_trash, star});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());
     });

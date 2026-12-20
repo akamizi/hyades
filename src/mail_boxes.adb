@@ -44,6 +44,7 @@ package body Mail_Boxes is
       Label    : Natural range 0 .. 7 := 0;
       Junk     : Integer range -1 .. 100 := -1;  -- -1: not scored
       Attached : Boolean := False;
+      Starred  : Boolean := False;
       Gone     : Boolean := False;
    end record;
 
@@ -96,6 +97,10 @@ package body Mail_Boxes is
 
    Bullet : constant String :=
      Character'Val (16#E2#) & Character'Val (16#80#) & Character'Val (16#A2#);
+
+   --  The black star, for the Flagged flag's column.
+   Star   : constant String :=
+     Character'Val (16#E2#) & Character'Val (16#98#) & Character'Val (16#85#);
 
    Sort_Down   : Boolean := False;
 
@@ -204,6 +209,18 @@ package body Mail_Boxes is
       end if;
       return ' ';
    end Status_Of;
+
+   --  Whether the file name carries the Flagged flag: the star. Like the
+   --  status, it is read from the name whenever the mailbox is loaded, so
+   --  a star set elsewhere (another client, the server at the next check)
+   --  shows up here too.
+   function Starred_Of (File_Name : String) return Boolean is
+      Mark : constant Natural := Ada.Strings.Fixed.Index (File_Name, ":2,");
+   begin
+      return Mark /= 0
+        and then Ada.Strings.Fixed.Index
+          (File_Name (Mark + 3 .. File_Name'Last), "F") /= 0;
+   end Starred_Of;
 
    --  The subject as sorted: lower case, without Re:, Fwd: and their kin.
    function Subject_Key (Subject : String) return String is
@@ -558,6 +575,7 @@ package body Mail_Boxes is
                Set_Keys (M);
                M.Path := To_Unbounded_String (Path);
                M.Status := Status_Of (File, From_New);
+               M.Starred := Starred_Of (File);
                B.Messages.Append (M);
                B.Total := B.Total + long (M.Size_K);
             exception
@@ -694,15 +712,16 @@ package body Mail_Boxes is
               (if M.Status = 'U' then Bullet
                elsif M.Status = ' ' then ""
                else [1 => M.Status]),
-            when 1      => Trimmed (Natural'Image (M.Priority)),
-            when 2      => (if M.Attached then "1" else ""),
-            when 3      =>
+            when 1      => (if M.Starred then Star else ""),
+            when 2      => Trimmed (Natural'Image (M.Priority)),
+            when 3      => (if M.Attached then "1" else ""),
+            when 4      =>
               (if M.Label = 0 then ""
                else "Label" & Natural'Image (M.Label)),
-            when 4      => To_String (M.Who),
-            when 5      => To_String (M.Date),
-            when 6      => Trimmed (Natural'Image (M.Size_K)),
-            when 8      => (if M.Junk < 0 then "" else Trimmed (M.Junk'Image)),
+            when 5      => To_String (M.Who),
+            when 6      => To_String (M.Date),
+            when 7      => Trimmed (Natural'Image (M.Size_K)),
+            when 9      => (if M.Junk < 0 then "" else Trimmed (M.Junk'Image)),
             when others => To_String (M.Subject)),
          Buf, Cap);
       end;
@@ -900,18 +919,20 @@ package body Mail_Boxes is
                   when 0 =>
                      Keys (I).Number := Character'Pos (M.Status);
                   when 1 =>
-                     Keys (I).Number := Long_Long_Integer (M.Priority);
+                     Keys (I).Number := (if M.Starred then 1 else 0);
                   when 2 =>
-                     Keys (I).Number := (if M.Attached then 0 else 1);
+                     Keys (I).Number := Long_Long_Integer (M.Priority);
                   when 3 =>
-                     Keys (I).Number := Long_Long_Integer (M.Label);
+                     Keys (I).Number := (if M.Attached then 0 else 1);
                   when 4 =>
+                     Keys (I).Number := Long_Long_Integer (M.Label);
+                  when 5 =>
                      Keys (I).Text := M.Who_Key;
-                  when 6 =>
-                     Keys (I).Number := Long_Long_Integer (M.Size_K);
                   when 7 =>
-                     Keys (I).Text := M.Subject_Key;
+                     Keys (I).Number := Long_Long_Integer (M.Size_K);
                   when 8 =>
+                     Keys (I).Text := M.Subject_Key;
+                  when 9 =>
                      Keys (I).Number := Long_Long_Integer (M.Junk);
                   when others =>
                      Keys (I).Number := M.Minutes;
@@ -947,8 +968,10 @@ package body Mail_Boxes is
       return Done;
    end Renamed;
 
-   --  The file name with the Seen flag set or cleared, flags kept in order.
-   function Flagged (Name : String; Seen : Boolean) return String is
+   --  The file name with one flag set or cleared, the others kept in order.
+   function Flagged
+     (Name : String; Flag : Character; On : Boolean) return String
+   is
       use Ada.Strings.Fixed;
       Mark : constant Natural := Index (Name, ":2,");
       Base : constant String :=
@@ -956,22 +979,22 @@ package body Mail_Boxes is
       Old  : constant String :=
         (if Mark = 0 then "" else Name (Mark + 3 .. Name'Last));
       Kept : Unbounded_String;
-      Put  : Boolean := not Seen;
+      Put  : Boolean := not On;
    begin
       for C of Old loop
-         if not Put and then C > 'S' then
-            Append (Kept, 'S');
+         if not Put and then C > Flag then
+            Append (Kept, Flag);
             Put := True;
          end if;
-         if C /= 'S' then
+         if C /= Flag then
             Append (Kept, C);
          elsif not Put then
-            Append (Kept, 'S');
+            Append (Kept, Flag);
             Put := True;
          end if;
       end loop;
       if not Put then
-         Append (Kept, 'S');
+         Append (Kept, Flag);
       end if;
       return Base & ":2," & To_String (Kept);
    end Flagged;
@@ -984,7 +1007,7 @@ package body Mail_Boxes is
       M  : Message := B.Messages (Id);
       Was : constant String := To_String (M.Path);
       Now : constant String :=
-        Maildir_Of (Was) & "/cur/" & Flagged (File_Part (Was), Read /= 0);
+        Maildir_Of (Was) & "/cur/" & Flagged (File_Part (Was), 'S', Read /= 0);
       begin
       if Renamed (Was, Now) then
          M.Path := To_Unbounded_String (Now);
@@ -997,6 +1020,35 @@ package body Mail_Boxes is
       when Error : others =>
          Report (Ada.Exceptions.Exception_Information (Error));
    end Mark_Read;
+
+   --  Value /= 0 sets the Flagged flag in the file's name (the star),
+   --  0 clears it. The rename carries the flag, so the star survives
+   --  every later move and reads back at the next load.
+   procedure Set_Starred (Folder, Row, Value : int) is
+   begin
+      declare
+      B   : constant Box_Access := Boxes (Folder);
+      Id  : constant Positive := B.Order (Positive (Row + 1));
+      M   : Message := B.Messages (Id);
+      Was : constant String := To_String (M.Path);
+      Now : constant String :=
+        Maildir_Of (Was) & "/cur/"
+        & Flagged (File_Part (Was), 'F', Value /= 0);
+      begin
+         if Value not in 0 .. 1 or else M.Starred = (Value /= 0) then
+            return;
+         end if;
+         if Renamed (Was, Now) then
+            M.Path := To_Unbounded_String (Now);
+            M.Starred := Value /= 0;
+            B.Messages.Replace_Element (Id, M);
+            Mail_Pending.Note_Starred (Now, Value /= 0);
+         end if;
+      end;
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+   end Set_Starred;
 
    --  Replaces field Name (lower case) by Line, or removes it if Line is "".
    --  The file on disk changes in one rename, or not at all.
@@ -1275,7 +1327,7 @@ package body Mail_Boxes is
       Was  : constant String := To_String (M.Path);
       Name : constant String :=
         (if Target = Trash_Folder and then Trash_Mark
-         then Flagged (File_Part (Was), True)
+         then Flagged (File_Part (Was), 'S', True)
          else File_Part (Was));
       Now  : constant String := Goal & "/cur/" & Name;
       begin

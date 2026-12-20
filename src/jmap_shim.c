@@ -713,6 +713,14 @@ int gd_jmap_store(gd_jmap *s, const char *id, int add_seen, char *why,
   return update_email(s, id, patch, why, cap);
 }
 
+int gd_jmap_store_flagged(gd_jmap *s, const char *id, int add, char *why,
+                          size_t cap) {
+  json_t *patch = json_object();
+
+  json_object_set_new(patch, "keywords/$flagged", add ? json_true() : json_null());
+  return update_email(s, id, patch, why, cap);
+}
+
 int gd_jmap_move(gd_jmap *s, const char *id, const char *mailbox, char *why,
                  size_t cap) {
   struct box *goal = box_by_path(s, mailbox);

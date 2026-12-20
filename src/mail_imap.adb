@@ -112,6 +112,11 @@ package body Mail_Imap is
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_imap_store";
 
+   function I_Store_Flagged
+     (S : System.Address; Uid : unsigned; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_store_flagged";
+
    function I_Move
      (S : System.Address; Uid : unsigned; Mailbox : chars_ptr;
       Why : System.Address; Cap : size_t) return int
@@ -219,6 +224,11 @@ package body Mail_Imap is
       Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_jmap_store";
 
+   function J_Store_Flagged
+     (S : System.Address; Id : chars_ptr; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_jmap_store_flagged";
+
    function J_Move
      (S : System.Address; Id, Mailbox : chars_ptr; Why : System.Address;
       Cap : size_t) return int
@@ -310,6 +320,24 @@ package body Mail_Imap is
       end if;
       return I_Store (S, unsigned'Value (Key), Add, Why, Cap);
    end C_Store;
+
+   --  The same for the Flagged flag: the star.
+   function C_Store_Flagged
+     (S : System.Address; Key : String; Add : int; Why : System.Address;
+      Cap : size_t) return int
+   is
+   begin
+      if Jmap then
+         declare
+            Id : chars_ptr := New_String (Key);
+            Done : constant int := J_Store_Flagged (S, Id, Add, Why, Cap);
+         begin
+            Free (Id);
+            return Done;
+         end;
+      end if;
+      return I_Store_Flagged (S, unsigned'Value (Key), Add, Why, Cap);
+   end C_Store_Flagged;
 
    function C_Move
      (S : System.Address; Key : String; Mailbox : chars_ptr;
@@ -787,6 +815,10 @@ package body Mail_Imap is
             Ok := C_Store (S, Stem,
                            (if Kind = "seen" then 1 else 0),
                            Why'Address, Why_Size) /= 0;
+         elsif Kind = "starred" or else Kind = "unstarred" then
+            Ok := C_Store_Flagged (S, Stem,
+                                   (if Kind = "starred" then 1 else 0),
+                                   Why'Address, Why_Size) /= 0;
          elsif Kind = "append" then
             declare
                Box  : chars_ptr := New_String (Name);
@@ -832,10 +864,10 @@ package body Mail_Imap is
                   end if;
                   Ok := True;
                else
-                  --  Read or unread here goes first, under the UID it has
-                  --  until the move, which carries it: the copy that comes
-                  --  back is as the user left it, not new again. A refusal
-                  --  leaves the server's flag, as before.
+                  --  Read or unread and the star here go first, under the UID
+                  --  it has until the move, which carries them: the copy that
+                  --  comes back is as the user left it, not new again. A
+                  --  refusal leaves the server's flags, as before.
                   if Ada.Directories.Exists (Goal & "/cur") then
                      declare
                         use Ada.Directories;
@@ -850,19 +882,35 @@ package body Mail_Imap is
                            declare
                               File : constant String := Simple_Name (Item);
                            begin
-                              if C_Store
-                                   (S, Stem,
-                                    (if Ada.Strings.Fixed.Index
-                                          (File (File'First + Head'Length
-                                                 .. File'Last), "S") > 0
-                                     then 1 else 0),
-                                    Why'Address, Why_Size) = 0
-                              then
-                                 Channel.Put
-                                   ("!" & Tab & Clean (Name) & ": read or "
-                                    & "unread not sent before a move: "
-                                    & To_Ada (Why));
-                              end if;
+                              declare
+                                 Flags : constant String :=
+                                   File (File'First + Head'Length .. File'Last);
+                              begin
+                                 if C_Store
+                                      (S, Stem,
+                                       (if Ada.Strings.Fixed.Index
+                                             (Flags, "S") > 0
+                                        then 1 else 0),
+                                       Why'Address, Why_Size) = 0
+                                 then
+                                    Channel.Put
+                                      ("!" & Tab & Clean (Name) & ": read or "
+                                       & "unread not sent before a move: "
+                                       & To_Ada (Why));
+                                 end if;
+                                 if C_Store_Flagged
+                                      (S, Stem,
+                                       (if Ada.Strings.Fixed.Index
+                                             (Flags, "F") > 0
+                                        then 1 else 0),
+                                       Why'Address, Why_Size) = 0
+                                 then
+                                    Channel.Put
+                                      ("!" & Tab & Clean (Name) &
+                                       ": star not sent before a move: "
+                                       & To_Ada (Why));
+                                 end if;
+                              end;
                            end;
                         end if;
                         End_Search (Search);
@@ -1083,6 +1131,8 @@ package body Mail_Imap is
          function Waiting (Uid : String) return Boolean is
            (Is_Regular_File (Dir & Pending & "/" & Uid & ".seen")
             or else Is_Regular_File (Dir & Pending & "/" & Uid & ".unseen")
+            or else Is_Regular_File (Dir & Pending & "/" & Uid & ".starred")
+            or else Is_Regular_File (Dir & Pending & "/" & Uid & ".unstarred")
             or else Is_Regular_File (Dir & Pending & "/" & Uid & ".move"));
 
          Uids : chars_ptr;

@@ -72,7 +72,8 @@ int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_place_fn book_list, gd_queue_sent_fn queue_sent, gd_text_fn html,
            gd_text_fn images, gd_text_fn attachments, gd_text_fn path,
            gd_can_hold_fn unread, gd_set_fn status, gd_set_fn send_at,
-           gd_place_fn due, gd_row_of_fn purge, gd_trash_fn set_trash);
+           gd_place_fn due, gd_row_of_fn purge, gd_trash_fn set_trash,
+           gd_set_fn star);
 
 #ifdef __cplusplus
 }

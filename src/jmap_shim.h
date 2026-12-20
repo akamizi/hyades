@@ -31,6 +31,8 @@ char *gd_jmap_body(gd_jmap *session, const char *id, size_t *length, char *why,
                    size_t cap);
 int gd_jmap_store(gd_jmap *session, const char *id, int add_seen, char *why,
                   size_t cap);
+int gd_jmap_store_flagged(gd_jmap *session, const char *id, int add, char *why,
+                          size_t cap);
 /* From the selected mailbox to another. */
 int gd_jmap_move(gd_jmap *session, const char *id, const char *mailbox,
                  char *why, size_t cap);

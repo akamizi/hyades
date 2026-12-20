@@ -108,6 +108,11 @@ package Mail_Boxes is
    procedure Set_Label (Folder, Row, Value : int)
    with Convention => C;
 
+   --  Value /= 0 sets the Flagged flag in the file's name (the star),
+   --  0 clears it; the flag travels with the file through every move.
+   procedure Set_Starred (Folder, Row, Value : int)
+   with Convention => C;
+
    --  Message > Change > Status, as Eudora's: 0 Unread, 1 Read, 2 Replied,
    --  3 Forwarded for a message received; 4 Queued, 5 Unsendable (a draft),
    --  6 Sent for one written here. A message is never moved between the two
