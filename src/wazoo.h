@@ -116,7 +116,11 @@ class TabDrag : public QObject {
 // the mouse. Tabs without an icon keep their text as usual.
 class IconTabBar : public QTabBar {
  public:
-  using QTabBar::QTabBar;
+  // Twice Eudora's 16: the .ico files carry 32x32 images too, so the
+  // icons stay sharp.
+  explicit IconTabBar(QWidget *parent = nullptr) : QTabBar(parent) {
+    setIconSize(QSize(32, 32));
+  }
 
  protected:
   void initStyleOption(QStyleOptionTab *option, int index) const override {
@@ -126,9 +130,8 @@ class IconTabBar : public QTabBar {
 
   QSize tabSizeHint(int index) const override {
     if (tabIcon(index).isNull()) return QTabBar::tabSizeHint(index);
-    const int side =
-        style()->pixelMetric(QStyle::PM_TabBarIconSize, nullptr, this);
-    return QSize(side + 14, side + 10);
+    const QSize s = iconSize();
+    return QSize(s.width() + 14, s.height() + 10);
   }
 
   QSize minimumTabSizeHint(int index) const override {
