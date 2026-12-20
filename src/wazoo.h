@@ -29,6 +29,7 @@
 #include <QStatusBar>
 #include <QString>
 #include <QStringList>
+#include <QStyleOptionTab>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QWidget>
@@ -109,6 +110,41 @@ class TabDrag : public QObject {
   bool dragging_ = false;
 };
 
+// A tab bar that paints only the icon of a tab that has one: the style
+// option's text is cleared, so no label is drawn, while tabText keeps the
+// tool's name — screen readers announce it, and the tooltip shows it to
+// the mouse. Tabs without an icon keep their text as usual.
+class IconTabBar : public QTabBar {
+ public:
+  using QTabBar::QTabBar;
+
+ protected:
+  void initStyleOption(QStyleOptionTab *option, int index) const override {
+    QTabBar::initStyleOption(option, index);
+    if (!tabIcon(index).isNull()) option->text.clear();
+  }
+
+  QSize tabSizeHint(int index) const override {
+    if (tabIcon(index).isNull()) return QTabBar::tabSizeHint(index);
+    const int side =
+        style()->pixelMetric(QStyle::PM_TabBarIconSize, nullptr, this);
+    return QSize(side + 14, side + 10);
+  }
+
+  QSize minimumTabSizeHint(int index) const override {
+    return tabSizeHint(index);
+  }
+};
+
+// A tab widget whose bar is an IconTabBar (QTabWidget::setTabBar is
+// protected, so the replacement happens here).
+class TabWidget : public QTabWidget {
+ public:
+  explicit TabWidget(QWidget *parent = nullptr) : QTabWidget(parent) {
+    setTabBar(new IconTabBar(this));
+  }
+};
+
 class Host {
  public:
   // Called once for each group's window inside the main one, when it is
@@ -140,7 +176,10 @@ class Host {
   }
 
   // The tool as the last tab of the group; the page becomes the Host's.
-  void add(const QString &key, const QString &title, QWidget *page, int group) {
+  // With an icon the tab shows it alone (IconTabBar), the title staying as
+  // the accessible name and the tooltip; without, the title shows as text.
+  void add(const QString &key, const QString &title, QWidget *page, int group,
+           const QIcon &icon = QIcon()) {
     Group *g = groupAt(group);
     if (!g || !page || tools_.contains(key)) return;
     Tool &t = tools_[key];
@@ -149,6 +188,11 @@ class Host {
     t.page = page;
     t.group = group;
     g->tabs->addTab(page, title);
+    if (!icon.isNull()) {
+      const int i = g->tabs->count() - 1;
+      g->tabs->setTabIcon(i, icon);
+      g->tabs->setTabToolTip(i, title);
+    }
     retitle(*g);
   }
 
@@ -547,7 +591,7 @@ class Host {
     g->dock->setObjectName(QString("wazoo-group-%1").arg(id));
     g->dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
                          QDockWidget::DockWidgetClosable);
-    g->tabs = new QTabWidget;
+    g->tabs = new TabWidget;
     g->tabs->setDocumentMode(true);
     g->tabs->setTabPosition(position);
     g->tabs->setTabBarAutoHide(!g->single);

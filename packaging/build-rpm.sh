@@ -15,7 +15,7 @@ mkdir -p "$home/bin" "$home/icons" "$doc" "$root/usr/bin" \
 # The program looks for its icons in ../icons from its own directory.
 install -m 755 bin/hyades "$home/bin/hyades"
 strip --strip-unneeded "$home/bin/hyades"
-install -m 644 icons/*.bmp icons/Gear.png icons/hyades.png "$home/icons/"
+install -m 644 icons/*.bmp icons/*.ico icons/Gear.png icons/hyades.png "$home/icons/"
 ln -s ../lib/hyades/bin/hyades "$root/usr/bin/hyades"
 install -m 644 icons/hyades.png "$root/usr/share/icons/hicolor/512x512/apps/"
 

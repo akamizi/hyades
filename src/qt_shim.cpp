@@ -49,6 +49,13 @@ QString iconPath(const char *name) {
   return QCoreApplication::applicationDirPath() + "/../icons/" + name;
 }
 
+// The Eudora icon of a tool's tab: icons/tab-<key>.ico, copied from the
+// released Eudora sources (icons/LICENSE).
+QIcon tabIcon(const QString &key) {
+  return QIcon(QCoreApplication::applicationDirPath() + "/../icons/tab-" + key +
+               ".ico");
+}
+
 void qtMessage(QtMsgType, const QMessageLogContext &, const QString &text) {
   logf("Qt: %s", qPrintable(text));
 }
@@ -1640,7 +1647,7 @@ class Interface {
       if (chosen == open) openBrowsedFile(path);
       else if (chosen == attach) attachPath(path);
     });
-    wazoo_.add("files", "File Browser", tree, left_group_);
+    wazoo_.add("files", "File Browser", tree, left_group_, tabIcon("files"));
   }
 
   void openBrowsedFile(const QString &path) {
@@ -3837,7 +3844,7 @@ class Interface {
     // bottom, 80 high, its tabs on the left, hidden; Address Book and Filter
     // Report one MDI window the size of the area, hidden.
     left_group_ = wazoo_.addGroup(wazoo::Mode::Docked);
-    wazoo_.add("mailboxes", "Mailboxes", tree, left_group_);
+    wazoo_.add("mailboxes", "Mailboxes", tree, left_group_, tabIcon("mailboxes"));
     buildFileBrowser();
     buildStationery();  // as Eudora's left bar: Mailboxes, Stationery, Signatures, Personalities
     buildSignatures();
@@ -3902,7 +3909,7 @@ class Interface {
     QObject::connect(del, &QShortcut::activated, &window_, [this] {
       if (QListWidgetItem *item = sig_list_->currentItem()) deleteSignature(item->text());
     });
-    wazoo_.add("signatures", "Signatures", sig_list_, left_group_);
+    wazoo_.add("signatures", "Signatures", sig_list_, left_group_, tabIcon("signatures"));
   }
 
   // The list, and the choice of signature in the messages being written.
@@ -5624,7 +5631,7 @@ class Interface {
       saveBook();
       refreshBook();
     });
-    wazoo_.add("book", "Address Book", page, mdi_group_);
+    wazoo_.add("book", "Address Book", page, mdi_group_, tabIcon("book"));
   }
 
   void openBook() {
@@ -6555,7 +6562,7 @@ class Interface {
     people_list_->setUniformRowHeights(true);
     people_list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     people_list_->setContextMenuPolicy(Qt::CustomContextMenu);
-    wazoo_.add("personalities", "Personalities", people_list_, left_group_);
+    wazoo_.add("personalities", "Personalities", people_list_, left_group_, tabIcon("personalities"));
     QObject::connect(people_list_, &QTreeWidget::itemActivated, &window_,
                      [this](QTreeWidgetItem *item, int) {
       if (QFile::exists(accountPath()) && !account_ready_) openAccount();
@@ -7193,7 +7200,7 @@ class Interface {
     tasks_table_->setColumnWidth(0, 260);
     tasks_table_->setColumnWidth(1, 180);
     outer->addWidget(tasks_table_);
-    wazoo_.add("tasks", "Task Status", page, bottom_group_);
+    wazoo_.add("tasks", "Task Status", page, bottom_group_, tabIcon("tasks"));
     buildTaskErrors();
   }
 
@@ -7230,7 +7237,7 @@ class Interface {
     del->setContext(Qt::WidgetShortcut);
     QObject::connect(del, &QShortcut::activated, &window_, [this] { deleteTaskErrors(); });
     outer->addWidget(errors_table_);
-    wazoo_.add("errors", "Task Errors", page, bottom_group_);
+    wazoo_.add("errors", "Task Errors", page, bottom_group_, tabIcon("errors"));
   }
 
   // A task went wrong: a row of Task Errors, in front if Options say so.
@@ -7834,7 +7841,7 @@ class Interface {
     report_table_ = table({"Subject", "From", "To", "State"});
     report_table_->setColumnWidth(0, 340);
     outer->addWidget(report_table_);
-    wazoo_.add("report", "Filter Report", page, mdi_group_);
+    wazoo_.add("report", "Filter Report", page, mdi_group_, tabIcon("report"));
   }
 
   void openReport() {
@@ -8000,7 +8007,7 @@ class Interface {
     QObject::connect(del, &QShortcut::activated, &window_, [this] { deleteLinks(); });
     outer->addWidget(links_table_);
     refreshLinks();
-    wazoo_.add("links", "Link History", page, mdi_group_);
+    wazoo_.add("links", "Link History", page, mdi_group_, tabIcon("links"));
   }
 
   void refreshLinks() {
@@ -10160,7 +10167,7 @@ class Interface {
     QObject::connect(del, &QShortcut::activated, &window_, [this] {
       if (QListWidgetItem *item = stat_list_->currentItem()) deleteStationery(item->text());
     });
-    wazoo_.add("stationery", "Stationery", stat_list_, left_group_);
+    wazoo_.add("stationery", "Stationery", stat_list_, left_group_, tabIcon("stationery"));
   }
 
   void refreshStationery() {

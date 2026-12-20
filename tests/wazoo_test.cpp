@@ -556,6 +556,26 @@ static void show_single_tab() {
   CHECK(!f.host.singleTab("a") && !f.host.tabs("a")->tabBar()->isVisible());
 }
 
+static void tab_icons() {
+  Fixture f;
+  const int g = f.host.addGroup(Mode::Docked);
+  QPixmap px(16, 16);
+  px.fill(Qt::red);
+  const QIcon icon(px);
+  f.host.add("a", "Alpha", new QWidget, g, icon);
+  f.host.add("b", "Beta", new QWidget, g);  // no icon: the text shows
+  f.host.show("a");
+  settle();
+  QTabWidget *tabs = f.host.tabs("a");
+  QTabBar *bar = tabs->tabBar();
+  CHECK(bar->tabIcon(0).isNull() == false && bar->tabIcon(1).isNull());
+  // The title stays as the tab's text: the accessible name screen readers
+  // announce, even though IconTabBar paints only the icon.
+  CHECK(bar->tabText(0) == "Alpha" && bar->tabText(1) == "Beta");
+  CHECK(bar->tabToolTip(0) == "Alpha");
+  CHECK(bar->tabRect(0).width() < bar->tabRect(1).width());
+}
+
 static void key_at_tab_and_title() {
   Fixture f;
   const int g = f.host.addGroup(Mode::Docked);
@@ -778,6 +798,7 @@ int main(int argc, char **argv) {
       {"menu_actions_act_on_the_group", menu_actions_act_on_the_group},
       {"tab_location_per_group", tab_location_per_group},
       {"show_single_tab", show_single_tab},
+      {"tab_icons", tab_icons},
       {"key_at_tab_and_title", key_at_tab_and_title},
       {"mdi_window_menu_follows_the_tab_in_front", mdi_window_menu_follows_the_tab_in_front},
       {"round_trip", round_trip},

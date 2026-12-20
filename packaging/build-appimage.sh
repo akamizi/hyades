@@ -53,7 +53,7 @@ mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/hyades"
 # The program looks for its icons in ../icons from its own directory.
 install -m 755 bin/hyades "$app/usr/bin/hyades"
 strip --strip-unneeded "$app/usr/bin/hyades"
-install -m 644 icons/*.bmp icons/Gear.png icons/hyades.png "$app/usr/icons/"
+install -m 644 icons/*.bmp icons/*.ico icons/Gear.png icons/hyades.png "$app/usr/icons/"
 install -m 755 "$bogofilter" "$app/usr/bin/bogofilter"
 
 cat > "$work/hyades.desktop" <<EOF

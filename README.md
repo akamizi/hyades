@@ -33,7 +33,9 @@ original author. These are the changes since the fork:
 - **Interface**: message windows remember their position and size and open
   maximized when "Zoom windows when opening" is set; title bars and the
   toolbar are roomier with clearer buttons; minimized windows stay in
-  sight above maximized ones, and their restore/unminify buttons work.
+  sight above maximized ones, and their restore/unminify buttons work; the
+  tool tabs carry Eudora's own icons, the tool's name staying as their
+  accessible name and tooltip.
 - **HTML privacy filters**: links are cleaned before opening — common
   redirect wrappers (Outlook SafeLinks, Trend Micro, Google, Proofpoint
   urldefense, generic `redirect`/`redirectUrl`) are unwrapped and tracking
@@ -415,7 +417,7 @@ stay where they are.
 Hyades, a fork of GrumpyDove by Uriel Fanelli, is licensed under the
 EUPL 1.2 (`LICENSE.md`), except:
 
-- `icons/`, the classic bitmaps from the released Eudora sources:
+- `icons/`, the classic bitmaps and icons from the released Eudora sources:
   BSD 3-Clause, © Computer History Museum (`icons/LICENSE`);
 - `icons/Gear.png`, the Options button: from one of the 1990s newsstand CD-ROMs
   full of free software for Linux and Windows, author and licence unknown;
