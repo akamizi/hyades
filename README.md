@@ -69,7 +69,7 @@ original author. These are the changes since the fork:
   temporary file is synced before its rename and the directory after it,
   so a power loss loses neither the content nor the name.
 - **Proved and checked**: the SPARK contracts in mail decoding, text and
-  search are tightened and all 675 checks are proved with GNATprove
+  search are tightened and all 737 checks are proved with GNATprove
   (`make prove`), and contracts are checked at runtime too (-gnata), so a
   broken precondition raises instead of passing silently.
 - **Releases on GitHub**: every push and every pull request is built,
