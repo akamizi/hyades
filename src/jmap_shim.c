@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <strings.h>
 
 /* As the IMAP side: a server that has not answered in CONNECT_SECONDS is
@@ -43,6 +44,7 @@ struct gd_jmap {
   char *current; /* the selected mailbox's id */
   struct blob *blobs;
   size_t blob_count;
+  int unsure; /* the last call failed, but the server may have carried it out */
 };
 
 static void say(char *why, size_t cap, const char *format, ...) {
@@ -96,7 +98,6 @@ static long http(gd_jmap *s, const char *user, const char *secret,
   CURLcode code;
   const char *ca = getenv("HYADES_CA_FILE");
 
-  (void)s;
   got->data = NULL;
   got->used = 0;
   if (curl == NULL) {
@@ -141,6 +142,12 @@ static long http(gd_jmap *s, const char *user, const char *secret,
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)length);
   }
   code = curl_easy_perform(curl);
+  if (code != CURLE_OK) {
+    /* 0 while the request could not start: no address, no TLS. */
+    curl_off_t ready = 0;
+    curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME_T, &ready);
+    s->unsure = ready > 0;
+  }
   if (code == CURLE_UNSUPPORTED_PROTOCOL) {
     say(why, cap, "only https is accepted");
   } else if (code != CURLE_OK) {
@@ -151,6 +158,8 @@ static long http(gd_jmap *s, const char *user, const char *secret,
       say(why, cap, "the server refused the login (%ld)", status);
     else if (status < 200 || status > 299)
       say(why, cap, "the server answered %ld", status);
+    /* A gateway says 502 or 504 when it lost the server behind it. */
+    s->unsure = status >= 500;
   }
   curl_slist_free_all(list);
   curl_easy_cleanup(curl);
@@ -199,14 +208,16 @@ static char *expand(const char *template, const char *account,
 }
 
 /* Every method call's answer, in order, or NULL with why: a request the
-   server refused or a method that answered "error". */
+   server refused or a method that answered "error". Answers beyond the calls
+   made are of what onSuccess... adds, and undo nothing if they are errors. */
 static json_t *call(gd_jmap *s, json_t *calls, char *why, size_t cap) {
   json_t *request = json_object(), *using = json_array(), *answer, *responses;
   struct buffer got;
   char *text;
   json_error_t error;
-  size_t i;
+  size_t i, asked = json_array_size(calls);
 
+  s->unsure = 0;
   json_array_append_new(using, json_string(Core));
   json_array_append_new(using, json_string(Mail));
   if (s->submission) json_array_append_new(using, json_string(Submission));
@@ -228,6 +239,7 @@ static json_t *call(gd_jmap *s, json_t *calls, char *why, size_t cap) {
   free(got.data);
   responses = answer ? json_object_get(answer, "methodResponses") : NULL;
   if (!json_is_array(responses)) {
+    s->unsure = 1;
     say(why, cap, "the server's answer is not JMAP");
     json_decref(answer);
     return NULL;
@@ -240,12 +252,14 @@ static json_t *call(gd_jmap *s, json_t *calls, char *why, size_t cap) {
     json_t *arguments = json_array_get(one, 1);
 
     if (name == NULL || !json_is_object(arguments)) {
+      s->unsure = 1;
       say(why, cap, "the server's answer is not JMAP");
       json_decref(responses);
       return NULL;
     }
-    if (strcmp(name, "error") == 0) {
+    if (strcmp(name, "error") == 0 && i < asked) {
       const char *type = json_string_value(json_object_get(arguments, "type"));
+      s->unsure = type != NULL && strcmp(type, "serverPartialFail") == 0;
       const char *text2 =
           json_string_value(json_object_get(arguments, "description"));
       say(why, cap, "%s%s%s", type ? type : "error", text2 ? ": " : "",
@@ -768,8 +782,8 @@ static char *upload(gd_jmap *s, const char *data, size_t length, char *why,
 
 /* Email/import of data into the mailbox with that id; the new email's id or
    NULL. */
-static char *import(gd_jmap *s, const char *box, int seen, const char *data,
-                    size_t length, char *why, size_t cap) {
+static char *import(gd_jmap *s, const char *box, int seen, int draft,
+                    const char *data, size_t length, char *why, size_t cap) {
   char *blob = upload(s, data, length, why, cap), *id = NULL;
   json_t *args, *emails, *email, *boxes, *responses, *made;
 
@@ -781,9 +795,10 @@ static char *import(gd_jmap *s, const char *box, int seen, const char *data,
   json_object_set_new(boxes, box, json_true());
   json_object_set_new(email, "blobId", json_string(blob));
   json_object_set_new(email, "mailboxIds", boxes);
-  if (seen) {
+  if (seen || draft) {
     json_t *keywords = json_object();
-    json_object_set_new(keywords, "$seen", json_true());
+    if (seen) json_object_set_new(keywords, "$seen", json_true());
+    if (draft) json_object_set_new(keywords, "$draft", json_true());
     json_object_set_new(email, "keywords", keywords);
   }
   json_object_set_new(emails, "m", email);
@@ -810,7 +825,7 @@ int gd_jmap_append(gd_jmap *s, const char *mailbox, int seen, const char *data,
     say(why, cap, "no mailbox %s on the server", mailbox);
     return 0;
   }
-  id = import(s, goal->id, seen, data, length, why, cap);
+  id = import(s, goal->id, seen, 0, data, length, why, cap);
   free(id);
   return id != NULL;
 }
@@ -970,19 +985,160 @@ static void forget(gd_jmap *s, const char *id) {
   json_decref(responses);
 }
 
+/* {"keywords/$draft": null}: no draft any more, but sent. */
+static json_t *no_draft(void) {
+  json_t *patch = json_object();
+  json_object_set_new(patch, "keywords/$draft", json_null());
+  return patch;
+}
+
+/* Whether the copy id, imported as a draft, was sent: 1, 0, or -1 with why
+   when the server does not tell. The server ends the draft when it takes the
+   submission, and may forget the submission itself at any time. */
+static int was_sent(gd_jmap *s, const char *id, char *why, size_t cap) {
+  json_t *args = json_object(), *ids = json_array(), *wanted = json_array();
+  json_t *responses, *email, *filter;
+  int sent;
+
+  json_array_append_new(ids, json_string(id));
+  json_array_append_new(wanted, json_string("keywords"));
+  json_object_set_new(args, "accountId", json_string(s->account));
+  json_object_set_new(args, "ids", ids);
+  json_object_set_new(args, "properties", wanted);
+  responses = call(s, one_call("Email/get", args, "k"), why, cap);
+  if (responses == NULL) return -1;
+  email = json_array_get(json_object_get(arguments(responses, 0), "list"), 0);
+  if (email == NULL) {
+    json_decref(responses);
+    say(why, cap, "the copy in Sent is gone");
+    return -1;
+  }
+  sent = !json_is_true(json_object_get(json_object_get(email, "keywords"), "$draft"));
+  json_decref(responses);
+  if (sent) return 1;
+
+  ids = json_array();
+  json_array_append_new(ids, json_string(id));
+  filter = json_object();
+  json_object_set_new(filter, "emailIds", ids);
+  args = json_object();
+  json_object_set_new(args, "accountId", json_string(s->account));
+  json_object_set_new(args, "filter", filter);
+  responses = call(s, one_call("EmailSubmission/query", args, "q"), why, cap);
+  /* A server that cannot be asked ends the draft, or did not send. */
+  if (responses == NULL) return strncmp(why, "unknownMethod", 13) == 0 ? 0 : -1;
+  sent = json_array_size(json_object_get(arguments(responses, 0), "ids")) > 0;
+  json_decref(responses);
+  return sent;
+}
+
+static void end_draft(gd_jmap *s, const char *id) {
+  json_t *args = json_object(), *update = json_object(), *responses;
+  char ignored[64];
+
+  json_object_set_new(update, id, no_draft());
+  json_object_set_new(args, "accountId", json_string(s->account));
+  json_object_set_new(args, "update", update);
+  responses = call(s, one_call("Email/set", args, "e"), ignored, sizeof ignored);
+  json_decref(responses);
+}
+
+/* The Message-ID of data without its "<>", or NULL. */
+static char *message_id(const char *data, size_t length) {
+  static const char name[] = "message-id:";
+  size_t i = 0;
+
+  while (i < length && data[i] != '\r' && data[i] != '\n') {
+    size_t end = i;
+    /* A header is its line and the indented ones after it. */
+    while (end < length &&
+           (data[end] != '\n' || (end + 1 < length && (data[end + 1] == ' ' ||
+                                                      data[end + 1] == '\t'))))
+      end++;
+    if (end - i > sizeof name && strncasecmp(data + i, name, sizeof name - 1) == 0) {
+      const char *open = memchr(data + i, '<', end - i);
+      const char *shut = open ? memchr(open, '>', (size_t)(data + end - open)) : NULL;
+      return shut ? strndup(open + 1, (size_t)(shut - open - 1)) : NULL;
+    }
+    i = end + 1;
+  }
+  return NULL;
+}
+
+/* The copy of this very message an earlier try left among the newest of the
+   mailbox: 1 with *id, 0 if there is none, -1 with why. */
+static int earlier(gd_jmap *s, const char *box, const char *data, size_t length,
+                   char **id, char *why, size_t cap) {
+  char *mine = message_id(data, length);
+  json_t *calls, *one, *args, *filter, *sort, *by, *back, *wanted, *responses, *list;
+  size_t i, most = s->max_get > 0 && s->max_get < 256 ? s->max_get : 256;
+
+  *id = NULL;
+  if (mine == NULL) return 0;
+  filter = json_object();
+  json_object_set_new(filter, "inMailbox", json_string(box));
+  by = json_object();
+  json_object_set_new(by, "property", json_string("receivedAt"));
+  json_object_set_new(by, "isAscending", json_false());
+  sort = json_array();
+  json_array_append_new(sort, by);
+  args = json_object();
+  json_object_set_new(args, "accountId", json_string(s->account));
+  json_object_set_new(args, "filter", filter);
+  json_object_set_new(args, "sort", sort);
+  json_object_set_new(args, "limit", json_integer((json_int_t)most));
+  calls = one_call("Email/query", args, "q");
+  back = json_object();
+  json_object_set_new(back, "resultOf", json_string("q"));
+  json_object_set_new(back, "name", json_string("Email/query"));
+  json_object_set_new(back, "path", json_string("/ids"));
+  wanted = json_array();
+  json_array_append_new(wanted, json_string("id"));
+  json_array_append_new(wanted, json_string("size"));
+  json_array_append_new(wanted, json_string("messageId"));
+  args = json_object();
+  json_object_set_new(args, "accountId", json_string(s->account));
+  json_object_set_new(args, "#ids", back);
+  json_object_set_new(args, "properties", wanted);
+  one = json_array();
+  json_array_append_new(one, json_string("Email/get"));
+  json_array_append_new(one, args);
+  json_array_append_new(one, json_string("g"));
+  json_array_append_new(calls, one);
+  responses = call(s, calls, why, cap);
+  if (responses == NULL) {
+    free(mine);
+    return -1;
+  }
+  list = json_object_get(arguments(responses, 1), "list");
+  for (i = 0; i < json_array_size(list) && *id == NULL; i++) {
+    json_t *email = json_array_get(list, i);
+    const char *theirs = json_string_value(
+        json_array_get(json_object_get(email, "messageId"), 0));
+    /* The size too: one redirected has the Message-ID of its original. */
+    if (theirs != NULL && strcmp(theirs, mine) == 0 &&
+        json_integer_value(json_object_get(email, "size")) == (json_int_t)length)
+      *id = copy(json_string_value(json_object_get(email, "id")));
+  }
+  json_decref(responses);
+  free(mine);
+  return *id != NULL;
+}
+
 int gd_jmap_submit(gd_jmap *s, const char *from, const char *recipients,
-                   const char *data, size_t length, char *why, size_t cap) {
+                   const char *data, size_t length, int again, char *why,
+                   size_t cap) {
   char ignored[64];
   char *who, *email;
   struct box *sent = NULL;
   size_t i;
   json_t *args, *create, *submission, *envelope, *mail_from, *rcpt, *responses;
   const char *p;
-  int done;
+  int done, tries;
 
   if (!s->submission) {
     say(why, cap, "the server does not send mail through JMAP");
-    return 0;
+    return again ? -1 : 0;
   }
   if (s->count == 0) load_boxes(s, ignored, sizeof ignored);
   for (i = 0; i < s->count && sent == NULL; i++)
@@ -993,14 +1149,24 @@ int gd_jmap_submit(gd_jmap *s, const char *from, const char *recipients,
       sent = &s->boxes[i];
   if (sent == NULL) {
     say(why, cap, "no Sent mailbox on the server");
-    return 0;
+    return again ? -1 : 0;
+  }
+  if (again) {
+    done = earlier(s, sent->id, data, length, &email, why, cap);
+    if (done > 0) {
+      done = was_sent(s, email, why, cap);
+      if (done > 0) end_draft(s, email);
+      else if (done == 0) forget(s, email);
+      free(email);
+    }
+    if (done != 0) return done;
   }
   who = identity(s, from, why, cap);
   if (who == NULL) return 0;
-  email = import(s, sent->id, 1, data, length, why, cap);
+  email = import(s, sent->id, 1, 1, data, length, why, cap);
   if (email == NULL) {
     free(who);
-    return 0;
+    return s->unsure ? -1 : 0; /* a copy may be there for the next try to find */
   }
   rcpt = json_array();
   for (p = recipients; *p != '\0';) {
@@ -1031,12 +1197,35 @@ int gd_jmap_submit(gd_jmap *s, const char *from, const char *recipients,
   args = json_object();
   json_object_set_new(args, "accountId", json_string(s->account));
   json_object_set_new(args, "create", create);
+  create = json_object();
+  json_object_set_new(create, "#s", no_draft());
+  json_object_set_new(args, "onSuccessUpdateEmail", create);
   free(who);
   responses = call(s, one_call("EmailSubmission/set", args, "s"), why, cap);
   done = responses != NULL &&
          set_done(arguments(responses, 0), "notCreated", "s", why, cap);
+  if (done && !json_object_get(
+                  json_object_get(arguments(responses, 1), "updated"), email))
+    end_draft(s, email);
+  if (responses == NULL && s->unsure) {
+    char lost[128];
+    /* The answer was lost, not surely the message: the server knows. Asked
+       again also if it says no, for it may still be at it. */
+    done = -1;
+    for (tries = 0; tries < 3 && done <= 0; tries++) {
+      if (tries > 0) sleep(2);
+      done = was_sent(s, email, lost, sizeof lost);
+    }
+    if (done > 0) end_draft(s, email);
+    if (done < 0) {
+      snprintf(lost, sizeof lost, "%s", why);
+      say(why, cap,
+          "%.80s. It MAY HAVE BEEN SENT: the next try asks the server first",
+          lost);
+    }
+  }
   json_decref(responses);
-  if (!done) forget(s, email); /* not sent: no copy in Sent either */
+  if (done == 0) forget(s, email); /* not sent: no copy in Sent either */
   free(email);
   return done;
 }

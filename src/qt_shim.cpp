@@ -6322,7 +6322,7 @@ class Interface {
       int size = 0;
       char status[512];
       const int length = gd_pgp_decrypt(data.constData(), data.size(), &plain,
-                                        &size, status, sizeof status);
+                                        &size, status, sizeof status, nullptr);
       const QByteArray text = plain ? QByteArray(plain, size) : QByteArray();
       const bool ok = plain != nullptr;
       if (plain) gd_pgp_free(plain);
@@ -6932,8 +6932,9 @@ class Interface {
     storeAccount(-1, a);
   }
 
+  // After the last '<': a name may hold one too, as "Bank <info@bank.it>".
   static QString addressOf(const QString &line) {
-    const int open = line.indexOf('<');
+    const int open = line.lastIndexOf('<');
     return open < 0 ? line.trimmed()
                     : line.mid(open + 1).section('>', 0, 0).trimmed();
   }
@@ -7463,8 +7464,12 @@ class Interface {
           !isJmap(accounts_[send_who_])) {
         const QByteArray who = send_who_ == 0 ? QByteArray("Dominant")
                                               : accounts_[send_who_].name.toUtf8();
-        cb_.queue_sent(send_folder_, id, who.constData(), who.size());
-        send_any_ = true;
+        if (cb_.queue_sent(send_folder_, id, who.constData(), who.size()))
+          send_any_ = true;
+        else
+          noteTaskError("Send", header(send_folder_, id, "subject"),
+                        "Sent, but its copy for the server's Sent mailbox could "
+                        "not be kept: it is only in Out here");
       }
       cb_.send_done(send_folder_, id, sent ? 1 : 0);
       if (sent) countStat("sent");
@@ -8564,12 +8569,7 @@ class Interface {
     return QSettings("Hyades", "Hyades").value("from").toString();
   }
 
-  QString selfAddress() const {
-    const QString from = fromLine();
-    const int open = from.indexOf('<');
-    return open < 0 ? from.trimmed()
-                    : from.mid(open + 1).section('>', 0, 0).trimmed();
-  }
+  QString selfAddress() const { return addressOf(fromLine()); }
 
   // The priority of a message, 1 to 5, from its X-Priority.
   int priorityOf(int folder, int id) {
@@ -9664,7 +9664,7 @@ class Interface {
     std::function<void(const QString &, int)> take = [&](const QString &item, int depth) {
       const QString t = item.trimmed();
       if (t.isEmpty() || depth > 5) return;
-      const int lt = t.indexOf('<'), gt = t.indexOf('>', lt + 1);
+      const int lt = t.lastIndexOf('<'), gt = t.indexOf('>', lt + 1);
       const QString bare = lt >= 0 && gt > lt ? t.mid(lt + 1, gt - lt - 1).trimmed() : t;
       if (bare.contains('@')) {
         out << bare.toLower();

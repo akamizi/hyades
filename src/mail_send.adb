@@ -5,6 +5,7 @@ with GNAT.OS_Lib;
 with Interfaces.C.Strings;
 
 with Mail_Header;
+with Mail_Pending;
 
 package body Mail_Send is
 
@@ -177,13 +178,14 @@ package body Mail_Send is
          return;
       end if;
 
+      --  Redirected: To, Cc and Bcc are the original's, who had it already.
       if Resent_To /= "" then
          Add_List (Resent_To, Recipients, Error);
       else
          Add_List (Field (Raw, "to"), Recipients, Error);
          Add_List (Field (Raw, "cc"), Recipients, Error);
+         Add_List (Field (Raw, "bcc"), Recipients, Error);
       end if;
-      Add_List (Field (Raw, "bcc"), Recipients, Error);
       if Length (Error) > 0 then
          return;
       elsif Length (Recipients) = 0 then
@@ -249,9 +251,56 @@ package body Mail_Send is
 
    function J_Submit
      (S : System.Address; From, Recipients : Interfaces.C.Strings.chars_ptr;
-      Data : System.Address; Length : size_t; Why : System.Address;
-      Cap : size_t) return int
+      Data : System.Address; Length : size_t; Again : int;
+      Why : System.Address; Cap : size_t) return int
    with Import, Convention => C, External_Name => "gd_jmap_submit";
+
+   --  Sends the message of the file at Path. A note next to its mailbox says
+   --  that a try began and how it ended is not known, also if the program is
+   --  stopped: the next one asks the server before it sends.
+   function Submit
+     (Session : System.Address; Path, From, Recipients, Wire : String)
+      return String
+   is
+      use Interfaces.C.Strings;
+      use GNAT.OS_Lib;
+      Slash  : constant Natural :=
+        Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward);
+      Mark   : constant Natural :=
+        Ada.Strings.Fixed.Index (Path (Slash + 1 .. Path'Last), ":2,");
+      Name   : constant String :=
+        Path (Slash + 1 .. (if Mark = 0 then Path'Last else Mark - 1))
+        & ".trying";
+      Box    : constant String := Path (Path'First .. Slash - 1) & "/..";
+      Note   : constant String := Box & "/.grumpydove-pending/" & Name;
+      Again  : constant Boolean := Is_Regular_File (Note);
+      C_From : chars_ptr;
+      C_To   : chars_ptr;
+      Detail : aliased String (1 .. Detail_Size) := [others => ASCII.NUL];
+      Result : int;
+      Gone   : Boolean;
+   begin
+      if not Again then
+         Mail_Pending.Write_Record (Box, Name, "");
+      end if;
+      C_From := New_String (From);
+      C_To := New_String (Recipients);
+      Result := J_Submit (Session, C_From, C_To, Wire'Address, Wire'Length,
+                          Boolean'Pos (Again), Detail'Address, Detail_Size);
+      Free (C_From);
+      Free (C_To);
+      if Result >= 0 then
+         Delete_File (Note, Gone);
+      end if;
+      if Result > 0 then
+         return "";
+      end if;
+      return Detail
+        (1 .. Ada.Strings.Fixed.Index (Detail & ASCII.NUL, [1 => ASCII.NUL]) - 1);
+   exception
+      when Error : Program_Error =>
+         return "not sent: " & Ada.Exceptions.Exception_Message (Error);
+   end Submit;
 
    procedure Perform (Config, Items : String) is
       use Interfaces.C.Strings;
@@ -341,26 +390,9 @@ package body Mail_Send is
                   if Session = System.Null_Address then
                      Why := Opening;
                   else
-                     declare
-                        Text   : aliased constant String := To_String (Wire);
-                        C_From : chars_ptr := New_String (To_String (From));
-                        C_To   : chars_ptr := New_String (To_String (To));
-                        Detail : aliased String (1 .. Detail_Size) :=
-                          [others => ASCII.NUL];
-                        Result : constant int :=
-                          J_Submit (Session, C_From, C_To, Text'Address,
-                                    Text'Length, Detail'Address, Detail_Size);
-                        Stop   : constant Natural :=
-                          Ada.Strings.Fixed.Index (Detail, [1 => ASCII.NUL]);
-                     begin
-                        Free (C_From);
-                        Free (C_To);
-                        if Result = 0 then
-                           Why := To_Unbounded_String
-                             (Detail (1 .. (if Stop = 0 then Detail_Size
-                                            else Stop - 1)));
-                        end if;
-                     end;
+                     Why := To_Unbounded_String
+                       (Submit (Session, Path, To_String (From),
+                                To_String (To), To_String (Wire)));
                   end if;
                elsif Length (Why) = 0 then
                   declare

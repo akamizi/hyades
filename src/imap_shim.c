@@ -387,7 +387,7 @@ int gd_imap_select(gd_imap *s, const char *mailbox, unsigned *validity,
 
   if (result != MAILIMAP_NO_ERROR) {
     say_imap(s, "SELECT", result, why, cap);
-    return 0;
+    return result == MAILIMAP_ERROR_SELECT ? 0 : -1;
   }
   *validity = s->imap->imap_selection_info->sel_uidvalidity;
   *next = s->imap->imap_selection_info->sel_uidnext;
@@ -417,21 +417,21 @@ int gd_imap_select_mark(gd_imap *s, const char *mailbox, unsigned *validity,
   int result;
 
   *modseq = 0;
-  if (!ensure_capabilities(s, why, cap)) return 0;
+  if (!ensure_capabilities(s, why, cap)) return -1;
   if (s->condstore) {
     uint64_t value = 0;
 
     result = mailimap_select_condstore(s->imap, mailbox, &value);
     if (result != MAILIMAP_NO_ERROR) {
       say_imap(s, "SELECT", result, why, cap);
-      return 0;
+      return result == MAILIMAP_ERROR_SELECT ? 0 : -1;
     }
     *modseq = (unsigned long long)value;
   } else {
     result = mailimap_select(s->imap, mailbox);
     if (result != MAILIMAP_NO_ERROR) {
       say_imap(s, "SELECT", result, why, cap);
-      return 0;
+      return result == MAILIMAP_ERROR_SELECT ? 0 : -1;
     }
   }
   *validity = s->imap->imap_selection_info->sel_uidvalidity;
@@ -1019,6 +1019,13 @@ gd_bodies *gd_imap_bodies(gd_imap *s, const unsigned *uids, size_t count,
   result = mailimap_uid_fetch(s->imap, set, type, &result_list);
   mailimap_set_free(set);
   mailimap_fetch_type_free(type);
+  if (result == MAILIMAP_ERROR_UID_FETCH && count > 1) {
+    /* Refused for one of them, maybe: the others are had one at a time. */
+    for (i = 0; i < count; i++)
+      bodies->items[i].data =
+          gd_imap_body(s, uids[i], &bodies->items[i].length, why, cap);
+    return bodies;
+  }
   if (result != MAILIMAP_NO_ERROR) {
     say_imap(s, "FETCH", result, why, cap);
     gd_bodies_free(bodies);

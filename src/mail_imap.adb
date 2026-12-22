@@ -9,6 +9,7 @@ with Ada.Exceptions;
 with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
+with Ada.Unchecked_Deallocation;
 with GNAT.Directory_Operations;
 with GNAT.OS_Lib;
 with Interfaces.C.Strings;
@@ -77,6 +78,10 @@ package body Mail_Imap is
 
    Pending : constant String := "/.grumpydove-pending";
    Unsubscribed : constant String := "/.grumpydove-unsubscribed";
+
+   --  The messages a check set out to copy and has not: the start of their
+   --  files' names, "imap.<validity>.", then a UID per line.
+   Missing : constant String := "/.grumpydove-missing";
 
    function I_Open
      (Host : chars_ptr; Port, Security : int; User, Password : chars_ptr;
@@ -601,34 +606,82 @@ package body Mail_Imap is
       return To_String (Result);
    end Local_Path;
 
-   function Read_File (Path : String) return String is
+   --  On the heap: a message can be larger than the worker's stack.
+   type Text_Access is access String;
+   procedure Free is new Ada.Unchecked_Deallocation (String, Text_Access);
+
+   --  The whole file, or null when it cannot be read to its end.
+   function Whole_File (Path : String) return Text_Access is
       use GNAT.OS_Lib;
       Fd   : constant File_Descriptor := Open_Read (Path, Binary);
-      Size : Long_Integer;
+      Data : Text_Access;
+      Got  : Natural := 0;
+      N    : Integer;
    begin
       if Fd = Invalid_FD then
+         return null;
+      end if;
+      Data := new String
+        (1 .. Natural (Long_Integer'Max (File_Length (Fd), 0)));
+      while Got < Data'Last loop
+         N := Read (Fd, Data (Got + 1)'Address, Data'Last - Got);
+         exit when N <= 0;
+         Got := Got + N;
+      end loop;
+      Close (Fd);
+      if Got < Data'Last then
+         Free (Data);
+      end if;
+      return Data;
+   end Whole_File;
+
+   --  "" also for a file that cannot be read.
+   function Read_File (Path : String) return String is
+      Data : Text_Access := Whole_File (Path);
+   begin
+      if Data = null then
          return "";
       end if;
-      Size := File_Length (Fd);
-      if Size <= 0 then
-         Close (Fd);
-         return "";
-      end if;
-      declare
-         Data : String (1 .. Natural (Size));
-         Got  : Natural := 0;
-         N    : Integer;
-      begin
-         while Got < Data'Length loop
-            N := Read (Fd, Data (Data'First + Got)'Address,
-                       Data'Length - Got);
-            exit when N <= 0;
-            Got := Got + N;
-         end loop;
-         Close (Fd);
-         return Data (1 .. Got);
-      end;
+      return R : constant String := Data.all do
+         Free (Data);
+      end return;
    end Read_File;
+
+   --  A file's name without its flags, which change while it waits.
+   function Base_Of (File : String) return String is
+      Mark : constant Natural := Ada.Strings.Fixed.Index (File, ":2,");
+   begin
+      return (if Mark = 0 then File else File (File'First .. Mark - 1));
+   end Base_Of;
+
+   --  The message of the Maildir Dir named as File, flags aside: its path
+   --  now, or "".
+   function Message_Now (Dir, File : String) return String is
+      use GNAT.Directory_Operations;
+      Base   : constant String := Base_Of (File);
+      Handle : Dir_Type;
+      Name   : String (1 .. 1024);
+      Last   : Natural;
+   begin
+      if GNAT.OS_Lib.Is_Regular_File (Dir & "/cur/" & File) then
+         return Dir & "/cur/" & File;
+      end if;
+      for Sub of Name_Sets.Set'(["/cur/", "/new/"]) loop
+         if GNAT.OS_Lib.Is_Directory (Dir & Sub) then
+            Open (Handle, Dir & Sub);
+            loop
+               Read (Handle, Name, Last);
+               exit when Last = 0;
+               if Base_Of (Name (1 .. Last)) = Base then
+                  Close (Handle);
+                  return Dir & Sub & Name (1 .. Last);
+               end if;
+            end loop;
+            Close (Handle);
+         end if;
+      end loop;
+      return "";
+   end Message_Now;
 
    --  Bare LF as CRLF, which is all the server accepts in a message.
    function Wire (Text : String) return String is
@@ -795,6 +848,50 @@ package body Mail_Imap is
       use GNAT.OS_Lib;
       Why : aliased char_array (1 .. Why_Size) := [others => nul];
 
+      --  Whether the Maildir Where holds the message Head, flags aside.
+      function Holds (Where, Head : String) return Boolean is
+         use Ada.Directories;
+         Search : Search_Type;
+         Found  : Boolean := False;
+      begin
+         for Sub of Name_Sets.Set'(["/cur", "/new"]) loop
+            if not Found and then Exists (Where & Sub) then
+               Start_Search (Search, Where & Sub, Head & ":2,*");
+               Found := More_Entries (Search);
+               End_Search (Search);
+            end if;
+         end loop;
+         return Found or else Is_Regular_File (Where & "/new/" & Head);
+      end Holds;
+
+      --  Whether the note is about the message that has its UID now. After a
+      --  new UIDVALIDITY the UID is some other message's, or no one's. Notes
+      --  of older versions may not name the file: then it must be here, or
+      --  where it was moved.
+      function Current (Stem, Kind, Note : String) return Boolean is
+         Mine : constant String := Prefix_Of (Validity) & Stem;
+         Cut  : constant Natural := Ada.Strings.Fixed.Index (Note, [1 => LF]);
+      begin
+         if Jmap
+           or else Kind not in "seen" | "unseen" | "starred" | "unstarred"
+                               | "move"
+         then
+            return True;
+         elsif Kind = "move" then
+            return (if Cut > 0 then Note (Cut + 1 .. Note'Last) = Mine
+                    else Holds (Note, Mine));
+         end if;
+         if Note /= "" then
+            return Note = Mine;
+         end if;
+         --  Marked, then moved: it is where its move says.
+         return Holds (Dir, Mine)
+           or else (Is_Regular_File (Dir & Pending & "/" & Stem & ".move")
+                    and then Current
+                      (Stem, "move",
+                       Read_File (Dir & Pending & "/" & Stem & ".move")));
+      end Current;
+
       procedure Run (File : String) is
          Path  : constant String := Dir & Pending & "/" & File;
          Dot   : constant Natural :=
@@ -811,7 +908,20 @@ package body Mail_Imap is
             Delete_File (Path, Done);  -- not one of ours
             return;
          end if;
-         if Kind = "seen" or else Kind = "unseen" then
+         if not Current (Stem, Kind,
+                         (if Kind = "append" then "" else Read_File (Path)))
+         then
+            Channel.Put ("!" & Tab & Clean (Name) & ": the server has numbered"
+                         & " its messages anew; a message "
+                         & (if Kind = "move" then "moved"
+                            else "marked "
+                                 & (if Kind = "seen" then "read"
+                                    elsif Kind = "unseen" then "unread"
+                                    elsif Kind = "starred" then "with a star"
+                                    else "without a star"))
+                         & " here is not changed there");
+            Ok := True;
+         elsif Kind = "seen" or else Kind = "unseen" then
             Ok := C_Store (S, Stem,
                            (if Kind = "seen" then 1 else 0),
                            Why'Address, Why_Size) /= 0;
@@ -821,21 +931,38 @@ package body Mail_Imap is
                                    Why'Address, Why_Size) /= 0;
          elsif Kind = "append" then
             declare
-               Box  : chars_ptr := New_String (Name);
-               Real : constant String := Read_File (Path);
-               From : constant String := Dir & "/cur/" & Real;
-               Data : aliased constant String := Wire (Read_File (From));
+               --  The note is named as the file, which may have other flags
+               --  since: read, answered or flagged while it waited.
+               From : constant String := Message_Now (Dir, Stem);
+               Raw  : Text_Access :=
+                 (if From = "" then null else Whole_File (From));
             begin
-               if Data'Length = 0 then
+               if From = "" then
                   Ok := True;  -- it has left this mailbox again
+               elsif Raw = null then
+                  Channel.Put ("!" & Tab & Clean (Name) & ": cannot read "
+                               & Clean (From)
+                               & ", it waits for the next check");
+                  return;
+               elsif Raw'Length = 0 then
+                  Ok := True;  -- nothing the server would take
+                  Free (Raw);
                else
-                  Ok := C_Append (S, Box, 1, Data'Address, size_t (Data'Length),
-                                  Why'Address, Why_Size) /= 0;
+                  declare
+                     Data : aliased constant String := Wire (Raw.all);
+                     Box  : chars_ptr := New_String (Name);
+                  begin
+                     Free (Raw);
+                     Ok := C_Append (S, Box, 1, Data'Address,
+                                     size_t (Data'Length),
+                                     Why'Address, Why_Size) /= 0;
+                     Free (Box);
+                  end;
                   if Ok then
-                     Delete_File (From, Done);  -- it comes back with its UID
+                     --  It comes back with its UID.
+                     Delete_File (Message_Now (Dir, Stem), Done);
                   end if;
                end if;
-               Free (Box);
             end;
          elsif Kind = "move" then
             declare
@@ -953,7 +1080,7 @@ package body Mail_Imap is
             --  Leave it for the next check rather than lose it to a read
             --  or parse failure.
             Channel.Put ("!" & Tab & Clean (Name) & ": "
-                         & Ada.Exceptions.Exception_Message (Error));
+                         & Clean (Ada.Exceptions.Exception_Message (Error)));
       end Run;
    begin
       for File of Pending_Files (Dir) loop
@@ -962,7 +1089,9 @@ package body Mail_Imap is
    end Flush;
 
    --  Parent: the name has mailboxes under it, so a server that cannot
-   --  select it holds it as their container only, which is no error.
+   --  select it holds it as their container only, which is no error. Not so
+   --  if it gave no answer, or if messages of it are here: it was selected
+   --  once, and Prune would remove them for what may be a passing refusal.
    --  Cutoff > 0: what arrives is scored by bogofilter, as Mail_Junk.Score.
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
@@ -989,6 +1118,22 @@ package body Mail_Imap is
       D_Flag, D_Prune : Long_Long_Integer := 0;
       N_New, N_Scored, N_Flag : Natural := 0;
       Bytes : Long_Long_Integer := 0;
+      Answer  : int;
+
+      function Empty (Sub : String) return Boolean is
+         use Ada.Directories;
+         Search : Search_Type;
+         Found  : Boolean;
+      begin
+         if not Exists (Dir & Sub) then
+            return True;
+         end if;
+         Start_Search (Search, Dir & Sub, "",
+                       [Ordinary_File => True, others => False]);
+         Found := More_Entries (Search);
+         End_Search (Search);
+         return not Found;
+      end Empty;
    begin
       if Dir = "" then
          Channel.Put ("!" & Tab & "mailbox name refused: " & Clean (Name));
@@ -1022,12 +1167,16 @@ package body Mail_Imap is
          end;
       end if;
       T_Tmp := Ada.Calendar.Clock;
-      if C_Select_Mark (S, Box, V'Access, Next'Access, Mod_Seq'Access,
-                        Why'Address, Why_Size) = 0
-      then
+      Answer := C_Select_Mark (S, Box, V'Access, Next'Access, Mod_Seq'Access,
+                               Why'Address, Why_Size);
+      if Answer <= 0 then
          Trace ("mailbox " & Clean (Name) & " select failed after "
                 & Img (Us (Ada.Calendar.Clock - T_Tmp)) & " us");
-         if Parent then
+         if Parent and then Answer = 0
+           and then Ada.Characters.Handling.To_Upper (Name) /= "INBOX"
+           and then Empty ("/cur") and then Empty ("/new")
+           and then Empty (Pending)
+         then
             Unselectable.Include (Name);
          else
             Channel.Put ("!" & Tab & Clean (Name) & ": " & To_Ada (Why));
@@ -1135,6 +1284,63 @@ package body Mail_Imap is
             or else Is_Regular_File (Dir & Pending & "/" & Uid & ".unstarred")
             or else Is_Regular_File (Dir & Pending & "/" & Uid & ".move"));
 
+         --  What the last check left out, by key.
+         function Left_Out return Name_Sets.Set is
+            Text   : constant String := Read_File (Dir & Missing);
+            Result : Name_Sets.Set;
+            Start  : Positive := Text'First;
+            Head   : Boolean := True;
+         begin
+            for I in Text'Range loop
+               if Text (I) = LF then
+                  exit when Head and then Text (Start .. I - 1) /= Prefix;
+                  if not Head then
+                     Result.Include (Text (Start .. I - 1));
+                  end if;
+                  Head := False;
+                  Start := I + 1;
+               end if;
+            end loop;
+            return Result;
+         end Left_Out;
+
+         --  Written before the first is copied, so that a check cut short in
+         --  any way leaves it behind.
+         procedure Note_Missing (Keys : Name_Sets.Set) is
+            Path : constant String := Dir & Missing;
+            Text : Unbounded_String;
+            Fd   : File_Descriptor;
+            Ok   : Boolean;
+         begin
+            if Keys.Is_Empty then
+               if Is_Regular_File (Path) then
+                  Delete_File (Path, Ok);
+               end if;
+               return;
+            end if;
+            Append (Text, Prefix & LF);
+            for K of Keys loop
+               Append (Text, K & LF);
+            end loop;
+            Fd := Create_File (Path & ".tmp", Binary);
+            Ok := Fd /= Invalid_FD;
+            if Ok then
+               declare
+                  Data : constant String := To_String (Text);
+               begin
+                  Ok := Write (Fd, Data'Address, Data'Length) = Data'Length
+                    and then Sync (int (Fd)) = 0;
+                  Close (Fd);
+               end;
+               if Ok then
+                  Rename_File (Path & ".tmp", Path, Ok);
+               end if;
+            end if;
+            if not Ok then
+               Channel.Put ("!" & Tab & "cannot write " & Clean (Path));
+            end if;
+         end Note_Missing;
+
          Uids : chars_ptr;
       begin
          T_Tmp := Ada.Calendar.Clock;
@@ -1156,6 +1362,7 @@ package body Mail_Imap is
             Seen   : Natural := 0;
             Low    : unsigned := unsigned'Last;
             Listed : Name_Sets.Set;
+            Wanted : Name_Sets.Set;  -- IMAP only: to be copied, not yet here
             Done   : Boolean;
             T_Loop : Ada.Calendar.Time;
 
@@ -1211,6 +1418,7 @@ package body Mail_Imap is
                   Channel.Put ("!" & Tab & "cannot store a message in "
                                & Clean (Name));
                else
+                  Wanted.Exclude (Key);
                   if Ada.Strings.Fixed.Index (Flags, "S") = 0 then
                      Copied := Copied + 1;
                   end if;
@@ -1229,6 +1437,39 @@ package body Mail_Imap is
             T_Loop := Ada.Calendar.Clock;
             --  Existing messages have their flags brought into line; the
             --  new ones are noted and fetched after the whole list is read.
+            if not Jmap then
+               declare
+                  Before : constant Name_Sets.Set := Left_Out;
+                  J      : Positive := List'First;
+               begin
+                  while J <= List'Last loop
+                     declare
+                        Stop : constant Natural := Ada.Strings.Fixed.Index
+                          (List (J .. List'Last), [1 => LF]);
+                        Mid  : constant Natural := Ada.Strings.Fixed.Index
+                          (List (J .. Stop), [1 => Tab]);
+                        Uid  : constant unsigned :=
+                          unsigned'Value (List (J .. Mid - 1));
+                        Key  : constant String := Image (Uid);
+                     begin
+                        --  A hole between Bottom and Top was emptied here on
+                        --  purpose, unless it was left out; outside them the
+                        --  message is not here yet.
+                        if not Have.Contains (Key)
+                          and then (Uid > Top or else Uid < Bottom
+                                    or else (Before.Contains (Key)
+                                             and then not Waiting (Key)))
+                        then
+                           Wanted.Include (Key);
+                        end if;
+                        J := Stop + 1;
+                     end;
+                  end loop;
+                  if not Wanted.Is_Empty or else not Before.Is_Empty then
+                     Note_Missing (Wanted);
+                  end if;
+               end;
+            end if;
             while I <= List'Last and then not Channel.Stopped loop
                declare
                   Stop : constant Natural :=
@@ -1256,10 +1497,8 @@ package body Mail_Imap is
                         N_Flag := N_Flag + 1;
                      end if;
                      D_Flag := D_Flag + Us (Ada.Calendar.Clock - T_Msg);
-                  elsif Jmap or else Uid > Top or else Uid < Bottom then
-                     --  A hole between Bottom and Top was emptied here on
-                     --  purpose; outside them the message is not here yet.
-                     --  JMAP has no such order: the newest are what is listed.
+                  elsif Jmap or else Wanted.Contains (Key) then
+                     --  JMAP has no order: the newest are what is listed.
                      Todo.Append
                        (Todo_Item'(First => I, Mid => Mid, Stop => Stop,
                                    Uid => Uid));
@@ -1348,6 +1587,9 @@ package body Mail_Imap is
                end loop;
             end if;
             D_Loop := Us (Ada.Calendar.Clock - T_Loop);
+            if not Jmap then
+               Note_Missing (Wanted);
+            end if;
             if not Channel.Stopped then
                T_Tmp := Ada.Calendar.Clock;
                --  Gone from the server's window: gone from here too.
@@ -1667,17 +1909,22 @@ package body Mail_Imap is
       for File of Pending_Files (Base) loop
          declare
             Path : constant String := Base & Pending & "/" & File;
-            Data : aliased constant String := Read_File (Path);
+            Data : Text_Access :=
+              (if Sent = "" then null else Whole_File (Path));
          begin
             if Sent = "" then
                Channel.Put ("!" & Tab & "no Sent mailbox on the server");
-            elsif C_Append (S, Box, 1, Data'Address, size_t (Data'Length),
+            elsif Data = null then
+               Channel.Put ("!" & Tab & "Sent: cannot read " & Clean (Path)
+                            & ", it waits for the next check");
+            elsif C_Append (S, Box, 1, Data.all'Address, size_t (Data'Length),
                             Why'Address, Why_Size) /= 0
             then
                Delete_File (Path, Done);
             else
                Channel.Put ("!" & Tab & "Sent: " & To_Ada (Why));
             end if;
+            Free (Data);
          end;
       end loop;
       Free (Box);
@@ -1733,8 +1980,7 @@ package body Mail_Imap is
       begin
          for F of Pending_Files (Path) loop
             if F'Length > 7 and then F (F'Last - 6 .. F'Last) = ".append"
-              and then Read_File (Path & Pending & "/" & F) /= ""
-              and then Exists (Path & "/cur/" & Read_File (Path & Pending & "/" & F))
+              and then Message_Now (Path, F (F'First .. F'Last - 7)) /= ""
             then
                return True;
             end if;
@@ -1958,7 +2204,7 @@ package body Mail_Imap is
                            if List (J + 2) = '0' and then Dir /= ""
                              and then not Pending_Files (Dir).Is_Empty
                              and then C_Select (S, Box, V'Access, Next'Access,
-                                                Why'Address, Why_Size) /= 0
+                                                Why'Address, Why_Size) > 0
                            then
                               Flush (S, Dir, Base, Name, List (J), V, Trash);
                               Marks.Exclude (Base & Tab & Name);

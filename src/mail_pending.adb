@@ -269,10 +269,9 @@ package body Mail_Pending is
             Close (Fd);
             Fd := Invalid_FD;
          end if;
-         if Dirs.Exists (Temp) then
-            Delete_File (Temp, Done);
-         end if;
-         raise;
+         Delete_File (Temp, Done);
+         --  Ada.Directories' own errors too, for the callers' one handler.
+         raise Program_Error with "cannot write " & Name;
    end Write_Record;
 
    procedure Remove (Box, Name : String) is
@@ -281,6 +280,33 @@ package body Mail_Pending is
          Dirs.Delete_File (Box & Pending & "/" & Name);
       end if;
    end Remove;
+
+   --  The note that a message of Box waits to go up, whatever flags the file
+   --  had then (older versions put them in the note's name), or "".
+   function Append_Note (Box, File : String) return String is
+      use Dirs;
+      Base   : constant String := Base_Of (File);
+      Search : Search_Type;
+      Item   : Directory_Entry_Type;
+   begin
+      if Exists (Box & Pending & "/" & Base & ".append") then
+         return Base & ".append";
+      elsif not Exists (Box & Pending) then
+         return "";
+      end if;
+      Start_Search (Search, Box & Pending, "*.append",
+                    [Ordinary_File => True, others => False]);
+      while More_Entries (Search) loop
+         Get_Next_Entry (Search, Item);
+         if Starts (Simple_Name (Item), Base & ":2,") then
+            return Name : constant String := Simple_Name (Item) do
+               End_Search (Search);
+            end return;
+         end if;
+      end loop;
+      End_Search (Search);
+      return "";
+   end Append_Note;
 
    procedure Note_Seen (Path : String; Seen : Boolean) is
       Uid : constant String := Uid_Of (File_Part (Path));
@@ -294,7 +320,8 @@ package body Mail_Pending is
          Mail_Log.Write ("pending: " & Path & " is still moving, its flag goes with it");
       elsif Uid /= "" and then In_Account (Path) then
          Remove (Box, Uid & (if Seen then ".unseen" else ".seen"));
-         Write_Record (Box, Uid & (if Seen then ".seen" else ".unseen"), "");
+         Write_Record (Box, Uid & (if Seen then ".seen" else ".unseen"),
+                       Base_Of (File_Part (Path)));
       end if;
    exception
       when Error : others =>
@@ -314,7 +341,8 @@ package body Mail_Pending is
       elsif Uid /= "" and then In_Account (Path) then
          Remove (Box, Uid & (if Starred then ".unstarred" else ".starred"));
          Write_Record
-           (Box, Uid & (if Starred then ".starred" else ".unstarred"), "");
+           (Box, Uid & (if Starred then ".starred" else ".unstarred"),
+            Base_Of (File_Part (Path)));
       end if;
    exception
       when Error : others =>
@@ -329,11 +357,19 @@ package body Mail_Pending is
         In_Account (Was) and then In_Account (Goal)
         and then Account_Of (Was) = Account_Of (Goal);
       --  Waiting to go up from Was: it goes up from Goal instead.
-      Carried : constant Boolean :=
-        In_Account (Was) and then Dirs.Exists (Box & Pending & "/" & File & ".append");
+      Note    : constant String :=
+        (if In_Account (Was) then Append_Note (Box, File) else "");
+      Carried : constant Boolean := Note /= "";
    begin
+      --  From elsewhere the server has no copy yet: the file goes up from
+      --  Goal. Noted there before the note here goes.
+      if In_Account (Goal) and then (Carried or else not Same) then
+         Write_Record (Goal, Base_Of (File) & ".append", File);
+      end if;
       if Carried then
-         Remove (Box, File & ".append");
+         if Box /= Goal then
+            Remove (Box, Note);
+         end if;
       elsif Uid /= "" and then In_Account (Was) then
          declare
             Origin : constant String := Origin_Of (Account_Of (Was), Base_Of (File));
@@ -352,10 +388,6 @@ package body Mail_Pending is
             end if;
          end;
       end if;
-      --  From elsewhere the server has no copy yet: the file goes up from Goal.
-      if In_Account (Goal) and then (Carried or else not Same) then
-         Write_Record (Goal, File & ".append", File);
-      end if;
    exception
       when Error : others =>
          Mail_Log.Write ("ERR pending: " & Ada.Exceptions.Exception_Message (Error));
@@ -364,7 +396,7 @@ package body Mail_Pending is
    procedure Note_Copy (Goal, File : String) is
    begin
       if In_Account (Goal) then
-         Write_Record (Goal, File & ".append", File);
+         Write_Record (Goal, Base_Of (File) & ".append", File);
       end if;
    exception
       when Error : others =>

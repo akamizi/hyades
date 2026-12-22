@@ -542,10 +542,16 @@ package body Mail_Carddav is
 
    function Book_Dir (Book : String) return String is (Books_Root & "/" & Book);
 
-   procedure Scan_Local (Dir : String; Local : in out Name_Maps.Map) is
+   --  Tidy: a sync stopped between storing a card and removing the one it
+   --  replaces left both. One goes, and what is then missing or old is
+   --  fetched. Only the sync itself does it: another may be in between now.
+   procedure Scan_Local
+     (Dir : String; Local : in out Name_Maps.Map; Tidy : Boolean := False)
+   is
       use Dirs;
       Search : Search_Type;
       Item   : Directory_Entry_Type;
+      Gone   : Boolean;
    begin
       Start_Search (Search, Dir, "*.vcf", [Ordinary_File => True, others => False]);
       while More_Entries (Search) loop
@@ -554,7 +560,11 @@ package body Mail_Carddav is
             File : constant String := Simple_Name (Item);
             Mark : constant Natural := Fixed.Index (File, "=");
          begin
-            if Mark /= 0 then
+            if Tidy and then Mark /= 0
+              and then Local.Contains (File (File'First .. Mark - 1))
+            then
+               GNAT.OS_Lib.Delete_File (Full_Name (Item), Gone);
+            elsif Mark /= 0 then
                Local.Include (File (File'First .. Mark - 1), File);
             end if;
          end;
@@ -627,7 +637,7 @@ package body Mail_Carddav is
             Say (Book, Failed (R));
             return;
          end if;
-         Scan_Local (Dir, Local);
+         Scan_Local (Dir, Local, Tidy => True);
          declare
             List : constant String := Parsed (To_String (R.Text));
             I    : Natural := List'First;
@@ -656,11 +666,13 @@ package body Mail_Carddav is
                            Ok    : Boolean;
                         begin
                            if Card.Status = 200 then
+                              --  The new one first: if it cannot be
+                              --  written the old one is still here.
+                              Store (Dir, Name, Etag, To_String (Card.Text));
                               if Local.Contains (Key) then
                                  GNAT.OS_Lib.Delete_File
                                    (Dir & "/" & Local (Key), Ok);
                               end if;
-                              Store (Dir, Name, Etag, To_String (Card.Text));
                               Fetched := Fetched + 1;
                            else
                               Say (Book, Failed (Card));

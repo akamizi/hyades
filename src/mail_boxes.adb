@@ -324,7 +324,8 @@ package body Mail_Boxes is
    --  3: every header read to its end. A summary of 1 or 2 was written
    --  from the first 16 KB of each header, which may lack a long mailing
    --  list header's From, Date or Subject: its mailbox is read again once.
-   Summary_Head : constant String := "hyades-summary 3";
+   --  4: dates count their time zone; before, the sender's clock was taken.
+   Summary_Head : constant String := "hyades-summary 4";
    Tab          : constant Character := Character'Val (9);
 
    package Summary_Maps is new Ada.Containers.Indefinite_Hashed_Maps
@@ -901,7 +902,21 @@ package body Mail_Boxes is
 
    function Sheet_Of (Folder, Id : int; Buf : System.Address; Cap : int)
       return int
-   is (With_Whole (Folder, Id, Buf, Cap, Mail_Compose.Sheet_Of'Access));
+   is
+      Status : Character;
+   begin
+      Status := Boxes (Folder).Messages (Positive (Id)).Status;
+      return With_Whole
+        (Folder, Id, Buf, Cap,
+         (case Status is
+             when 'D' | 'Q' => Mail_Compose.Sheet_Of'Access,
+             when 'S' | 'Z' => Mail_Compose.Sheet_Of_Sent'Access,
+             when others    => Mail_Compose.Sheet_Of_Received'Access));
+   exception
+      when Error : others =>
+         Report (Ada.Exceptions.Exception_Information (Error));
+         return 0;
+   end Sheet_Of;
 
    procedure Sort (Folder, Column, Descending : int) is
    begin
@@ -1705,13 +1720,19 @@ package body Mail_Boxes is
          Raw  : Text_Access := Read_All (Path);
          From, Rcpt, Wire, Error : Unbounded_String;
       begin
+         if Raw = null then
+            Report ("ERR sent copy: cannot read " & Path);
+            return 0;
+         end if;
          Mail_Send.Prepare (Raw.all, From, Rcpt, Wire, Error);
          Free_Text (Raw);
-         if Length (Error) = 0 then
-            Mail_Imap.Queue_Sent (Who, To_String (Wire), Name);
+         if Length (Error) > 0 then
+            Report ("ERR sent copy: " & To_String (Error));
+            return 0;
          end if;
+         Mail_Imap.Queue_Sent (Who, To_String (Wire), Name);
       end;
-      return 0;
+      return 1;
    exception
       when Error : others =>
          Report ("Queue_Sent: " & Ada.Exceptions.Exception_Information (Error));

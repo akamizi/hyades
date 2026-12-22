@@ -70,23 +70,49 @@ std::string name_of(gpgme_ctx_t ctx, const char *fingerprint) {
   return name;
 }
 
-std::string describe(gpgme_ctx_t ctx, gpgme_verify_result_t result) {
+std::string lower(std::string s) {
+  for (char &c : s)
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  return s;
+}
+
+// Whether the key names this address: anyone's good signature is good, and
+// the message window must not let it pass for the sender's.
+bool is_key_of(gpgme_ctx_t ctx, const char *fingerprint, const std::string &address) {
+  gpgme_key_t key = nullptr;
+  bool found = false;
+  if (!gpgme_get_key(ctx, fingerprint, &key, 0) && key) {
+    for (gpgme_user_id_t uid = key->uids; uid && !found; uid = uid->next)
+      found = !uid->revoked && !uid->invalid &&
+              (lower(bare(uid->email)) == lower(address) ||
+               lower(bare(uid->address)) == lower(address));
+    gpgme_key_unref(key);
+  }
+  return found;
+}
+
+std::string describe(gpgme_ctx_t ctx, gpgme_verify_result_t result,
+                     const char *sender) {
   if (!result || !result->signatures) return "No signature found";
   gpgme_signature_t sig = result->signatures;
   const std::string print = sig->fpr ? sig->fpr : "?";
   const std::string name = sig->fpr ? name_of(ctx, sig->fpr) : "";
   const std::string who = name.empty() ? print : name + " (" + print + ")";
+  const std::string other =
+      sender && *sender && sig->fpr && !is_key_of(ctx, sig->fpr, sender)
+          ? std::string(", who is NOT the sender ") + sender
+          : "";
   switch (gpg_err_code(sig->status)) {
     case GPG_ERR_NO_ERROR:
-      return "Good signature from " + who;
+      return "Good signature from " + who + other;
     case GPG_ERR_BAD_SIGNATURE:
       return "BAD SIGNATURE, claimed by " + who;
     case GPG_ERR_NO_PUBKEY:
       return "Unknown key " + print;
     case GPG_ERR_KEY_EXPIRED:
-      return "Good signature from " + who + ", but the key has expired";
+      return "Good signature from " + who + other + ", but the key has expired";
     case GPG_ERR_SIG_EXPIRED:
-      return "Good signature from " + who + ", but the signature has expired";
+      return "Good signature from " + who + other + ", but the signature has expired";
     case GPG_ERR_CERT_REVOKED:
       return "Signature from " + who + ", whose KEY IS REVOKED";
     default:
@@ -107,10 +133,10 @@ const char *validity(gpgme_validity_t value) {
 }  // namespace
 
 extern "C" int gd_smime_verify_detached(const char *data, int len, const char *sig,
-                                        int sig_len, char *status, int cap);
+                                        int sig_len, char *status, int cap, const char *sender);
 
 extern "C" int gd_pgp_verify_detached(const char *data, int len, const char *sig,
-                                      int sig_len, char *status, int cap) {
+                                      int sig_len, char *status, int cap, const char *sender) {
   Context c;
   Data signed_part, signature;
   if (c.error) return put(message(c.error), status, cap);
@@ -119,11 +145,11 @@ extern "C" int gd_pgp_verify_detached(const char *data, int len, const char *sig
   if (!error) error = gpgme_data_new_from_mem(&signature.data, sig, sig_len, 0);
   if (!error) error = gpgme_op_verify(c.ctx, signature.data, signed_part.data, nullptr);
   if (error) return put("Signature not checked: " + message(error), status, cap);
-  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx)), status, cap);
+  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx), sender), status, cap);
 }
 
 extern "C" int gd_pgp_verify_clear(const char *data, int len, char *status,
-                                   int cap) {
+                                   int cap, const char *sender) {
   Context c;
   Data input, output;
   if (c.error) return put(message(c.error), status, cap);
@@ -131,13 +157,13 @@ extern "C" int gd_pgp_verify_clear(const char *data, int len, char *status,
   if (!error) error = gpgme_data_new(&output.data);
   if (!error) error = gpgme_op_verify(c.ctx, input.data, nullptr, output.data);
   if (error) return put("Signature not checked: " + message(error), status, cap);
-  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx)), status, cap);
+  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx), sender), status, cap);
 }
 
 namespace {
 
 int verify_detached(bool cms, const char *data, int len, const char *sig, int sig_len,
-                    char *status, int cap) {
+                    char *status, int cap, const char *sender) {
   Context c(cms);
   Data signed_part, signature;
   if (c.error) return put(message(c.error), status, cap);
@@ -145,13 +171,13 @@ int verify_detached(bool cms, const char *data, int len, const char *sig, int si
   if (!error) error = gpgme_data_new_from_mem(&signature.data, sig, sig_len, 0);
   if (!error) error = gpgme_op_verify(c.ctx, signature.data, signed_part.data, nullptr);
   if (error) return put("Signature not checked: " + message(error), status, cap);
-  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx)), status, cap);
+  return put(describe(c.ctx, gpgme_op_verify_result(c.ctx), sender), status, cap);
 }
 
 // Decrypts, and verifies what was signed inside, or (signed_only) only
 // verifies an opaque S/MIME signed-data, giving back what it holds.
 int unwrap(bool cms, bool signed_only, const char *data, int len, char **plain,
-           int *plain_len, char *status, int cap) {
+           int *plain_len, char *status, int cap, const char *sender) {
   *plain = nullptr;
   *plain_len = 0;
   Context c(cms);
@@ -172,8 +198,8 @@ int unwrap(bool cms, bool signed_only, const char *data, int len, char **plain,
   }
   gpgme_verify_result_t result = gpgme_op_verify_result(c.ctx);
   const std::string outcome =
-      signed_only ? describe(c.ctx, result)
-      : result && result->signatures ? "Decrypted. " + describe(c.ctx, result)
+      signed_only ? describe(c.ctx, result, sender)
+      : result && result->signatures ? "Decrypted. " + describe(c.ctx, result, sender)
                                      : "Decrypted, not signed";
   size_t size = 0;
   char *memory = gpgme_data_release_and_get_mem(output, &size);
@@ -185,22 +211,22 @@ int unwrap(bool cms, bool signed_only, const char *data, int len, char **plain,
 }  // namespace
 
 extern "C" int gd_smime_verify_detached(const char *data, int len, const char *sig,
-                                        int sig_len, char *status, int cap) {
-  return verify_detached(true, data, len, sig, sig_len, status, cap);
+                                        int sig_len, char *status, int cap, const char *sender) {
+  return verify_detached(true, data, len, sig, sig_len, status, cap, sender);
 }
 
 extern "C" int gd_smime_decrypt(const char *data, int len, char **plain,
-                                int *plain_len, char *status, int cap) {
-  return unwrap(true, false, data, len, plain, plain_len, status, cap);
+                                int *plain_len, char *status, int cap, const char *sender) {
+  return unwrap(true, false, data, len, plain, plain_len, status, cap, sender);
 }
 
 extern "C" int gd_smime_open_signed(const char *data, int len, char **plain,
-                                    int *plain_len, char *status, int cap) {
-  return unwrap(true, true, data, len, plain, plain_len, status, cap);
+                                    int *plain_len, char *status, int cap, const char *sender) {
+  return unwrap(true, true, data, len, plain, plain_len, status, cap, sender);
 }
 
 extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
-                              int *plain_len, char *status, int cap) {
+                              int *plain_len, char *status, int cap, const char *sender) {
   *plain = nullptr;
   *plain_len = 0;
   Context c;
@@ -228,7 +254,7 @@ extern "C" int gd_pgp_decrypt(const char *data, int len, char **plain,
   gpgme_verify_result_t result = gpgme_op_verify_result(c.ctx);
   const std::string outcome =
       result && result->signatures
-          ? "Decrypted. " + describe(c.ctx, result)
+          ? "Decrypted. " + describe(c.ctx, result, sender)
           : "Decrypted, not signed";
   size_t size = 0;
   char *memory = gpgme_data_release_and_get_mem(output, &size);

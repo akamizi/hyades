@@ -29,13 +29,14 @@ extern "C" {
 #endif
 
 /* Each writes a one-line outcome in status, at most cap bytes, and returns its
-   length. */
+   length. sender: the address the message says it is from; a good signature
+   by a key without that address says so. Null or empty: not looked at. */
 int gd_pgp_verify_detached(const char *data, int len, const char *sig, int sig_len,
-                           char *status, int cap);
-int gd_pgp_verify_clear(const char *data, int len, char *status, int cap);
+                           char *status, int cap, const char *sender);
+int gd_pgp_verify_clear(const char *data, int len, char *status, int cap, const char *sender);
 /* *plain is for gd_pgp_free, and null when decryption failed. */
 int gd_pgp_decrypt(const char *data, int len, char **plain, int *plain_len,
-                   char *status, int cap);
+                   char *status, int cap, const char *sender);
 /* mode: 1 sign (detached), 2 encrypt, 3 both; 8 added: only keys whose secret
    part is in the keyring, for what the user alone reads back. recipients: one
    address per line. *output is for gd_pgp_free, null on failure, with status saying why. */
@@ -46,12 +47,12 @@ void gd_pgp_free(char *plain);
 
 /* The same for S/MIME, through gpgsm: data and signatures in binary DER. */
 int gd_smime_verify_detached(const char *data, int len, const char *sig, int sig_len,
-                             char *status, int cap);
+                             char *status, int cap, const char *sender);
 int gd_smime_decrypt(const char *data, int len, char **plain, int *plain_len,
-                     char *status, int cap);
+                     char *status, int cap, const char *sender);
 /* An opaque signed-data: verified, and what it holds in *plain. */
 int gd_smime_open_signed(const char *data, int len, char **plain, int *plain_len,
-                         char *status, int cap);
+                         char *status, int cap, const char *sender);
 
 #ifdef __cplusplus
 }

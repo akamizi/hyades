@@ -25,4 +25,11 @@ package Mail_Compose is
    --  The sheet of a saved draft or queued message.
    function Sheet_Of (Raw : String) return String;
 
+   --  The sheet to send a message again: one sent from here, or one that
+   --  came from others. Neither names files to attach, as a draft does: the
+   --  header that lists them is anybody's to write in a received message,
+   --  and would have files of this disk sent out. Nor is a received Bcc kept.
+   function Sheet_Of_Sent (Raw : String) return String;
+   function Sheet_Of_Received (Raw : String) return String;
+
 end Mail_Compose;

@@ -1,8 +1,11 @@
 --  What the user did to a server's message, waiting for the next check. One
 --  file per message and action in the mailbox's .grumpydove-pending, named
---  <uid>.seen, .unseen or .move: no other state. A .move holds the goal and,
---  on a second line, the file's name without flags, and stays in the mailbox
---  where the server has the message, however often it moves here meanwhile.
+--  <uid>.seen, .unseen, .starred, .unstarred or .move, or for one the server has yet to get
+--  <file without flags>.append: no other state. Each holds the file's name
+--  without flags, whose UIDVALIDITY says which numbering the UID belongs to;
+--  a .move holds it on its second line, after the goal, and stays in the
+--  mailbox where the server has the message, however often it moves here
+--  meanwhile.
 
 package Mail_Pending is
 
@@ -20,7 +23,8 @@ package Mail_Pending is
 
    --  Writes Name in Box's pending directory, replacing it atomically: the
    --  record appears whole or not at all, and a failed write leaves any
-   --  previous one as it was. For Mail_Imap's Sent queue as well.
+   --  previous one as it was: Program_Error then. For Mail_Imap's Sent queue
+   --  and Mail_Send's note of a message being sent as well.
    procedure Write_Record (Box, Name, Text : String);
 
 end Mail_Pending;

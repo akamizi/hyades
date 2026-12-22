@@ -169,6 +169,7 @@ package Mail_Boxes is
    with Convention => C;
 
    --  Copies a message just sent to the account's queue for the server's Sent.
+   --  1, or 0 if it could not (the reason is reported).
    function Queue_Sent (Folder, Id : int; Persona : System.Address; Len : int)
       return int
    with Convention => C;

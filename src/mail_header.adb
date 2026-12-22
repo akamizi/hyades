@@ -64,22 +64,40 @@ package body Mail_Header is
       Last   : Natural;
    begin
       Mail_Text.Decode_Words (Input, Result.all, Last);
+      for C of Result (1 .. Last) loop
+         if Character'Pos (C) < 32 or else Character'Pos (C) = 127 then
+            C := ' ';
+         end if;
+      end loop;
       return R : constant String := Result (1 .. Last) do
          Free (Result);
       end return;
    end Decode_Words;
 
+   --  Both look at the value as it came: a name's encoded words may hold a
+   --  "<somebody@else>", which is no address.
    function Who (From : String) return String is
-      V     : constant String := Decode_Words (From);
+      V     : constant String := Capped (From);
       First : Positive;
       Last  : Natural;
    begin
       Mail_Text.Who (V, First, Last);
-      return (if Last = 0 then "" else V (First .. Last));
+      if Last = 0 then
+         return "";
+      end if;
+      declare
+         Name : constant String :=
+           Ada.Strings.Fixed.Trim
+             (Decode_Words (V (First .. Last)), Ada.Strings.Both);
+      begin
+         return (if Name'Length > 2 and then Name (Name'First) = '"'
+                   and then Name (Name'Last) = '"'
+                 then Name (Name'First + 1 .. Name'Last - 1) else Name);
+      end;
    end Who;
 
    function Address (From : String) return String is
-      V     : constant String := Decode_Words (From);
+      V     : constant String := To_UTF_8 (Capped (From));
       First : Positive;
       Last  : Natural;
    begin

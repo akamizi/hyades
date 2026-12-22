@@ -24,6 +24,7 @@ package Mail_Imap is
    with Convention => C;
 
    --  A message just sent goes to the server's Sent at the next check.
+   --  Program_Error when it cannot be kept for it.
    procedure Queue_Sent (Persona, Wire_Text, Name : String);
 
    --  Also "~ persona file" for a message just arrived in INBOX.

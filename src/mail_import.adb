@@ -545,6 +545,7 @@ package body Mail_Import is
             Free (Buf);
             Buf := null;
          end if;
+         Skipped := Skipped + 1;
          Problem (Path & ": " & Ada.Exceptions.Exception_Message (Error));
    end Read_Mbox;
 
@@ -698,6 +699,9 @@ package body Mail_Import is
          end if;
          N := Read (Fd, Text'Address, Size);
          Close (Fd);
+         if N < Size then
+            Problem ("cannot read " & Path & ": mailboxes keep their file names");
+         end if;
          while I <= N loop
             declare
                Stop  : Natural := Ada.Strings.Fixed.Index (Text (I .. N), [1 => LF]);

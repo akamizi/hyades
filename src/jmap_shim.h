@@ -45,8 +45,11 @@ int gd_jmap_delete(gd_jmap *session, const char *mailbox, char *why, size_t cap)
 int gd_jmap_subscribe(gd_jmap *session, const char *mailbox, int on, char *why,
                       size_t cap);
 /* Sends a finished message (CRLF, no Bcc) from the identity of from to the
-   recipients, one per line; the server keeps it in its Sent mailbox. */
+   recipients, one per line; the server keeps it in its Sent mailbox.
+   -1: the answer was lost, and it may have been sent. The next try has again
+   set, and first looks whether the server has it, and has sent it. */
 int gd_jmap_submit(gd_jmap *session, const char *from, const char *recipients,
-                   const char *data, size_t length, char *why, size_t cap);
+                   const char *data, size_t length, int again, char *why,
+                   size_t cap);
 void gd_jmap_free(char *text);
 #endif

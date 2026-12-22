@@ -16,6 +16,7 @@ void gd_imap_close(gd_imap *session);
 
 /* "delimiter<TAB>noselect<TAB>name" lines. Names as the server spells them. */
 char *gd_imap_list(gd_imap *session, char *why, size_t cap);
+/* 1 when selected, 0 when the server refused, -1 when it gave no answer. */
 int gd_imap_select(gd_imap *session, const char *mailbox, unsigned *validity,
                    unsigned *next, char *why, size_t cap);
 /* Like gd_imap_select, and when the server has CONDSTORE also the mailbox's

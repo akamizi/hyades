@@ -12,6 +12,11 @@ package body Mail_Mime is
    Max_Depth : constant := 8;
    LF        : constant Character := Character'Val (10);
 
+   --  A part can be many megabytes and the stack is 8 in all: what is as large
+   --  as a part is on the heap, or a view of the message and not a copy.
+   type Text_Access is access String;
+   procedure Free is new Ada.Unchecked_Deallocation (String, Text_Access);
+
    --  A parameter of a header value, or "". Names are lower case.
    function Param (Value, Name : String) return String is
       First : Positive;
@@ -22,22 +27,24 @@ package body Mail_Mime is
    end Param;
 
    function Decoded_Content (Text, Encoding : String) return String is
-      Result : String (1 .. Text'Length);
+      Result : Text_Access;
       Last   : Natural;
    begin
-      if Encoding = "base64" then
-         Mail_Decode.From_Base64 (Text, Result, Last);
-         return Result (1 .. Last);
-      elsif Encoding = "quoted-printable" then
-         Mail_Decode.From_Quoted (Text, False, Result, Last);
-         return Result (1 .. Last);
+      if Encoding /= "base64" and then Encoding /= "quoted-printable" then
+         return Text;
       end if;
-      return Text;
+      Result := new String (1 .. Text'Length);
+      if Encoding = "base64" then
+         Mail_Decode.From_Base64 (Text, Result.all, Last);
+      else
+         Mail_Decode.From_Quoted (Text, False, Result.all, Last);
+      end if;
+      return R : constant String := Result (1 .. Last) do
+         Free (Result);
+      end return;
    end Decoded_Content;
 
    function Without_Tags (Html : String) return String is
-      type Text_Access is access String;
-      procedure Free is new Ada.Unchecked_Deallocation (String, Text_Access);
       Result : Text_Access := new String (1 .. Html'Length);
       Last   : Natural;
    begin
@@ -64,7 +71,7 @@ package body Mail_Mime is
       Encoding : constant String :=
         To_Lower (Field (Part, "content-transfer-encoding"));
       Start    : constant Positive := Body_Start (Part);
-      Content  : constant String := Part (Start .. Part'Last);
+      Content  : String renames Part (Start .. Part'Last);
    begin
       if Depth < Max_Depth and then Index (Kind, "multipart/") = Kind'First
       then
@@ -120,9 +127,14 @@ package body Mail_Mime is
       Plain, Html, Source, Names, Key : Unbounded_String;
    begin
       Walk (Raw, 0, Plain, Html, Source, Names, Key);
-      return To_String
-        ((if Length (Plain) > 0 then Plain else Html))
-        & (if Length (Names) > 0 then LF & To_String (Names) else "");
+      if Length (Plain) = 0 then
+         Plain := Html;
+      end if;
+      if Length (Names) > 0 then
+         Append (Plain, LF);
+         Append (Plain, Names);
+      end if;
+      return To_String (Plain);
    end Readable;
 
    function Plain_Text (Raw : String) return String is
@@ -150,7 +162,7 @@ package body Mail_Mime is
       Kind_Raw : constant String := Field (Part, "content-type");
       Kind     : constant String := To_Lower (Kind_Raw);
       Start    : constant Positive := Body_Start (Part);
-      Content  : constant String := Part (Start .. Part'Last);
+      Content  : String renames Part (Start .. Part'Last);
    begin
       if Count >= 50 then
          return;
@@ -195,7 +207,8 @@ package body Mail_Mime is
                   if Length (Result) + Data'Length + Id'Length + 16 <= Limit then
                      Append (Result, Id & NUL
                              & Trim (Natural'Image (Data'Length), Ada.Strings.Left)
-                             & NUL & Data);
+                             & NUL);
+                     Append (Result, Data);
                      Count := Count + 1;
                   end if;
                end;
@@ -220,7 +233,7 @@ package body Mail_Mime is
           ((if Param (Place, "filename") /= "" then Param (Place, "filename")
             else Param (Kind_Raw, "name")));
       Start    : constant Positive := Body_Start (Part);
-      Content  : constant String := Part (Start .. Part'Last);
+      Content  : String renames Part (Start .. Part'Last);
    begin
       if Count >= 200 then
          return;
@@ -260,7 +273,8 @@ package body Mail_Mime is
             Append (Result, (if Name = "" then "attachment" & Natural'Image (Count)
                              else Name)
                     & NUL & Trim (Natural'Image (Data'Length), Ada.Strings.Left)
-                    & NUL & Data);
+                    & NUL);
+            Append (Result, Data);
          end;
       end if;
    end Gather;

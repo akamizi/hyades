@@ -37,17 +37,20 @@ package body Mail_Pgp is
 
    function Verify_Detached
      (Data : System.Address; Len : int; Sig : System.Address; Sig_Len : int;
-      Status : System.Address; Cap : int) return int
+      Status : System.Address; Cap : int;
+      Sender : System.Address) return int
    with Import, Convention => C, External_Name => "gd_pgp_verify_detached";
 
    function Verify_Clear
-     (Data : System.Address; Len : int; Status : System.Address; Cap : int)
+     (Data : System.Address; Len : int; Status : System.Address; Cap : int;
+      Sender : System.Address)
       return int
    with Import, Convention => C, External_Name => "gd_pgp_verify_clear";
 
    function Decrypt
      (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
-      Plain_Len : out int; Status : System.Address; Cap : int) return int
+      Plain_Len : out int; Status : System.Address; Cap : int;
+      Sender : System.Address) return int
    with Import, Convention => C, External_Name => "gd_pgp_decrypt";
 
    procedure Free_Plain (Plain : CS.chars_ptr)
@@ -55,17 +58,20 @@ package body Mail_Pgp is
 
    function Smime_Verify_Detached
      (Data : System.Address; Len : int; Sig : System.Address; Sig_Len : int;
-      Status : System.Address; Cap : int) return int
+      Status : System.Address; Cap : int;
+      Sender : System.Address) return int
    with Import, Convention => C, External_Name => "gd_smime_verify_detached";
 
    function Smime_Decrypt
      (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
-      Plain_Len : out int; Status : System.Address; Cap : int) return int
+      Plain_Len : out int; Status : System.Address; Cap : int;
+      Sender : System.Address) return int
    with Import, Convention => C, External_Name => "gd_smime_decrypt";
 
    function Smime_Open_Signed
      (Data : System.Address; Len : int; Plain : out CS.chars_ptr;
-      Plain_Len : out int; Status : System.Address; Cap : int) return int
+      Plain_Len : out int; Status : System.Address; Cap : int;
+      Sender : System.Address) return int
    with Import, Convention => C, External_Name => "gd_smime_open_signed";
 
    Begin_Message : constant String := "-----BEGIN PGP MESSAGE-----";
@@ -123,9 +129,10 @@ package body Mail_Pgp is
       return To_String (Result);
    end Canonical;
 
-   --  The ranges of the first two parts of a multipart body.
+   --  The ranges of the first two parts of a multipart body. More: others
+   --  come after them.
    procedure Two_Parts
-     (Raw : String; F1, L1, F2, L2 : out Natural; Found : out Boolean)
+     (Raw : String; F1, L1, F2, L2 : out Natural; Found, More : out Boolean)
    is
       Kind_Raw : constant String := Mail_Header.Field (Raw, "content-type");
       First, Last : Natural;
@@ -136,6 +143,7 @@ package body Mail_Pgp is
    begin
       F1 := 0; L1 := 0; F2 := 0; L2 := 0;
       Found := False;
+      More := False;
       Mail_Text.Param (Kind_Raw, "boundary", First, Last);
       if Last = 0 or else Last - First + 3 > 200 or else Content'Length = 0 then
          return;
@@ -163,19 +171,46 @@ package body Mail_Pgp is
          F2 := Nb;
          Mail_Text.Next_Mark (Content, Mark, Nb, A, Na, Hit, Closing);
          L2 := (if Hit then A - 1 else Raw'Last);
+         More := Hit and then not Closing;
          Found := True;
       end;
    end Two_Parts;
 
-   function Check_Clear (Armor : String) return String is
+   function Blank (S : String) return Boolean is
+     (for all C of S => C in ' ' | LF | CR | Character'Val (9));
+
+   --  The address the message says it is from, for C.
+   function Sender_Of (Raw : String) return String is
+     (Mail_Header.Address (Mail_Header.Field (Raw, "from")));
+
+   --  Whether the window shows text next to an inline signature's: around
+   --  Armor in Text, or as HTML, which is no part of Text.
+   function Partial (Raw, Text, Armor : String) return Boolean is
+      At_Armor : constant Natural := Index (Text, Armor);
+   begin
+      return not Blank (Text (Text'First .. At_Armor - 1))
+        or else not Blank (Text (At_Armor + Armor'Length .. Text'Last))
+        or else (Starts (Kind_Of (Raw), "multipart/")
+                 and then Mail_Mime.Html_Text (Raw) /= "");
+   end Partial;
+
+   --  The outcome of a signature, which must not seem to cover what it
+   --  does not.
+   function Told (Status : String; Partly : Boolean) return String is
+     (if Partly and then Starts (Status, "Good signature")
+      then Status & ". ONLY PART of this message is signed" else Status);
+
+   function Check_Clear (Armor, Sender : String) return String is
+      From   : aliased constant String := Sender & Character'Val (0);
       Status : aliased String (1 .. Status_Size);
       N : constant int := Verify_Clear
-        (Armor'Address, Armor'Length, Status'Address, Status_Size);
+        (Armor'Address, Armor'Length, Status'Address, Status_Size,
+         From'Address);
    begin
       return Status (1 .. Natural (N));
    end Check_Clear;
 
-   function Outcome (Raw : String) return String is
+   function Outcome (Raw, Sender : String) return String is
       Kind : constant String := Kind_Of (Raw);
    begin
       if Starts (Kind, "multipart/encrypted") then
@@ -187,26 +222,35 @@ package body Mail_Pgp is
       elsif Starts (Kind, "multipart/signed") then
          declare
             F1, L1, F2, L2 : Natural;
-            Found : Boolean;
+            Found, More : Boolean;
          begin
-            Two_Parts (Raw, F1, L1, F2, L2, Found);
+            Two_Parts (Raw, F1, L1, F2, L2, Found, More);
             if not Found then
                return "Signed, but its parts cannot be found";
             end if;
             declare
                Data   : constant String := Canonical (Raw (F1 .. L1));
                Sig    : constant String := Mail_Mime.Part_Body (Raw (F2 .. L2));
+               --  A second part that is no signature is shown as text, which
+               --  GnuPG skips to find a signature further on in it.
+               Sig_Kind : constant String := Kind_Of (Raw (F2 .. L2));
+               Partly : constant Boolean :=
+                 More or else not
+                   (Starts (Sig_Kind, "application/pgp-signature")
+                    or else Starts (Sig_Kind, "application/pkcs7-signature")
+                    or else Starts (Sig_Kind, "application/x-pkcs7-signature"));
+               From   : aliased constant String := Sender & Character'Val (0);
                Status : aliased String (1 .. Status_Size);
                N : constant int :=
                  (if Smime_Signature (Kind)
                   then Smime_Verify_Detached
                     (Data'Address, Data'Length, Sig'Address, Sig'Length,
-                     Status'Address, Status_Size)
+                     Status'Address, Status_Size, From'Address)
                   else Verify_Detached
                     (Data'Address, Data'Length, Sig'Address, Sig'Length,
-                     Status'Address, Status_Size));
+                     Status'Address, Status_Size, From'Address));
             begin
-               return Status (1 .. Natural (N));
+               return Told (Status (1 .. Natural (N)), Partly);
             end;
          end;
       end if;
@@ -220,16 +264,23 @@ package body Mail_Pgp is
             Armor : constant String :=
               Armored (Text, Begin_Signed, End_Signature);
          begin
-            return (if Armor = "" then "" else Check_Clear (Armor));
+            return (if Armor = "" then ""
+                    else Told (Check_Clear (Armor, Sender),
+                               Partial (Raw, Text, Armor)));
          end;
       end;
    end Outcome;
 
+   function Outcome (Raw : String) return String is
+     (Outcome (Raw, Sender_Of (Raw)));
+
    type Unwrapping is (Pgp, Smime_Enveloped, Smime_Signed);
 
    function Run_Decrypt
-     (Cipher : String; As_Mime : Boolean; How : Unwrapping := Pgp) return String
+     (Cipher, Sender : String; As_Mime : Boolean; How : Unwrapping := Pgp)
+      return String
    is
+      From   : aliased constant String := Sender & Character'Val (0);
       Status : aliased String (1 .. Status_Size);
       Plain  : CS.chars_ptr;
       Size   : int;
@@ -241,13 +292,14 @@ package body Mail_Pgp is
       end if;
       N := (case How is
               when Pgp => Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
-                                   Status'Address, Status_Size),
+                                   Status'Address, Status_Size, From'Address),
               when Smime_Enveloped =>
                 Smime_Decrypt (Cipher'Address, Cipher'Length, Plain, Size,
-                               Status'Address, Status_Size),
+                               Status'Address, Status_Size, From'Address),
               when Smime_Signed =>
                 Smime_Open_Signed (Cipher'Address, Cipher'Length, Plain, Size,
-                                   Status'Address, Status_Size));
+                                   Status'Address, Status_Size,
+                                   From'Address));
       if Plain = CS.Null_Ptr then
          return Status (1 .. Natural (N));
       end if;
@@ -258,7 +310,7 @@ package body Mail_Pgp is
          if How /= Pgp then
             --  Signed before it was enveloped: that signature is told too.
             declare
-               Inner : constant String := Outcome (Bytes);
+               Inner : constant String := Outcome (Bytes, Sender);
             begin
                return Status (1 .. Natural (N))
                  & (if Inner = "" then "" else LF & Inner) & LF & LF
@@ -272,25 +324,27 @@ package body Mail_Pgp is
    end Run_Decrypt;
 
    function Decrypted (Raw : String) return String is
+      Sender : constant String := Sender_Of (Raw);
    begin
       if Pkcs7_Mime (Kind_Of (Raw)) then
          return Run_Decrypt
-           (Mail_Mime.Part_Body (Raw), True,
+           (Mail_Mime.Part_Body (Raw), Sender, True,
             (if Enclosed_Signed (Kind_Of (Raw)) then Smime_Signed else Smime_Enveloped));
       end if;
       if Starts (Kind_Of (Raw), "multipart/encrypted") then
          declare
             F1, L1, F2, L2 : Natural;
-            Found : Boolean;
+            Found, More : Boolean;
          begin
-            Two_Parts (Raw, F1, L1, F2, L2, Found);
+            Two_Parts (Raw, F1, L1, F2, L2, Found, More);
             return (if Found
-                    then Run_Decrypt (Mail_Mime.Part_Body (Raw (F2 .. L2)), True)
+                    then Run_Decrypt
+                      (Mail_Mime.Part_Body (Raw (F2 .. L2)), Sender, True)
                     else "Encrypted, but its parts cannot be found");
          end;
       end if;
       return Run_Decrypt
-        (Armored (Text_Of (Raw), Begin_Message, End_Message), False);
+        (Armored (Text_Of (Raw), Begin_Message, End_Message), Sender, False);
    end Decrypted;
 
    function Key_Data (Raw : String) return String is

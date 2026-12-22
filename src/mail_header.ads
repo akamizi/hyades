@@ -11,7 +11,9 @@ package Mail_Header is
    --  The first field called Name (lower case), unfolded, or "".
    function Field (Raw, Name : String) return String;
 
-   --  RFC 2047 encoded words decoded; the result is UTF-8.
+   --  RFC 2047 encoded words decoded; the result is UTF-8. A control
+   --  character comes out as a space: an encoded line feed would otherwise
+   --  start a header of the sender's making wherever the value is written.
    function Decode_Words (S : String) return String;
 
    --  The display name of a From value, or its address.

@@ -35,6 +35,8 @@ package Mail_Text with SPARK_Mode is
                       and then Last <= V'Last);
 
    --  The range of the address of a From value. Last is 0 when there is none.
+   --  V as in the header: encoded words decoded first could hold a '<' that
+   --  looks like the address's.
    procedure Address (V : String; First : out Positive; Last : out Natural)
    with Pre  => Short (V),
         Post => (if Last = 0
@@ -42,7 +44,8 @@ package Mail_Text with SPARK_Mode is
                  else First >= V'First and then First <= Last
                       and then Last <= V'Last);
 
-   --  Minutes grow with time; 0 and Last = 0 when the date cannot be read.
+   --  Minutes grow with time, wherever the sender's clock is; Text is what
+   --  that clock said. 0 and Last = 0 when the date cannot be read.
    procedure Parse_Date
      (V       : String; Minutes : out Long_Long_Integer;
       Text    : out String; Last : out Natural)

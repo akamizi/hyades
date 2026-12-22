@@ -36,6 +36,7 @@ typedef void (*gd_find_cancel_fn)(void);
 typedef int (*gd_id_named_fn)(int folder, const char *name, int len);
 typedef int (*gd_absorb_fn)(int folder);
 typedef int (*gd_rescan_fn)(void);
+/* 1 if the copy waits for the next check, 0 if it could not be kept. */
 typedef int (*gd_queue_sent_fn)(int folder, int id, const char *persona, int len);
 typedef int (*gd_place_fn)(int folder, char *buf, int cap);
 typedef int (*gd_can_hold_fn)(int folder);

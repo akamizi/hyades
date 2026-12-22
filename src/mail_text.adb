@@ -202,8 +202,50 @@ package body Mail_Text with SPARK_Mode is
       end if;
    end Trim;
 
+   --  The '<' that opens the address: not one in a quoted name nor in a
+   --  comment, which say what the sender likes. A quote or a parenthesis
+   --  that never closes hides nothing: then it is the last '<', or 0.
+   function Find_Angle (V : String) return Natural
+   with Pre  => Short (V),
+        Post => (if Find_Angle'Result /= 0
+                 then Find_Angle'Result in V'Range
+                      and then V (Find_Angle'Result) = '<')
+   is
+      Quoted, Escaped : Boolean := False;
+      Depth  : Natural := 0;
+      Latest : Natural := 0;
+   begin
+      for I in V'Range loop
+         pragma Loop_Invariant (Depth <= I - V'First);
+         pragma Loop_Invariant
+           (Latest = 0 or else (Latest in V'First .. I - 1
+                                and then V (Latest) = '<'));
+         if V (I) = '<' then
+            Latest := I;
+         end if;
+         if Escaped then
+            Escaped := False;
+         elsif V (I) = '\' and then (Quoted or else Depth > 0) then
+            Escaped := True;
+         elsif Quoted then
+            Quoted := V (I) /= '"';
+         elsif V (I) = '(' then
+            Depth := Depth + 1;
+         elsif Depth > 0 then
+            if V (I) = ')' then
+               Depth := Depth - 1;
+            end if;
+         elsif V (I) = '"' then
+            Quoted := True;
+         elsif V (I) = '<' then
+            return I;
+         end if;
+      end loop;
+      return (if Quoted or else Depth > 0 then Latest else 0);
+   end Find_Angle;
+
    procedure Who (V : String; First : out Positive; Last : out Natural) is
-      Open : constant Natural := Find (V, V'First, '<');
+      Open : constant Natural := Find_Angle (V);
       A, B : Natural;
    begin
       First := V'First;
@@ -234,7 +276,7 @@ package body Mail_Text with SPARK_Mode is
    end Who;
 
    procedure Address (V : String; First : out Positive; Last : out Natural) is
-      Open  : constant Natural := Find (V, V'First, '<');
+      Open  : constant Natural := Find_Angle (V);
       Close : constant Natural :=
         (if Open = 0 or else Open = V'Last then 0
          else Find (V, Open + 1, '>'));
@@ -350,6 +392,60 @@ package body Mail_Text with SPARK_Mode is
       return 0;
    end Month_Of;
 
+   --  Minutes east of Greenwich of the zone at I: "+hhmm", "-hhmm" or one of
+   --  the American names of RFC 5322 4.3; 0 for any other, as it says.
+   function Zone (V : String; I : Positive) return Integer
+   with Pre  => Short (V) and then I in V'First .. V'Last + 1,
+        Post => Zone'Result in -1_439 .. 1_439
+   is
+      At_Digit : Positive := I;
+      N        : Natural;
+      Ok       : Boolean;
+      Hours    : Integer;
+   begin
+      if I > V'Last then
+         return 0;
+      elsif V (I) in '+' | '-' then
+         At_Digit := I + 1;
+         Number (V, At_Digit, N, Ok);
+         if not Ok or else At_Digit - I /= 5 or else N / 100 > 23
+           or else N mod 100 > 59
+         then
+            return 0;
+         end if;
+         N := N / 100 * 60 + N mod 100;
+         return (if V (I) = '-' then -N else N);
+      elsif I > V'Last - 2 or else Lower (V (I + 2)) /= 't'
+        or else Lower (V (I + 1)) not in 's' | 'd'
+      then
+         return 0;
+      end if;
+      case Lower (V (I)) is
+         when 'e'    => Hours := -5;
+         when 'c'    => Hours := -6;
+         when 'm'    => Hours := -7;
+         when 'p'    => Hours := -8;
+         when others => return 0;
+      end case;
+      return 60 * (if Lower (V (I + 1)) = 'd' then Hours + 1 else Hours);
+   end Zone;
+
+   --  Days of the Gregorian calendar up to a date, from a March 1st, so that
+   --  the leap day is a year's last.
+   function Days (Year, Month, Day : Natural) return Long_Long_Integer
+   with Pre  => Year in 100 .. 9_999 and then Month in 1 .. 12
+                and then Day <= 31,
+        Post => Days'Result in 36_000 .. 4_000_000
+   is
+      Y : constant Long_Long_Integer :=
+        Long_Long_Integer (if Month <= 2 then Year - 1 else Year);
+      M : constant Long_Long_Integer :=
+        Long_Long_Integer ((Month + 9) mod 12);
+   begin
+      return 365 * Y + Y / 4 - Y / 100 + Y / 400 + (153 * M + 2) / 5
+        + Long_Long_Integer (Day);
+   end Days;
+
    procedure Parse_Date
      (V       : String; Minutes : out Long_Long_Integer;
       Text    : out String; Last : out Natural)
@@ -382,6 +478,17 @@ package body Mail_Text with SPARK_Mode is
       end if;
       I := I + 1;
       Number (V, I, Minute, Ok4);
+      if I <= V'Last and then V (I) = ':' then
+         declare
+            Second : Natural;
+            Ok5    : Boolean;
+         begin
+            I := I + 1;
+            Number (V, I, Second, Ok5);
+            pragma Unreferenced (Second, Ok5);
+         end;
+      end if;
+      Skip_Blanks (V, I);
       if not (Ok1 and Ok2 and Ok3 and Ok4)
         or else Month = 0 or else Day > 31 or else Hour > 23 or else Minute > 59
       then
@@ -398,9 +505,9 @@ package body Mail_Text with SPARK_Mode is
          N    : Natural := 0;
       begin
          Minutes :=
-           ((Long_Long_Integer (Year) * 12 + Long_Long_Integer (Month)) * 31
-            + Long_Long_Integer (Day)) * 1_440
-           + Long_Long_Integer (Hour) * 60 + Long_Long_Integer (Minute);
+           Days (Year, Month, Day) * 1_440
+           + Long_Long_Integer (Hour) * 60 + Long_Long_Integer (Minute)
+           - Long_Long_Integer (Zone (V, I));
          Put_Number (Noon, Text, N);
          N := N + 1;
          Text (N) := ':';

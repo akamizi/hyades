@@ -226,7 +226,8 @@ package body Mail_Compose is
    end Address_Of;
 
    function Encoded_Address (Item : String) return String is
-      Angle : constant Natural := Index (Item, "<");
+      --  The last: a quoted name may hold one too.
+      Angle : constant Natural := Index (Item, "<", Ada.Strings.Backward);
    begin
       if Angle = 0 or else Is_Ascii (Item) then
          return Item;
@@ -875,7 +876,7 @@ package body Mail_Compose is
    function Wants_Fcc (Sheet : String) return Boolean is
      (Option (To_String (Parse (Sheet).Options), "fcc") = "1");
 
-   function Sheet_Of (Raw : String) return String is
+   function Sheet_From (Raw : String; Bcc, Attached : Boolean) return String is
       use Mail_Header;
 
       function Line (Name, Value : String) return String is
@@ -885,9 +886,19 @@ package body Mail_Compose is
         & Line ("From", Decode_Words (Field (Raw, "from")))
         & Line ("Subject", Decode_Words (Field (Raw, "subject")))
         & Line ("Cc", Decode_Words (Field (Raw, "cc")))
-        & Line ("Bcc", Decode_Words (Field (Raw, "bcc")))
-        & Line ("Attached", Field (Raw, To_Lower (Draft_Attached)))
+        & Line ("Bcc", (if Bcc then Decode_Words (Field (Raw, "bcc")) else ""))
+        & Line ("Attached",
+                (if Attached then Field (Raw, To_Lower (Draft_Attached)) else ""))
         & LF & Mail_Mime.Plain_Text (Raw);
-   end Sheet_Of;
+   end Sheet_From;
+
+   function Sheet_Of (Raw : String) return String is
+     (Sheet_From (Raw, Bcc => True, Attached => True));
+
+   function Sheet_Of_Sent (Raw : String) return String is
+     (Sheet_From (Raw, Bcc => True, Attached => False));
+
+   function Sheet_Of_Received (Raw : String) return String is
+     (Sheet_From (Raw, Bcc => False, Attached => False));
 
 end Mail_Compose;
