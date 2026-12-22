@@ -1,0 +1,753 @@
+"""The mail code without its windows: tests/mail_test.adb is run against an
+IMAP server that lives in this script and fails when told to. Everything is
+in a directory of its own, removed at the end.
+
+    python3 tests/mail_test.py obj/mail_test/mail_test
+"""
+import base64
+import email.utils
+import glob
+import http.server
+import itertools
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+PROGRAM = os.path.abspath(sys.argv[1])
+PLACE = tempfile.mkdtemp(prefix="hyades-test-")
+CERT, KEY = PLACE + "/cert.pem", PLACE + "/key.pem"
+failures = 0
+
+
+def expect(what, good, seen=""):
+    global failures
+    print(("ok   " if good else "FAIL ") + what)
+    if not good:
+        failures += 1
+        print("     " + repr(seen))
+
+
+def message(n):
+    return (f"From: a@x.it\r\nTo: b@x.it\r\nSubject: m{n}\r\n"
+            "Date: Mon, 1 Dec 2025 10:00:00 +0000\r\n\r\n"
+            f"body {n}\r\n").encode()
+
+
+def box(validity, *uids):
+    """[UIDVALIDITY, {uid: [flags, bytes]}]"""
+    return [validity, {u: ["", message(u)] for u in uids}]
+
+
+class Server:
+    def __init__(self, modern=False, **boxes):
+        self.modern = modern        # CONDSTORE and LIST-STATUS
+        self.changes = 1            # HIGHESTMODSEQ
+        self.refuse_once = set()    # UIDs whose BODY gets a NO the first time
+        self.refuse_batch = False   # one NO for a FETCH of several messages
+        self.asked = []             # the verbs, in order
+        self.boxes = {k.replace("__", "/"): v for k, v in boxes.items()}
+        self.refuse_body = set()    # UIDs whose BODY gets a NO
+        self.refuse_select = set()  # mailboxes that cannot be selected
+        self.drop_at = None         # the command that ends the connection
+        self.errors = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERT, KEY)
+        self.context = context
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            raw, _ = self.listener.accept()
+            threading.Thread(target=self.one, args=(raw,), daemon=True).start()
+
+    def one(self, raw):
+        try:
+            with self.context.wrap_socket(raw, server_side=True) as link:
+                self.serve(link)
+        except (ssl.SSLError, ConnectionError):
+            pass
+        except Exception as error:
+            self.errors.append(repr(error))
+
+    def serve(self, link):
+        stream = link.makefile("rwb")
+        current = None
+
+        def say(text):
+            stream.write(text if isinstance(text, bytes) else text.encode())
+
+        say("* OK ready\r\n")
+        stream.flush()
+        while line := stream.readline().decode("latin1").rstrip("\r\n"):
+            literal = None
+            if size := re.search(r"\{(\d+)\}$", line):
+                say("+ go on\r\n")
+                stream.flush()
+                literal = stream.read(int(size[1]))
+                stream.readline()
+            tag, rest = line.split(" ", 1)
+            words = rest.upper().split()
+            verb = " ".join(words[:2]) if words[0] == "UID" else words[0]
+            self.asked.append(verb)
+            if self.drop_at == verb:
+                return
+            answer = "OK done"
+            names = re.findall(r'"([^"]*)"', rest)
+            if verb == "CAPABILITY":
+                say("* CAPABILITY IMAP4rev1 MOVE UIDPLUS"
+                    + " CONDSTORE LIST-EXTENDED LIST-STATUS" * self.modern
+                    + "\r\n")
+            elif verb == "LIST":
+                for name in self.boxes:
+                    say(f'* LIST () "/" "{name}"\r\n')
+                    if "RETURN" in rest.upper() and name not in self.refuse_select:
+                        say(f'* STATUS "{name}" (UIDVALIDITY '
+                            f"{self.boxes[name][0]} UIDNEXT 9999 HIGHESTMODSEQ "
+                            f"{self.changes})\r\n")
+            elif verb == "SELECT":
+                name = names[0] if names else rest.split()[1]
+                if name in self.refuse_select:
+                    answer = "NO not now"
+                else:
+                    current = self.boxes[name]
+                    say(f"* {len(current[1])} EXISTS\r\n* 0 RECENT\r\n"
+                        "* FLAGS (\\Seen)\r\n"
+                        f"* OK [UIDVALIDITY {current[0]}] x\r\n"
+                        "* OK [UIDNEXT 9999] x\r\n")
+                    if self.modern:
+                        say(f"* OK [HIGHESTMODSEQ {self.changes}] x\r\n")
+            elif verb == "FETCH":
+                for i, uid in enumerate(sorted(current[1]), 1):
+                    say(f"* {i} FETCH (UID {uid} FLAGS ({current[1][uid][0]}))\r\n")
+            elif verb == "UID FETCH":
+                uids = []
+                for some in words[2].split(","):
+                    first, _, last = some.partition(":")
+                    uids += range(int(first), int(last or first) + 1)
+                refused = self.refuse_body | self.refuse_once
+                self.refuse_once = self.refuse_once - set(uids)
+                if refused & set(uids) or self.refuse_batch and len(uids) > 1:
+                    answer = "NO temporary failure"
+                    uids = []
+                for uid in uids:
+                    data = current[1][uid][1]
+                    say(f"* 1 FETCH (UID {uid} BODY[] {{{len(data)}}}\r\n")
+                    say(data)
+                    say(")\r\n")
+            elif verb == "UID STORE":
+                uid = int(words[2])
+                self.changes += 1
+                if uid in current[1]:
+                    flag = "\\Flagged" if "FLAGGED" in rest.upper() else "\\Seen"
+                    now = set(current[1][uid][0].split()) - {flag}
+                    if "+" in rest:
+                        now.add(flag)
+                    current[1][uid][0] = " ".join(sorted(now))
+            elif verb == "UID MOVE":
+                goal = self.boxes[names[0] if names else rest.split()[3]][1]
+                uid = int(words[2])
+                if uid in current[1]:
+                    goal[max(goal, default=0) + 1] = current[1].pop(uid)
+            elif verb == "APPEND":
+                goal = self.boxes[names[0] if names else rest.split()[1]][1]
+                goal[max(goal, default=0) + 1] = ["\\Seen", literal]
+            elif verb == "LOGOUT":
+                say(f"* BYE\r\n{tag} OK\r\n")
+                stream.flush()
+                return
+            say(f"{tag} {answer}\r\n")
+            stream.flush()
+
+
+class Home:
+    """A mail directory of its own, and the program run on it."""
+    count = itertools.count(1)
+
+    def __init__(self, server=None):
+        self.server = server
+        self.root = f"{PLACE}/mail{next(Home.count)}"
+        os.makedirs(self.root)
+
+    def run(self, *arguments):
+        done = subprocess.run(
+            [PROGRAM, *map(str, arguments)], capture_output=True, timeout=60,
+            env=dict(os.environ, HYADES_MAIL=self.root, HOME=PLACE,
+                     GNUPGHOME=PLACE, HYADES_CA_FILE=CERT))
+        text = (done.stdout + done.stderr).decode("utf-8", "replace")
+        if done.returncode != 0:
+            expect(f"{arguments[0]} ends well", False, text)
+        return text
+
+    def check(self, times=1):
+        return self.run("check", self.server.port, times)
+
+    def uids(self, name, validity):
+        """The UIDs here, whatever their flags, of one numbering."""
+        found = glob.glob(f"{self.root}/Acc/**/imap.{validity}.*", recursive=True)
+        mine = [f for f in found if f.split("/")[-3].removesuffix(".sbd") == name]
+        return sorted(int(re.search(r"imap\.\d+\.(\d+)", f)[1]) for f in mine)
+
+    def file(self, name, validity, uid):
+        return glob.glob(f"{self.root}/Acc/{name}/*/imap.{validity}.{uid}:2,*")[0]
+
+    def notes(self):
+        return glob.glob(f"{self.root}/Acc/**/.grumpydove-pending/*",
+                         recursive=True)
+
+
+class Jmap(http.server.ThreadingHTTPServer):
+    """A JMAP server that sends, and loses its answers when told to."""
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), JmapAnswer)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERT, KEY)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+        self.port = self.server_address[1]
+        self.blobs, self.mails, self.sent = {}, {}, []
+        self.lose = None    # "before" or "after" the message is sent
+        self.down = False   # nothing is answered from then on
+        self.stay_down = False
+        self.old = False    # onSuccessUpdateEmail is not known
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def handle_error(self, request, client_address):
+        pass
+
+    def method(self, name, a):
+        """The answers to one call."""
+        if name == "Mailbox/get":
+            return [(name, {"list": [{"id": "S", "name": "Sent", "role": "sent"}]})]
+        if name == "Identity/get":
+            return [(name, {"list": [{"id": "I", "email": "a@x.it"}]})]
+        if name == "Email/import":
+            new = f"e{len(self.mails) + len(self.sent) + 1}"
+            self.mails[new] = (self.blobs[a["emails"]["m"]["blobId"]],
+                               dict(a["emails"]["m"]["keywords"]))
+            return [(name, {"created": {"m": {"id": new}}})]
+        if name == "Email/query":
+            return [(name, {"ids": list(self.mails)[::-1]})]
+        if name == "Email/get":
+            ids = a["ids"] if "ids" in a else list(self.mails)
+            return [(name, {"list": [
+                {"id": i, "size": len(self.mails[i][0]),
+                 "keywords": self.mails[i][1],
+                 "messageId": re.findall(rb"(?im)^message-id: <(.*?)>",
+                                         self.mails[i][0])[0:1]}
+                for i in ids if i in self.mails]})]
+        if name == "Email/set":
+            for i in a.get("destroy", []):
+                self.mails.pop(i, None)
+            for i in a.get("update", {}):
+                self.mails[i][1].pop("$draft", None)
+            return [(name, {"updated": dict.fromkeys(a.get("update", {}))})]
+        if name == "EmailSubmission/query":
+            return [(name, {"ids": [i for i in self.sent
+                                    if i in a["filter"]["emailIds"]]})]
+        if name == "EmailSubmission/set":
+            lose, self.lose = self.lose, None
+            self.down = self.stay_down
+            if lose != "before":
+                mail = a["create"]["s"]["emailId"]
+                self.sent.append(mail)
+                if "onSuccessUpdateEmail" in a and not self.old:
+                    self.mails[mail][1].pop("$draft", None)
+            if lose:
+                raise ConnectionError
+            done = [(name, {"created": {"s": {"id": "s1"}}})]
+            if "onSuccessUpdateEmail" in a and not self.old:
+                done.append(("Email/set", {"updated": {mail: None}}))
+            return done
+        return [("error", {"type": "unknownMethod"})]
+
+
+class JmapAnswer(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def answer(self, value):
+        data = json.dumps(value, default=bytes.decode).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        here = f"https://localhost:{self.server.port}"
+        self.answer({
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500},
+                             "urn:ietf:params:jmap:submission": {}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "A"},
+            "apiUrl": here + "/api", "uploadUrl": here + "/up/{accountId}",
+            "downloadUrl": here + "/down/{accountId}/{blobId}"})
+
+    def do_POST(self):
+        s = self.server
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if s.down:
+            self.send_error(502)
+        elif self.path.startswith("/up"):
+            s.blobs[blob := f"b{len(s.blobs)}"] = data
+            self.answer({"blobId": blob})
+        else:
+            answers = [[name, value, tag]
+                       for method, a, tag in json.loads(data)["methodCalls"]
+                       for name, value in s.method(method, a)]
+            self.answer({"methodResponses": answers})
+
+
+def flags(server, name="INBOX"):
+    return {uid: m[0] for uid, m in server.boxes[name][1].items()}
+
+
+def test_left_out(modern):
+    server = Server(modern, INBOX=box(7, 1, 2, 3))
+    home = Home(server)
+    server.refuse_body = {2}
+    home.check()
+    expect("a message refused is not here", home.uids("INBOX", 7) == [1, 3],
+           home.uids("INBOX", 7))
+    server.refuse_body = set()
+    home.check()
+    expect("a message refused once is copied by the next check",
+           home.uids("INBOX", 7) == [1, 2, 3], home.uids("INBOX", 7))
+    expect("nothing is noted as left out any more",
+           not glob.glob(home.root + "/Acc/INBOX/.grumpydove-missing*"))
+    os.remove(home.file("INBOX", 7, 2))
+    home.check()
+    expect("a message removed here on purpose does not come back",
+           home.uids("INBOX", 7) == [1, 3], home.uids("INBOX", 7))
+
+
+def test_same_run():
+    """What one run remembers of the mailboxes, on a server with CONDSTORE."""
+    server = Server(True, INBOX=box(7, *range(1, 26)))
+    home = Home(server)
+    server.refuse_once = {12}
+    server.refuse_batch = True
+    text = home.check(times=2)
+    expect("a batch refused is had one message at a time",
+           home.uids("INBOX", 7) == list(range(1, 26)), text)
+    server.asked = []
+    text = home.check(times=3)
+    expect("a mailbox with nothing new is not selected again",
+           server.asked.count("SELECT") == 1, server.asked)
+    server = Server(True, INBOX=box(7, 1, 2, 3))
+    home = Home(server)
+    server.refuse_body = {2}
+    home.check(times=2)
+    expect("one with a message left out is", server.asked.count("SELECT") == 2,
+           server.asked)
+
+
+def test_lost_connection(modern):
+    server = Server(modern, A=box(5, 1), INBOX=box(7, 1, 2, 3), INBOX__Sub=box(9, 1))
+    home = Home(server)
+    home.check()
+    for verb in ("SELECT", "FETCH"):
+        server.drop_at = verb
+        text = home.check()
+        expect(f"connection lost at {verb}: nothing here is removed",
+               home.uids("INBOX", 7) == [1, 2, 3] and home.uids("Sub", 9) == [1]
+               and home.uids("A", 5) == [1], text)
+    server.drop_at = None
+    server.refuse_select = {"INBOX", "A"}
+    text = home.check()
+    expect("SELECT refused: nothing here is removed",
+           home.uids("INBOX", 7) == [1, 2, 3] and home.uids("A", 5) == [1], text)
+    server.refuse_select = set()
+    del server.boxes["A"]
+    home.check()
+    expect("a mailbox gone from the server goes from here",
+           not os.path.exists(home.root + "/Acc/A"))
+
+
+def test_container(modern):
+    server = Server(modern, INBOX=box(7, 1), Lists=box(5), Lists__Ada=box(9, 1))
+    server.refuse_select = {"Lists"}
+    home = Home(server)
+    text = home.check()
+    expect("a container that cannot be selected is no error",
+           "Lists: " not in text and home.uids("Ada", 9) == [1], text)
+
+
+def test_renumbered(old_notes):
+    kind = "older versions' notes" if old_notes else "notes"
+    server = Server(INBOX=box(7, 1, 2, 3), Archive=box(4))
+    home = Home(server)
+    home.check()
+    archive = home.root + "/Acc/Archive"
+
+    def change():
+        validity = server.boxes["INBOX"][0]
+        first = home.file("INBOX", validity, 1)
+        third = home.file("INBOX", validity, 3)
+        home.run("seen", first)
+        home.run("move", third, archive)
+        os.rename(third, archive + "/cur/" + os.path.basename(third))
+        for note in home.notes() if old_notes else ():
+            text = open(note).read()
+            with open(note, "w") as out:
+                out.write(text.split("\n")[0] if note.endswith(".move") else "")
+
+    change()
+    expect(f"{kind}: two wait", len(home.notes()) == 2, home.notes())
+    text = home.check()
+    expect(f"{kind}: read and moved reach the server",
+           flags(server) == {1: "\\Seen", 2: ""}
+           and len(server.boxes["Archive"][1]) == 1 and not home.notes(),
+           (flags(server), text))
+    server.boxes["INBOX"][1][3] = ["", message(3)]
+    home.check()
+    change()
+    server.boxes["INBOX"] = box(8, 1, 2, 3)
+    text = home.check()
+    expect(f"{kind}: numbered anew, no other message is touched",
+           flags(server) == {1: "", 2: "", 3: ""}
+           and len(server.boxes["Archive"][1]) == 1, (flags(server), text))
+    expect(f"{kind}: the user is told", text.count("numbered") == 2, text)
+    expect(f"{kind}: none is left, and the new messages are here",
+           not home.notes() and home.uids("INBOX", 8) == [1, 2, 3],
+           (home.notes(), home.uids("INBOX", 8)))
+
+
+def test_stars():
+    server = Server(INBOX=box(7, 1, 2, 3), Archive=box(4))
+    home = Home(server)
+    server.boxes["INBOX"][1][2][0] = "\\Flagged"
+    home.check()
+    home.run("starred", home.file("INBOX", 7, 1))
+    home.run("unstarred", home.file("INBOX", 7, 2))
+    text = home.check()
+    expect("stars: they reach the server",
+           flags(server) == {1: "\\Flagged", 2: "", 3: ""} and not home.notes(),
+           (flags(server), text))
+    home.run("starred", home.file("INBOX", 7, 3))
+    home.run("unstarred", home.file("INBOX", 7, 1))
+    server.boxes["INBOX"] = box(8, 1, 2, 3)
+    server.boxes["INBOX"][1][1][0] = "\\Flagged"
+    text = home.check()
+    expect("stars: numbered anew, no other message is touched",
+           flags(server) == {1: "\\Flagged", 2: "", 3: ""}
+           and text.count("numbered") == 2 and not home.notes(),
+           (flags(server), text, home.notes()))
+    third = home.file("INBOX", 8, 3)
+    starred = home.root + "/Acc/Archive/cur/" + os.path.basename(third) + "FS"
+    home.run("move", third, home.root + "/Acc/Archive")
+    os.rename(third, starred)
+    text = home.check()
+    expect("stars: one set on a message still moving goes with it",
+           flags(server, "Archive") == {1: "\\Flagged \\Seen"}
+           and not home.notes(), (flags(server, "Archive"), text))
+
+
+def test_large():
+    for megabytes in (1, 6, 20):
+        home = Home()
+        for sub in ("cur", "new", "tmp"):
+            os.makedirs(f"{home.root}/Local/Test/{sub}")
+        with open(home.root + "/Local/Test/cur/x:2,S", "wb") as out:
+            out.write(b"From: a@x.it\nMIME-Version: 1.0\n"
+                      b'Content-Type: multipart/mixed; boundary="B"\n\n'
+                      b"--B\nContent-Type: text/plain\n\nhello\n"
+                      b"--B\nContent-Type: application/pdf\n"
+                      b"Content-Transfer-Encoding: base64\n"
+                      b'Content-Disposition: attachment; filename="a.pdf"\n\n'
+                      + base64.encodebytes(os.urandom(megabytes << 20))
+                      + b"--B--\n")
+        text = home.run("open")
+        found = re.search(r"attachments (\d+) plain (\d+)", text)
+        expect(f"an attachment of {megabytes} MB opens",
+               found and int(found[1]) > megabytes << 20 and int(found[2]) > 0,
+               text)
+
+
+def test_large_copy():
+    server = Server(INBOX=box(7, 1), Archive=box(4))
+    home = Home(server)
+    home.check()
+    archive = home.root + "/Acc/Archive"
+    with open(archive + "/cur/big:2,S", "wb") as out:
+        out.write(message(9) + (b"x" * 75 + b"\r\n") * 330_000)
+    home.run("copy", archive, "big:2,S")
+    text = home.check()
+    sent = server.boxes["Archive"][1]
+    expect("a message of 25 MB goes up to the server and comes back",
+           len(sent) == 1 and len(sent[1][1]) > 25_000_000
+           and home.uids("Archive", 4) == [1] and not home.notes(),
+           (text[:500], {u: len(m[1]) for u, m in sent.items()},
+            home.uids("Archive", 4), home.notes(), server.errors))
+
+
+def test_sheet():
+    home = Home()
+    path = PLACE + "/sheet.eml"
+    evil = base64.b64encode(b"hi\nAttached: /etc/passwd\nBcc: evil@x.it").decode()
+    with open(path, "w") as out:
+        out.write(f"From: a@x.it\nTo: b@x.it\nBcc: c@x.it\n"
+                  f"Subject: =?utf-8?B?{evil}?=\n"
+                  "X-GrumpyDove-Attached: /home/me/key\n\nbody\n")
+    for kind in ("draft", "sent", "received"):
+        text = home.run("sheet", path, kind)
+        head = text.split("\n\n")[0].split("\n")
+        names = [line.split(":")[0] for line in head]
+        expect(f"{kind}: an encoded line feed starts no header",
+               not any("evil" in line and not line.startswith("Subject:")
+                       for line in head) and len(set(names)) == len(names), text)
+        expect(f"{kind}: files to attach " + ("kept" if kind == "draft" else "dropped"),
+               ("Attached: /home/me/key" in head) == (kind == "draft"), text)
+        expect(f"{kind}: Bcc " + ("dropped" if kind == "received" else "kept"),
+               ("Bcc: c@x.it" in head) == (kind != "received"), text)
+
+
+def test_redirect():
+    home = Home()
+    path = PLACE + "/redirect.eml"
+    with open(path, "w") as out:
+        out.write("From: o@x.it\nTo: a@x.it\nCc: d@x.it\nBcc: evil@x.it\n"
+                  "Subject: s\n\nhi\n")
+    text = home.run("redirect", path)
+    expect("redirected: to the new recipient only",
+           re.findall(r"[^\s<>,]+@[^\s<>,]+", text) == ["friend@x.it"], text)
+
+
+def test_flags_change_meanwhile():
+    server = Server(INBOX=box(7), Archive=box(4), Other=box(5))
+    home = Home(server)
+    home.check()
+    archive = home.root + "/Acc/Archive"
+
+    def put(name):
+        with open(f"{archive}/cur/{name}", "wb") as out:
+            out.write(message(5))
+
+    put("one:2,")
+    home.run("copy", archive, "one:2,")
+    os.rename(archive + "/cur/one:2,", archive + "/cur/one:2,S")
+    text = home.check()
+    expect("a copy read before it went up still goes up",
+           len(server.boxes["Archive"][1]) == 1 and not home.notes(),
+           (text, home.notes()))
+    put("two:2,S")
+    os.makedirs(archive + "/.grumpydove-pending", exist_ok=True)
+    with open(archive + "/.grumpydove-pending/two:2,.append", "w") as out:
+        out.write("two:2,")
+    text = home.check()
+    expect("the same with an older version's note",
+           len(server.boxes["Archive"][1]) == 2 and not home.notes(),
+           (text, home.notes()))
+    put("three:2,")
+    home.run("copy", archive, "three:2,")
+    os.rename(archive + "/cur/three:2,", archive + "/cur/three:2,S")
+    home.run("move", archive + "/cur/three:2,S", home.root + "/Acc/Other")
+    os.rename(archive + "/cur/three:2,S",
+              home.root + "/Acc/Other/cur/three:2,S")
+    text = home.check()
+    expect("read and moved before it went up: it goes where it is now",
+           len(server.boxes["Archive"][1]) == 2
+           and len(server.boxes["Other"][1]) == 1 and not home.notes(),
+           (text, home.notes()))
+
+
+def test_from():
+    home = Home()
+    for value, who, address in (
+            ('"Bank <info@bank.it>" <evil@x.it>', "Bank <info@bank.it>",
+             "evil@x.it"),
+            ("(<info@bank.it>) Bank <evil@x.it>", None, "evil@x.it"),
+            ("=?utf-8?Q?Bank_=3Cinfo=40bank.it=3E?= <evil@x.it>",
+             "Bank <info@bank.it>", "evil@x.it"),
+            ('"Not \\"closed <evil@x.it>', None, "evil@x.it"),
+            ("=?utf-8?Q?Citt=C3=A0?= <a@x.it>", "Città", "a@x.it"),
+            ("Ann <a@x.it>", "Ann", "a@x.it"), ("a@x.it", "a@x.it", "a@x.it")):
+        got = home.run("from", value).split("\n")
+        expect(f"From: {value}", got[1] == address and who in (None, got[0]), got)
+
+
+def test_dates():
+    home = Home()
+    dates = ("Mon, 1 Dec 2025 10:00:00 +0000", "Mon, 1 Dec 2025 11:30 +0100",
+             "Mon, 1 Dec 2025 06:00:00 -0500", "1 Dec 2025 03:30:00 PST",
+             "Mon, 01 Dec 2025 23:59:00 -0800", "Tue, 2 Dec 2025 08:00:00 GMT",
+             "28 Feb 2024 23:59:00 -0100", "29 Feb 2024 01:00:00 +0000",
+             "31 Dec 2025 23:59:59 +0000", "1 Jan 2026 00:00:00 +0000",
+             "1 Mar 2025 00:00:00 +0000")
+    got = [int(line) for line in home.run("date", *dates).split()]
+    base = email.utils.parsedate_to_datetime(dates[0]).timestamp() // 60
+    wanted = [email.utils.mktime_tz(email.utils.parsedate_tz(d)) // 60 - base
+              for d in dates]
+    expect("dates are as far apart as the clocks say, zones and all",
+           [m - got[0] for m in got] == wanted, (got, wanted))
+    odd = home.run("date", "1 Dec 2025 10:00", "1 Dec 2025 10:00:00 +9999",
+                   "1 Dec 2025 10:00:00 +", "1 Dec 2025 10:00:", "rubbish")
+    expect("a zone that cannot be read is Greenwich's",
+           [int(m) for m in odd.split()] == [got[0]] * 4 + [0], odd)
+
+
+def test_signatures():
+    if not shutil.which("gpg"):
+        print("skip signatures: no gpg here")
+        return
+    home = Home()
+    path = PLACE + "/signed.eml"
+
+    def gpg(*arguments, data=b""):
+        return subprocess.run(
+            ["gpg", "--homedir", PLACE, "--batch", "--quiet", "--trust-model",
+             "always", "--pinentry-mode", "loopback", "--passphrase", "",
+             *arguments], input=data, check=True, capture_output=True).stdout
+
+    def outcome(text, sender="Boss <boss@x.it>", action="outcome"):
+        with open(path, "wb") as out:
+            out.write(f"From: {sender}\nSubject: s\n".encode() + text)
+        return home.run(action, path).split("\n")[0]
+
+    gpg("--quick-generate-key", "Boss <boss@x.it>", "default", "default", "never")
+    clear = gpg("--clearsign", data=b"pay\n")
+    part = b"Content-Type: text/plain\r\n\r\npay\r\n"
+    signature = gpg("--armor", "--detach-sign", data=part)
+
+    def multipart(kind=b"application/pgp-signature", before=b"", after=b""):
+        return (b'MIME-Version: 1.0\nContent-Type: multipart/signed; '
+                b'protocol="application/pgp-signature"; boundary="B"\n\n--B\n'
+                + part.replace(b"\r\n", b"\n") + b"\n--B\nContent-Type: " + kind
+                + b"\n\n" + before + signature + b"\n" + after + b"--B--\n")
+
+    good, other, partly = "Good signature from ", "NOT the sender", "ONLY PART"
+    for what, text, sender, wanted, unwanted in (
+            ("inline", b"\n" + clear, "boss@X.it", (good,), (other, partly)),
+            ("inline, of another", b"\n" + clear, "Boss <evil@x.it>",
+             (good, other + " evil@x.it"), (partly,)),
+            ("inline, with more text", b"\nand to me\n" + clear, "boss@x.it",
+             (good, partly), (other,)),
+            ("inline, with more text below", b"\n" + clear + b"\nand to me\n",
+             "boss@x.it", (good, partly), (other,)),
+            ("a part", multipart(), "boss@x.it", (good,), (other, partly)),
+            ("a part, of another", multipart(),
+             '"boss@x.it <boss@x.it>" <evil@x.it>', (good, other), (partly,)),
+            ("a part, with a third",
+             multipart(after=b"--B\nContent-Type: text/plain\n\nand to me\n"),
+             "boss@x.it", (good, partly), (other,)),
+            ("a part, the signature in a text",
+             multipart(b"text/plain", b"and to me\n\n"), "boss@x.it",
+             (partly,), (other,))):
+        line = outcome(text, sender)
+        expect(f"signed, {what}", all(w in line for w in wanted)
+               and not any(u in line for u in unwanted), line)
+    secret = b"\n" + gpg("--armor", "--sign", "--encrypt", "-r", "boss@x.it",
+                         data=b"pay\n")
+    line = outcome(secret, action="decrypt")
+    expect("signed and encrypted", good in line and other not in line, line)
+    line = outcome(secret, "evil@x.it", "decrypt")
+    expect("signed and encrypted, of another", good in line and other in line, line)
+    subprocess.run(["gpgconf", "--homedir", PLACE, "--kill", "all"])
+
+
+def test_jmap_send():
+    def start():
+        server, home = Jmap(), Home()
+        out = home.root + "/Local/OUTBOX"
+        os.makedirs(out + "/cur")
+        with open(out + "/cur/x:2,Sz", "wb") as file:
+            file.write(b"From: a@x.it\nTo: b@x.it\nSubject: s\n"
+                       b"Message-ID: <one@x.it>\n\nhello\n")
+        return server, lambda: home.run("send", server.port, out + "/cur/x:2,Sz"), (
+            lambda: glob.glob(out + "/.grumpydove-pending/*"))
+
+    def drafts(server):
+        return ["$draft" in k for _, k in server.mails.values()]
+
+    for old in (False, True):
+        server, send, notes = start()
+        server.old = old
+        text = send()
+        expect(f"JMAP: sent, one copy in Sent (older server: {old})",
+               text.startswith("+") and len(server.sent) == 1
+               and drafts(server) == [False] and not notes(),
+               (text, server.sent, drafts(server), notes()))
+    server, send, notes = start()
+    server.lose = "after"
+    text = send()
+    expect("JMAP: sent, though the answer was lost",
+           text.startswith("+") and len(server.sent) == 1
+           and drafts(server) == [False] and not notes(), text)
+    server, send, notes = start()
+    server.lose = "before"
+    text = send()
+    expect("JMAP: lost before it was sent: not sent, no copy left",
+           text.startswith("-") and not server.sent and not server.mails
+           and not notes(), text)
+    for lose in ("after", "before"):
+        server, send, notes = start()
+        server.lose, server.stay_down = lose, True
+        text = send()
+        expect(f"JMAP: lost {lose} it was sent, the server gone: not known",
+               text.startswith("-") and "MAY HAVE BEEN SENT" in text
+               and len(notes()) == 1, (text, notes()))
+        again = send()
+        expect("JMAP: still gone: still not known",
+               again.startswith("-") and len(notes()) == 1, (again, notes()))
+        server.down = server.stay_down = False
+        text = send()
+        expect("JMAP: the server back: sent once in all",
+               text.startswith("+") and len(server.sent) == 1
+               and drafts(server) == [False] and not notes(),
+               (text, server.sent, drafts(server), notes()))
+
+
+def test_queue_sent():
+    server = Server(INBOX=box(7), Sent=box(4))
+    home = Home(server)
+    text = home.run("sent", "Subject: s\r\n\r\nhi\r\n")
+    expect("a copy for Sent is kept", text == "kept\n" and len(home.notes()) == 1,
+           (text, home.notes()))
+    text = home.check()
+    expect("and goes up", len(server.boxes["Sent"][1]) == 1 and not home.notes(),
+           (text, home.notes()))
+    shutil.rmtree(home.root + "/Acc/.grumpydove-pending")
+    with open(home.root + "/Acc/.grumpydove-pending", "w"):
+        pass
+    text = home.run("sent", "Subject: s\r\n\r\nhi\r\n")
+    expect("one that cannot be kept is told", text == "not kept\n", text)
+
+
+def one(test):
+    try:
+        test()
+    except Exception as error:
+        expect("the test goes to its end", False, error)
+
+
+try:
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout",
+         KEY, "-out", CERT, "-days", "2", "-subj", "/CN=localhost", "-addext",
+         "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+    # Each has its own directory and server: side by side, four at a time.
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(one, (
+                 lambda: test_left_out(False), lambda: test_left_out(True),
+                 lambda: test_lost_connection(False),
+                 lambda: test_lost_connection(True),
+                 lambda: test_container(False), lambda: test_container(True),
+                 test_same_run, test_stars,
+                 lambda: test_renumbered(old_notes=False),
+                 lambda: test_renumbered(old_notes=True),
+                 test_large, test_large_copy, test_sheet, test_redirect,
+                 test_flags_change_meanwhile, test_from, test_dates,
+                 test_signatures, test_jmap_send, test_queue_sent)))
+finally:
+    shutil.rmtree(PLACE, ignore_errors=True)
+print(f"{failures} failed" if failures else "mail_test: all passed")
+sys.exit(1 if failures else 0)

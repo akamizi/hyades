@@ -1,0 +1,34 @@
+--  The program tests/mail_test.py drives: everything but the windows.
+project Mail_Test is
+
+   for Languages use ("Ada", "C", "C++");
+   for Source_Dirs use (".", "../src");
+   for Excluded_Source_Files use
+     ("hyades.adb", "qt_shim.cpp", "ada_fixes_test.adb", "boxes_test.adb",
+      "mode_test.adb", "html_view_test.cpp", "privacy_test.cpp",
+      "styled_test.cpp", "wazoo_test.cpp");
+   for Object_Dir use "../obj/mail_test";
+   for Exec_Dir use "../obj/mail_test";
+   for Main use ("mail_test.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnata", "-gnatwa");
+      for Default_Switches ("C++") use
+        ("-O2", "-g", "-std=c++17",
+         "-I" & External ("GPGME_INCLUDE", "/usr/include"));
+      for Default_Switches ("C") use
+        ("-O2", "-g", "-I/usr/include/libxml2",
+         "-I" & External ("GPGME_INCLUDE", "/usr/include"));
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-E");
+   end Binder;
+
+   package Linker is
+      for Default_Switches ("Ada") use
+        (External ("GPGME_LIB", "-lgpgme"), "-lstdc++", "-lcurl", "-letpan", "-lgnutls",
+         "-lxml2", "-ljansson");
+   end Linker;
+
+end Mail_Test;

@@ -64,6 +64,10 @@ check:
 		../smtp_bridge.o ../spool_lock.o ../image_fetch.o ../gpg_shim.o \
 		-lhunspell-1.7 -lstdc++ -lgpgme -lcurl -letpan -lgnutls -lxml2 -ljansson
 	./obj/ada_test/boxes_test
+	# Mail itself, against an IMAP server of its own on this machine: needs
+	# python3 and openssl.
+	$(GPRBUILD) -P tests/mail_test.gpr -j$(JOBS) -p -q
+	python3 tests/mail_test.py obj/mail_test/mail_test
 
 # The SPARK proof of the units marked SPARK_Mode. It needs gnatprove on PATH
 # and nothing else: the standalone FSF tarball of alire-project/GNAT-FSF-builds
