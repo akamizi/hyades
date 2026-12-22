@@ -10,8 +10,12 @@ project Hyades is
    Qt_Include := External ("QT_INCLUDE", "/usr/include/x86_64-linux-gnu/qt6");
    Version    := External ("HY_VERSION", "dev");
 
+   --  What Debian and Fedora build their own packages with.
+   Harden   := ("-fstack-protector-strong", "-fstack-clash-protection");
+   Harden_C := Harden & ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2");
+
    package Compiler is
-      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnata", "-gnatwa");
+      for Default_Switches ("Ada") use ("-O2", "-g", "-gnat2022", "-gnata", "-gnatwa") & Harden;
       for Default_Switches ("C++") use
         ("-O2", "-g", "-std=c++17", "-fPIC",
          "-DHY_VERSION=""" & Version & """",
@@ -25,10 +29,10 @@ project Hyades is
          "-I" & Project'Project_Dir & "third_party/litehtml/include",
          "-I" & Project'Project_Dir & "third_party/litehtml/include/litehtml",
          "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/src",
-         "-I" & External ("GPGME_INCLUDE", "/usr/include"));
+         "-I" & External ("GPGME_INCLUDE", "/usr/include")) & Harden_C;
       for Default_Switches ("C") use
         ("-O2", "-g", "-fPIC", "-I/usr/include/libxml2",
-         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/src");
+         "-I" & Project'Project_Dir & "third_party/litehtml/src/gumbo/src") & Harden_C;
    end Compiler;
 
    package Binder is
@@ -37,7 +41,7 @@ project Hyades is
 
    package Linker is
       for Default_Switches ("Ada") use
-        ("-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6DBus", "-lQt6Core",
+        ("-Wl,-z,relro", "-Wl,-z,now", "-lQt6PrintSupport", "-lQt6Widgets", "-lQt6Gui", "-lQt6DBus", "-lQt6Core",
          "-lhunspell-1.7", "-lstdc++",
          External ("GPGME_LIB", "-lgpgme"), "-lcurl", "-letpan", "-lgnutls", "-lxml2", "-ljansson");
    end Linker;
