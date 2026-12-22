@@ -74,7 +74,8 @@ original author. These are the changes since the fork:
   broken precondition raises instead of passing silently.
 - **Releases on GitHub**: every push and every pull request is built,
   tested and proved on GitHub Actions, every push and tag is mirrored to
-  Codefloe, and the Void package is built and signed by the void-hyades
+  Codefloe, every tag publishes an AppImage tried on Ubuntu, Fedora and
+  Arch, and the Void package is built and signed by the void-hyades
   repository.
 
 Mailboxes are Maildir folders under `~/Mail`. It reads and writes IMAP
@@ -101,9 +102,18 @@ echo 'repository=https://akamizi.github.io/void-hyades/current' \
 sudo xbps-install -S hyades
 ```
 
-On other systems, build one on the machine that will use it with
-`make deb`, `make rpm` or `make appimage`, or build and run it from the
-source tree with `make` and `bin/hyades`.
+On any other Linux on x86_64 as new as Debian 12, take the AppImage from
+the [releases](https://github.com/akamizi/hyades/releases), make it
+executable and run it; GnuPG is the system's own:
+
+```sh
+chmod +x hyades-*-x86_64.AppImage
+./hyades-*-x86_64.AppImage
+```
+
+Or build a package on the machine that will use it with `make deb`,
+`make rpm` or `make appimage`, or build and run it from the source tree
+with `make` and `bin/hyades`.
 
 ## Building
 

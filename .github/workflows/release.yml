@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: EUPL-1.2
+#
+# A tag v<version> builds the AppImage on Debian 12, tries it on clean
+# systems, and publishes it in a GitHub release with the text of
+# changelog/v<version>.md and its SHA-256. Run by hand, it does the same for
+# a tag that is already there; a release published again has its files
+# replaced.
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag to release, as v1.0.0-rc31'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  # On the oldest Debian it is for: an AppImage runs where the C library is
+  # as new as the one it was built on, or newer.
+  build:
+    runs-on: ubuntu-latest
+    container: debian:12
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: The tag is the version
+        run: |
+          version=$(sed -n 's/^VERSION := //p' Makefile | tr '~' -)
+          [ "$TAG" = "v$version" ] \
+            || { echo "ERR the tag is $TAG and the Makefile says $version"; exit 1; }
+          [ -f "changelog/$TAG.md" ] || { echo "ERR no changelog/$TAG.md"; exit 1; }
+
+      - name: AppImage
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends make >/dev/null
+          make appimage
+          mkdir dist
+          cp bin/hyades-*-x86_64.AppImage dist/
+          cd dist && sha256sum -- *.AppImage > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  # On clean systems given only what any desktop has: OpenGL, fonts, X11,
+  # Wayland's client and GnuPG.
+  try:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            install: >-
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends
+              libegl1 libopengl0 libglx0 libfontconfig1 libfreetype6
+              libharfbuzz0b libsm6 libice6 libwayland-client0 libx11-6
+              libx11-xcb1 libxcb1 gnupg
+          - image: fedora:latest
+            install: >-
+              dnf install -y -q mesa-libEGL libglvnd-opengl libglvnd-glx
+              fontconfig freetype harfbuzz libSM libICE libwayland-client
+              libX11 libX11-xcb libxcb gnupg2 findutils
+          - image: archlinux:latest
+            install: >-
+              pacman -Syu --noconfirm --needed libglvnd fontconfig freetype2
+              harfbuzz libsm libice wayland libx11 libxcb gnupg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Try it on ${{ matrix.image }}
+        env:
+          IMAGE: ${{ matrix.image }}
+          INSTALL: ${{ matrix.install }}
+        run: |
+          chmod 755 dist/*.AppImage
+          docker run --rm -v "$PWD:/w:ro" -w /w "$IMAGE" sh -c \
+            "$INSTALL >/dev/null && sh tools/try_appimage.sh dist/hyades-*-x86_64.AppImage"
+
+  publish:
+    needs: try
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          # v1.0.0-rc31 is a release candidate, v1.0.0 is not.
+          pre=
+          case $TAG in *-*) pre=--prerelease ;; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag $pre \
+              --title "Hyades ${TAG#v}" --notes-file "changelog/$TAG.md"
+          fi
