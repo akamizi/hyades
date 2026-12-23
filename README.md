@@ -409,8 +409,10 @@ The Themes menu chooses the Qt style (Windows, Fusion...). Themes > Style
 Sheets lays a Qt style sheet over it: any `.qss` file under
 `~/.local/share/Hyades/themes/`, its subfolders as submenus; None
 takes it away. Hyades ships none: collections of `.qss` files made
-for Qt or PyQt applications work as they are. Whatever the style or the
-sheet, mail itself is read black on a white page, as it is written for one.
+for Qt or PyQt applications work as they are. The preview
+pane takes the theme's colours, unless its text could not be read in them;
+in its own window, mail is read black on a white page, as it is written for
+one.
 
 Tools > Options holds the settings, as Eudora's did. S/MIME needs `gpgsm`
 and your certificate imported through PGP > Keys > Import (a `.p12`

@@ -6,6 +6,7 @@
 #include "link_clean.h"
 #include "styled_edit.h"
 #include "qt_shim.h"
+#include "themed_text.h"
 #include "wazoo.h"
 
 #include <QtDBus>
@@ -950,15 +951,6 @@ void restoreTheme() {
     applyTheme("Windows");
   }
   applySheet(settings.value("stylesheet").toString());
-}
-
-// Mail is read black on white whatever the style or style sheet: a dark one
-// would otherwise choose the page's colours, and some leave the text dark.
-// A widget's own sheet wins over the application's.
-void readable(QPlainTextEdit *text) {
-  text->setStyleSheet(
-      "QPlainTextEdit { background: #ffffff; color: #000000;"
-      " selection-background-color: #3874d8; selection-color: #ffffff; }");
 }
 
 // Eudora's manual, p. 157: a summary dragged onto any mailbox of the tree.
@@ -8174,10 +8166,9 @@ class Interface {
                      });
     table->viewport()->installEventFilter(
         new DragSelectGuard(table, [this] { return drag_select_; }));
-    auto *preview = new QPlainTextEdit;
+    auto *preview = new ThemedText;
     preview->setReadOnly(true);
     preview->setFont(sheetFont());
-    readable(preview);
     auto *split = new QSplitter(Qt::Vertical);
     split->addWidget(table);
     split->addWidget(preview);

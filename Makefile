@@ -49,6 +49,10 @@ check:
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/styled_test.cpp \
 		-o obj/styled_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/styled_test
+	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
+		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/themed_text_test.cpp \
+		-o obj/themed_text_test -lQt6Widgets -lQt6Gui -lQt6Core
+	QT_QPA_PLATFORM=offscreen ./obj/themed_text_test
 	# litehtml's objects come from the program's build, so make comes first.
 	$(MAKE) all
 	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
