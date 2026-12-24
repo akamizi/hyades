@@ -687,7 +687,8 @@ package body Mail_Imap is
 
    --  Parent: the name has mailboxes under it, so a server that cannot
    --  select it holds it as their container only, which is no error.
-   --  Cutoff > 0: what arrives is scored by bogofilter, as Mail_Junk.Score.
+   --  Cutoff > 0: what arrives is scored by the account's map, as
+   --  Mail_Junk.Score.
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
       Limit : unsigned; Parent : Boolean; Unselectable : in out Name_Sets.Set;
@@ -852,7 +853,8 @@ package body Mail_Imap is
                               Close (Fd);
                               if Ok and then Cutoff > 0
                                 and then Mail_Junk.Score
-                                  (Temp, Temp & ".scored", Cutoff)
+                                  (Local_Path (Base, "INBOX", Delimiter),
+                                   Temp, Temp & ".scored")
                               then
                                  Delete_File (Temp, Ok);
                                  Rename_File (Temp & ".scored",

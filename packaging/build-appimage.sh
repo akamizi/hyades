@@ -7,8 +7,7 @@
 #
 # Inside: the program, its icons, Qt 6 with its X11 and Wayland plugins,
 # every library the program links but the system's own (C library, OpenGL,
-# fonts), and bogofilter, used where the system has none. GnuPG, its agent
-# and pinentry are the system's, as the keyring is.
+# fonts). GnuPG, its agent and pinentry are the system's, as the keyring is.
 set -eu
 
 version=$1
@@ -44,9 +43,6 @@ fetch runtime-x86_64 \
 # a container nor a build machine needs FUSE.
 export APPIMAGE_EXTRACT_AND_RUN=1
 
-bogofilter=$(readlink -f "$(command -v bogofilter)") \
-  || { echo "ERR bogofilter is not installed" >&2; exit 1; }
-
 rm -rf "$app"
 mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/grumpydove"
 
@@ -54,7 +50,6 @@ mkdir -p "$app/usr/bin" "$app/usr/icons" "$app/usr/share/doc/grumpydove"
 install -m 755 bin/grumpydove "$app/usr/bin/grumpydove"
 strip --strip-unneeded "$app/usr/bin/grumpydove"
 install -m 644 icons/*.bmp icons/Gear.png "$app/usr/icons/"
-install -m 755 "$bogofilter" "$app/usr/bin/bogofilter"
 
 cat > "$work/grumpydove.desktop" <<EOF
 [Desktop Entry]
@@ -67,12 +62,9 @@ Categories=Network;Email;
 StartupWMClass=grumpydove
 EOF
 
-# bogofilter comes after the system's own on PATH: the word lists stay in
-# the format of the bogofilter they were made with.
 cat > "$work/AppRun" <<'EOF'
 #!/bin/sh
 here=$(dirname "$(readlink -f "$0")")
-export PATH="${PATH:-/usr/bin:/bin}:$here/usr/bin"
 exec "$here/usr/bin/grumpydove" "$@"
 EOF
 chmod 755 "$work/AppRun"
@@ -94,7 +86,6 @@ QMAKE=$(command -v qmake6) \
 EXTRA_PLATFORM_PLUGINS="libqwayland-generic.so;libqwayland-egl.so;libqoffscreen.so" \
   "$tools/linuxdeploy-x86_64.AppImage" --appdir "$app" \
     --executable "$app/usr/bin/grumpydove" \
-    --executable "$app/usr/bin/bogofilter" \
     --deploy-deps-only "$app/usr/plugins/wayland-shell-integration" \
     --deploy-deps-only "$app/usr/plugins/wayland-decoration-client" \
     --deploy-deps-only "$app/usr/plugins/wayland-graphics-integration-client" \
@@ -122,9 +113,8 @@ install -m 755 "$work/AppRun" "$app/AppRun"
   printf '\n==== gumbo, inside litehtml ====\n\n'
   cat third_party/litehtml/src/gumbo/LICENSE
 } > "$app/usr/share/doc/grumpydove/copyright"
-packages=$( { basename "$bogofilter"
-              find "$app/usr/lib" "$app/usr/plugins" -type f -name '*.so*' \
-                -printf '%f\n' 2>/dev/null; } \
+packages=$(find "$app/usr/lib" "$app/usr/plugins" -type f -name '*.so*' \
+                -printf '%f\n' 2>/dev/null \
   | while read -r f; do
       dpkg -S "*/$f" 2>/dev/null | head -n 1 | cut -d: -f1
     done | sort -u)

@@ -48,7 +48,7 @@ Release: 1
 Summary: Mail client in the manner of Eudora Pro
 License: EUPL-1.2 AND BSD-3-Clause AND Apache-2.0
 URL: https://git.keinpfusch.net/loweel/grumpydove
-Requires: qt6-qtbase-gui, gnupg2, ca-certificates, bogofilter
+Requires: qt6-qtbase-gui, gnupg2, ca-certificates
 Recommends: pinentry-qt, qt6-qtwayland, hunspell-en, gnupg2-smime
 
 %description

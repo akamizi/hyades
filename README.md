@@ -8,11 +8,6 @@ OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
 shows HTML mail without scripts or remote styles, remote images only when
 asked.
 
-To enjoy the whole program, have `bogofilter` installed: the junk mail
-filter and the filters that file your mail rest on it, and without it
-both stay off. The packages pull it in; if you build GrumpyDove yourself,
-install it as well.
-
 This is a release candidate: version 1.0.0-rc26.2.
 
 ## Getting a package
@@ -27,16 +22,13 @@ sudo dnf install ./grumpydove-*.fc45.x86_64.rpm
 
 On any other Linux for x86_64 as new as Debian 12 (2023), such as Arch,
 openSUSE or Linux Mint, take the AppImage from the same page: one file,
-with Qt and bogofilter inside, that runs without installing anything but
-GnuPG, which you already have for your keys:
+with Qt inside, that runs without installing anything but GnuPG, which
+you already have for your keys:
 
 ```sh
 chmod +x grumpydove-*-x86_64.AppImage
 ./grumpydove-*-x86_64.AppImage
 ```
-
-Your system's own bogofilter, if it has one, is preferred to the one
-inside, so the word lists keep their format.
 
 Otherwise build the package on the machine that will use it, which takes
 a few minutes. A package fits the release it was built on, so build it on
@@ -70,8 +62,7 @@ Hunspell and jansson for JMAP's JSON. litehtml, which shows HTML mail, comes wit
 that file lists; it moves only with a release of GrumpyDove. With these installed, `make` builds `bin/grumpydove`,
 which runs from where it is.
 
-At run time it also wants `gnupg` and `bogofilter` (junk mail and
-filters), both required, and, if you want them, `pinentry-qt`, `gpgsm`
+At run time it also wants `gnupg`, required, and, if you want them, `pinentry-qt`, `gpgsm`
 (S/MIME), a Hunspell dictionary and, on Wayland, `qt6-wayland`
 (`qt6-qtwayland` on Fedora); the packages pull them in.
 
@@ -116,7 +107,7 @@ first from AdaCore's sources:
 ```sh
 sudo xbps-install -S gcc-ada make git qt6-base-devel libetpan-devel \
     gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
-    jansson-devel gnupg bogofilter
+    jansson-devel gnupg
 for r in gprbuild xmlada gprconfig_kb; do
     git clone --depth 1 --branch v25.0.0 https://github.com/AdaCore/$r.git
 done
@@ -174,34 +165,45 @@ machine only), plain SMTP to a server on `127.0.0.1`, `::1` or
 `127.0.0.1:2525`; any other server is refused, so nothing goes in the clear
 over a network.
 
-Junk mail is filtered with bogofilter (Tools > Options > Junk Mail, off
-at first): what arrives in an account's In is scored, the score shown in
-the Junk column, and junk goes to the account's junk mailbox on the
-server. It learns from that mailbox and from the messages read in In, and
-from Message > Junk and Not Junk; its word list is in
-`~/.local/share/GrumpyDove/bogofilter`.
+Filters have no rules to write: they learn by watching you (Tools >
+Filters > Active, on at first). Each account has a map of its own, a
+Kohonen map (a self-organizing map, refined with LVQ), written in Ada
+inside GrumpyDove, with nothing else to install. Every message the account
+holds teaches it, labelled by the mailbox it is in: the mailboxes you file
+into, the messages read in In (mail that stays there), and the junk
+mailbox. The map lays out what your mail is about, who sends it and which
+lists it comes from, and each part of it takes the mailbox most of the
+messages there come from. New mail goes where the messages most like it
+are, by itself, as you would have moved it.
 
-Filters have no rules to write: they learn by watching you, with
-bogofilter too (Tools > Filters > Active, on at first). At first you file
-your mail by hand, moving messages from In into your mailboxes as you
-always did. Each mailbox learns from the messages you keep in it: what
-they are about, who sends them, the words they use. Once a mailbox has
-learnt enough, new mail like its messages goes there by itself, as you
-would have moved it; so the program files more and more of your mail,
-imitating you. Enough is ten messages: a mailbox takes part once it holds
-at least ten of its own, and the account has at least ten elsewhere (in
-its other mailboxes, or read in In) to tell it what is not its own. Make a
-mailbox, move ten messages into it by hand, and from the next one on it
-fills itself. It acts only when it is sure: while it has learnt too
-little, or when a message is like two mailboxes or none, the message
-stays in In for you to file, and filing it teaches the program again.
-Moving a message it filed somewhere else corrects it too.
+At first you file your mail by hand, moving messages from In into your
+mailboxes as you always did. A mailbox takes part once it holds ten
+messages; then new mail like them goes there. The map moves a message only
+when it is sure enough: how sure, it measures on one message in five that
+it keeps out of its training and then asks about. When it is unsure, or
+takes a message for one that stays in In, the message stays in In.
+
+When it is wrong, correct it: move the message where it belongs. A move by
+hand is a lesson, learnt a few seconds after the last move, and the map is
+taught again with that message until it would put it there itself. New
+messages in a mailbox are learnt the same way, more lightly; when many
+have come, or a mailbox joins or leaves, the map is trained anew on
+everything, which takes from a second to half a minute for a few thousand
+messages, in the background.
+
+Junk mail is the same map's work (Tools > Options > Junk Mail, off at
+first): the junk mailbox is one of its classes. What arrives in an
+account's In gets a junk score, shown in the Junk column: over 50 when the
+map takes it for junk, the surer the higher. A score at or over the
+threshold (90 at first) sends it to the account's junk mailbox on the
+server. Message > Junk and Not Junk move messages in and out of it, and
+teach the map as any move does.
 
 It files only into the subscribed mailboxes of the account the message
 came to, on the same server, never into In, Out, Sent, Drafts, Junk or
 Trash. Tools > Filter Report shows each move, with Undo; Special > Filter
 Messages, or a mailbox's context menu, files messages already there. The
-word lists are in `~/.local/share/GrumpyDove/filing`.
+maps, and what each has learnt, are in `~/.local/share/GrumpyDove/som`.
 
 The Address Book takes nicknames and groups, as Eudora's did: a nickname
 written in To, Cc or Bcc becomes its addresses when the message is

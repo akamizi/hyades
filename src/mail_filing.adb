@@ -6,7 +6,7 @@ with Ada.Exceptions;
 with Ada.Strings.Fixed;
 with Ada.Strings.Hash;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
-with Ada.Text_IO;
+with Ada.IO_Exceptions;
 with GNAT.Directory_Operations;
 with GNAT.OS_Lib; use GNAT.OS_Lib;
 with GNAT.SHA1;
@@ -14,30 +14,40 @@ with GNAT.SHA1;
 with Mail_Folders;
 with Mail_Junk;
 with Mail_Log;
+with Mail_Som;
 
 package body Mail_Filing is
 
    package Dirs renames Ada.Directories;
+   use type Mail_Som.Model_Access;
 
    LF  : constant Character := Character'Val (10);
    Tab : constant Character := Character'Val (9);
 
-   --  Messages learnt each way, at least, before a word list is asked.
+   --  Messages a mailbox holds, at least, to take part.
    Least : constant := 10;
-   --  Messages taught each way, at most, per word list and run: beyond, a
-   --  stable part of them, so that a large mailbox costs no more.
-   Most : constant := 1000;
-   Per_Run : constant := 200;  -- files on one bogofilter command line
+   --  Messages learnt, at most, per mailbox and in all: beyond, a stable part
+   --  of them, so that a large mailbox costs no more.
+   Most       : constant := 1000;
+   Most_Total : constant := 8000;
+   --  How sure the map is, at least, for a message to be moved.
+   Sure : constant := 0.75;
+   --  Lessons since the last training beyond which it is trained anew:
+   --  a quarter of what it knows, and at least this many.
+   Retrain_Least : constant := 50;
+   --  Steps of one lesson: a correction weighs more than a newcomer.
+   Correction_Rate : constant := 0.1;
+   Newcomer_Rate   : constant := 0.03;
 
    function Root return String is
      (Ada.Environment_Variables.Value ("HOME", "")
-      & "/.local/share/GrumpyDove/filing");
+      & "/.local/share/GrumpyDove/som");
 
-   --  A mailbox's word list, named by its Maildir's path.
-   function Dir_Of (Mailbox : String) return String is
-     (Root & "/" & GNAT.SHA1.Digest (Mailbox));
+   function Dir_Of (In_Path : String) return String is
+     (Root & "/" & GNAT.SHA1.Digest (In_Path));
 
-   Program : constant GNAT.OS_Lib.String_Access := Locate_Exec_On_Path ("bogofilter");
+   function Model_Path (In_Path : String) return String is
+     (Dir_Of (In_Path) & "/model");
 
    function Trimmed (S : String) return String is
      (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
@@ -53,14 +63,16 @@ package body Mail_Filing is
       end return;
    end Clean;
 
-   function Read_File (Path : String) return String is
+   function Read_File (Path : String; Cap : Natural := Natural'Last)
+      return String
+   is
       Fd : constant File_Descriptor := Open_Read (Path, Binary);
    begin
       if Fd = Invalid_FD then
          return "";
       end if;
       declare
-         Size : constant Natural := Natural (File_Length (Fd));
+         Size : constant Natural := Natural'Min (Natural (File_Length (Fd)), Cap);
          Data : String (1 .. Size);
          Got  : Natural := 0;
          N    : Integer;
@@ -75,12 +87,73 @@ package body Mail_Filing is
       end;
    end Read_File;
 
-   procedure Free_All (Args : in out Argument_List) is
+   --  Each whole line of a file, a torn last one left out.
+   generic
+      with procedure Take (Line : String);
+   procedure For_Lines (Path : String);
+
+   procedure For_Lines (Path : String) is
+      Data : constant String := Read_File (Path);
+      I    : Positive := Data'First;
    begin
-      for A of Args loop
-         Free (A);
+      while I <= Data'Last loop
+         declare
+            Stop : constant Natural :=
+              Ada.Strings.Fixed.Index (Data (I .. Data'Last), [1 => LF]);
+         begin
+            exit when Stop = 0;
+            Take (Data (I .. Stop - 1));
+            I := Stop + 1;
+         end;
       end loop;
-   end Free_All;
+   end For_Lines;
+
+   --  Line cut at its first tab: Before, After; "" both when there is none.
+   procedure Split (Line : String; Before, After : out Unbounded_String) is
+      Cut : constant Natural := Ada.Strings.Fixed.Index (Line, [1 => Tab]);
+   begin
+      if Cut > Line'First and then Cut < Line'Last then
+         Before := To_Unbounded_String (Line (Line'First .. Cut - 1));
+         After := To_Unbounded_String (Line (Cut + 1 .. Line'Last));
+      else
+         Before := Null_Unbounded_String;
+         After := Null_Unbounded_String;
+      end if;
+   end Split;
+
+   --  The bytes of Text to Fd, all of them, or Use_Error.
+   procedure Put_All (Fd : File_Descriptor; Path, Text : String) is
+   begin
+      if Fd = Invalid_FD then
+         raise Ada.IO_Exceptions.Use_Error with "cannot write " & Path;
+      end if;
+      if Write (Fd, Text'Address, Text'Length) /= Text'Length then
+         Close (Fd);
+         raise Ada.IO_Exceptions.Use_Error with "cannot write " & Path;
+      end if;
+      Close (Fd);
+   end Put_All;
+
+   procedure Append_To (Path, Text : String) is
+      Fd : File_Descriptor;
+   begin
+      if Text = "" then
+         return;
+      end if;
+      Fd := (if Is_Regular_File (Path) then Open_Append (Path, Binary)
+             else Create_File (Path, Binary));
+      Put_All (Fd, Path, Text);
+   end Append_To;
+
+   procedure Write_File (Path, Text : String) is
+      Ok : Boolean;
+   begin
+      Put_All (Create_File (Path & ".new", Binary), Path & ".new", Text);
+      Rename_File (Path & ".new", Path, Ok);  -- rename(2): replaces at once
+      if not Ok then
+         raise Ada.IO_Exceptions.Use_Error with "cannot rename to " & Path;
+      end if;
+   end Write_File;
 
    ---------------
    -- Channel --
@@ -138,101 +211,94 @@ package body Mail_Filing is
       function Stopped return Boolean is (Stopping);
    end Channel;
 
+   function Stopped return Boolean is (Channel.Stopped);
+
    procedure Problem (What : String) is
    begin
       Mail_Log.Write ("ERR filing: " & What);
       Channel.Put ("!" & Tab & Clean (What));
    end Problem;
 
-   --  Runs bogofilter with Args, what it writes going to Into. Its exit code,
-   --  or -1 if it could not run.
-   function Run (Args : Argument_List; Into : String) return Integer is
-      Fd   : File_Descriptor;
-      Code : Integer := -1;
-   begin
-      if Program = null then
-         return -1;
-      end if;
-      Fd := Create_File (Into, Binary);
-      if Fd = Invalid_FD then
-         Problem ("cannot write " & Into);
-         return -1;
-      end if;
-      Spawn (Program.all, Args, Fd, Code, Err_To_Out => True);
-      Close (Fd);
-      return Code;
-   end Run;
-
-   ---------------------
-   -- What is where --
-   ---------------------
-
-   type Message is record
-      Path, Key : Unbounded_String;
-   end record;
-
-   package Message_Vectors is new Ada.Containers.Indefinite_Vectors
-     (Positive, Message);
+   ---------------------------
+   -- Keys and features --
+   ---------------------------
 
    package Text_Maps is new Ada.Containers.Indefinite_Hashed_Maps
      (Key_Type => String, Element_Type => String, Hash => Ada.Strings.Hash,
       Equivalent_Keys => "=");
 
-   package Lesson_Maps is new Ada.Containers.Indefinite_Hashed_Maps
-     (Key_Type => String, Element_Type => Character, Hash => Ada.Strings.Hash,
-      Equivalent_Keys => "=");
+   package Feature_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+     (Key_Type => String, Element_Type => Mail_Som.Counts_Access,
+      Hash => Ada.Strings.Hash, Equivalent_Keys => "=", "=" => Mail_Som."=");
 
    --  Keys by file, "maildir/base", the flags aside: reading a message for
    --  its Message-ID is the costly part, so it is done once and kept in
-   --  Root/keys, one "file<TAB>key" line each.
-   Keys     : Text_Maps.Map;
-   New_Keys : Unbounded_String;
-   Loaded   : Boolean := False;
+   --  Root/keys, one "file<TAB>key" line each. Features by key likewise, in
+   --  Root/features, "key<TAB>features".
+   Keys         : Text_Maps.Map;
+   Features     : Feature_Maps.Map;
+   New_Keys     : Unbounded_String;
+   New_Features : Unbounded_String;
+   Loaded       : Boolean := False;
 
    function Keys_Path return String is (Root & "/keys");
+   function Features_Path return String is (Root & "/features");
 
-   procedure Load_Keys is
-      Data : constant String := Read_File (Keys_Path);
-      I    : Positive := Data'First;
+   procedure Load_Caches is
+      procedure Key_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) > 0 then
+            Keys.Include (To_String (A), To_String (B));
+         end if;
+      end Key_Line;
+
+      procedure Feature_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) > 0 then
+            Features.Include (To_String (A),
+                              new Mail_Som.Counts'(Mail_Som.Value (To_String (B))));
+         end if;
+      end Feature_Line;
+
+      procedure Read_Keys is new For_Lines (Key_Line);
+      procedure Read_Features is new For_Lines (Feature_Line);
    begin
       Loaded := True;
-      while I <= Data'Last loop
-         declare
-            Stop : constant Natural :=
-              Ada.Strings.Fixed.Index (Data (I .. Data'Last), [1 => LF]);
-         begin
-            exit when Stop = 0;  -- a torn last line is not taken
-            declare
-               Line : constant String := Data (I .. Stop - 1);
-               Cut  : constant Natural :=
-                 Ada.Strings.Fixed.Index (Line, [1 => Tab]);
-            begin
-               if Cut > Line'First and then Cut < Line'Last then
-                  Keys.Include (Line (Line'First .. Cut - 1),
-                                Line (Cut + 1 .. Line'Last));
-               end if;
-            end;
-            I := Stop + 1;
-         end;
-      end loop;
-   end Load_Keys;
+      Read_Keys (Keys_Path);
+      Read_Features (Features_Path);
+   end Load_Caches;
 
-   procedure Save_Keys is
-      use Ada.Text_IO;
-      File : File_Type;
+   procedure Save_Caches is
    begin
-      if Length (New_Keys) = 0 then
+      Append_To (Keys_Path, To_String (New_Keys));
+      New_Keys := Null_Unbounded_String;
+      Append_To (Features_Path, To_String (New_Features));
+      New_Features := Null_Unbounded_String;
+   end Save_Caches;
+
+   --  The features file again with only Wanted's keys, when it holds more
+   --  than twice as many: what left every mailbox is forgotten.
+   procedure Compact (Wanted : Text_Maps.Map) is
+      Kept : Unbounded_String;
+      Old  : Feature_Maps.Map;
+   begin
+      if Natural (Features.Length) <= 2 * Natural (Wanted.Length) + 100 then
          return;
       end if;
-      if Dirs.Exists (Keys_Path) then
-         Open (File, Append_File, Keys_Path);
-      else
-         Create (File, Out_File, Keys_Path);
-      end if;
-      Put (File, To_String (New_Keys));
-      Close (File);
-      New_Keys := Null_Unbounded_String;
-   end Save_Keys;
+      for C in Features.Iterate loop
+         if Wanted.Contains (Feature_Maps.Key (C)) then
+            Append (Kept, Feature_Maps.Key (C) & Tab
+                    & Mail_Som.Image (Feature_Maps.Element (C).all) & LF);
+            Old.Include (Feature_Maps.Key (C), Feature_Maps.Element (C));
+         end if;
+      end loop;
+      Write_File (Features_Path, To_String (Kept));
+      Features := Old;  -- the others' memory is lost, not freed: rare
+   end Compact;
 
    function Base_Of (Name : String) return String is
       Mark : constant Natural := Ada.Strings.Fixed.Index (Name, ":2,");
@@ -264,6 +330,34 @@ package body Mail_Filing is
          return Key;
       end;
    end Key_For;
+
+   --  A message's features, read from its file at the first need.
+   function Features_For (Key, Path : String) return Mail_Som.Counts_Access is
+   begin
+      if Features.Contains (Key) then
+         return Features (Key);
+      end if;
+      declare
+         F : constant Mail_Som.Counts_Access :=
+           new Mail_Som.Counts'(Mail_Som.Features_Of
+                                  (Read_File (Path, 1024 * 1024)));
+      begin
+         Features.Include (Key, F);
+         Append (New_Features, Key & Tab & Mail_Som.Image (F.all) & LF);
+         return F;
+      end;
+   end Features_For;
+
+   ---------------------
+   -- What is where --
+   ---------------------
+
+   type Message is record
+      Path, Key : Unbounded_String;
+   end record;
+
+   package Message_Vectors is new Ada.Containers.Indefinite_Vectors
+     (Positive, Message);
 
    --  The messages of a Maildir; Only_Seen: the read ones alone.
    procedure Gather (Maildir : String; Only_Seen : Boolean;
@@ -307,341 +401,259 @@ package body Mail_Filing is
       Look (Maildir & "/new", True);
    end Gather;
 
-   --  Whether a message is among the at most Most taken from Total: a stable
-   --  choice, by its key, so that each run teaches the same ones again.
-   function Taken (Key : String; Total : Natural) return Boolean is
+   --  Whether a message is among the at most Limit taken from Total: a
+   --  stable choice, by its key, so that each run takes the same ones.
+   function Taken (Key : String; Total, Limit : Natural) return Boolean is
       use type Ada.Containers.Hash_Type;
-      Step : constant Natural := Total / Most + 1;
+      Step : constant Natural := Total / Natural'Max (1, Limit) + 1;
    begin
       return Step = 1
         or else Ada.Strings.Hash (Key) mod Ada.Containers.Hash_Type (Step) = 0;
    end Taken;
 
-   -----------------
-   -- Word lists --
-   -----------------
-
-   --  A mailbox's lessons: what each message was taught as, "S" (this one)
-   --  or "H" (not this one), by its key, in Dir/learnt; a later line wins.
-   procedure Read_Lessons (Dir : String; Map : out Lesson_Maps.Map) is
-      Data : constant String := Read_File (Dir & "/learnt");
-      I    : Positive := Data'First;
+   --  One in five held out of the training, to tell how sure the map is.
+   function Held_Out (Key : String) return Boolean is
+      use type Ada.Containers.Hash_Type;
    begin
-      Map.Clear;
-      while I <= Data'Last loop
-         declare
-            Stop : constant Natural :=
-              Ada.Strings.Fixed.Index (Data (I .. Data'Last), [1 => LF]);
-         begin
-            exit when Stop = 0;
-            if Stop - I > 2 and then Data (I) in 'S' | 'H'
-              and then Data (I + 1) = Tab
-            then
-               Map.Include (Data (I + 2 .. Stop - 1), Data (I));
-            end if;
-            I := Stop + 1;
-         end;
-      end loop;
-   end Read_Lessons;
-
-   package Text_Vectors is new Ada.Containers.Indefinite_Vectors
-     (Positive, String);
-
-   type Batch is record
-      Files, Keys : Text_Vectors.Vector;
-   end record;
-
-   --  Teaches Lesson ("-s", "-Ns", "-n", "-Sn") from B to the word list in
-   --  Dir, Kind being what the messages are now. How many were learnt.
-   function Teach (Dir : String; B : Batch; Lesson : String; Kind : Character;
-                   Map : in out Lesson_Maps.Map) return Natural
-   is
-      use Ada.Text_IO;
-      Count : Natural := 0;
-      First : Positive := 1;
-   begin
-      while First <= Natural (B.Files.Length) and then not Channel.Stopped loop
-         declare
-            Last : constant Natural :=
-              Natural'Min (First + Per_Run - 1, Natural (B.Files.Length));
-            Args : Argument_List (1 .. 6 + Last - First);
-            File : File_Type;
-         begin
-            Args (1) := new String'("-C");
-            Args (2) := new String'("-d");
-            Args (3) := new String'(Dir);
-            Args (4) := new String'(Lesson);
-            Args (5) := new String'("-B");
-            for I in First .. Last loop
-               Args (6 + I - First) := new String'(B.Files (I));
-            end loop;
-            if Run (Args, Dir & "/train.out") = 0 then
-               if Dirs.Exists (Dir & "/learnt") then
-                  Open (File, Append_File, Dir & "/learnt");
-               else
-                  Create (File, Out_File, Dir & "/learnt");
-               end if;
-               for I in First .. Last loop
-                  Map.Include (B.Keys (I), Kind);
-                  Put_Line (File, Kind & Tab & B.Keys (I));
-               end loop;
-               Close (File);
-               Count := Count + (Last - First + 1);
-            else
-               Problem ("bogofilter " & Lesson & " failed: "
-                        & Clean (Read_File (Dir & "/train.out")));
-            end if;
-            Free_All (Args);
-            First := Last + 1;
-         end;
-      end loop;
-      return Count;
-   end Teach;
-
-   --  Brings the word list of a mailbox up to date: its own messages are
-   --  "this one", Rest' "not this one". How many were learnt.
-   function Learn (Mailbox : String; Own, Rest : Message_Vectors.Vector;
-                   Mine, Theirs : out Natural) return Natural
-   is
-      Dir  : constant String := Dir_Of (Mailbox);
-      Map  : Lesson_Maps.Map;
-      Seen : Lesson_Maps.Map;  -- the keys met in this run, each taught once
-      To_S, H_To_S, To_H, S_To_H : Batch;
-
-      procedure Add (B : in out Batch; M : Message; Kind : Character) is
-      begin
-         B.Files.Append (To_String (M.Path));
-         B.Keys.Append (To_String (M.Key));
-         Seen.Include (To_String (M.Key), Kind);
-      end Add;
-
-      Count : Natural := 0;
-   begin
-      Dirs.Create_Path (Dir);
-      Read_Lessons (Dir, Map);
-      for M of Own loop
-         declare
-            K   : constant String := To_String (M.Key);
-            Was : constant Character := (if Map.Contains (K) then Map (K) else ' ');
-         begin
-            if not Seen.Contains (K) and then Taken (K, Natural (Own.Length)) then
-               if Was = ' ' then
-                  Add (To_S, M, 'S');
-               elsif Was = 'H' then
-                  Add (H_To_S, M, 'S');  -- moved in by hand
-               else
-                  Seen.Include (K, 'S');
-               end if;
-            end if;
-         end;
-      end loop;
-      for M of Rest loop
-         declare
-            K   : constant String := To_String (M.Key);
-            Was : constant Character := (if Map.Contains (K) then Map (K) else ' ');
-         begin
-            if not Seen.Contains (K) and then Taken (K, Natural (Rest.Length))
-            then
-               if Was = ' ' then
-                  Add (To_H, M, 'H');
-               elsif Was = 'S' then
-                  Add (S_To_H, M, 'H');  -- moved out by hand
-               else
-                  Seen.Include (K, 'H');
-               end if;
-            end if;
-         end;
-      end loop;
-      Count := Teach (Dir, To_S, "-s", 'S', Map) + Teach (Dir, H_To_S, "-Ns", 'S', Map)
-        + Teach (Dir, To_H, "-n", 'H', Map) + Teach (Dir, S_To_H, "-Sn", 'H', Map);
-      Mine := 0;
-      Theirs := 0;
-      for C in Map.Iterate loop
-         if Lesson_Maps.Element (C) = 'S' then
-            Mine := Mine + 1;
-         else
-            Theirs := Theirs + 1;
-         end if;
-      end loop;
-      return Count;
-   end Learn;
+      return Ada.Strings.Hash ("holdout:" & Key) mod 5 = 0;
+   end Held_Out;
 
    -------------
    -- Filing --
    -------------
 
-   type Box is record
-      Folder  : Unbounded_String;  -- its number, as the interface knows it
-      Path    : Unbounded_String;
-      Ready   : Boolean := False;  -- learnt enough to be asked
+   type Kind is (Filed, Inbox, Junk);
+
+   type Class is record
+      Folder : Unbounded_String;  -- its number, as the interface knows it
+      Path   : Unbounded_String;
+      What   : Kind := Filed;
+      Held   : Message_Vectors.Vector;
    end record;
 
-   package Box_Vectors is new Ada.Containers.Indefinite_Vectors (Positive, Box);
+   package Class_Vectors is new Ada.Containers.Indefinite_Vectors (Positive, Class);
 
    type Asked is record
       Folder, Id, Path : Unbounded_String;
-      Claims           : Natural := 0;   -- mailboxes that took it
-      Unsure           : Boolean := False;
-      Target           : Unbounded_String;
    end record;
 
    package Asked_Vectors is new Ada.Containers.Indefinite_Vectors
      (Positive, Asked);
 
-   package Index_Maps is new Ada.Containers.Indefinite_Hashed_Maps
-     (Key_Type => String, Element_Type => Positive, Hash => Ada.Strings.Hash,
-      Equivalent_Keys => "=");
+   Move_Allowed : Boolean := True;
 
-   --  The lines of "bogofilter -T -B": a path, then its verdict letter and
-   --  score, parted by spaces; a path may hold spaces, so it is read from the
-   --  end. Folder claims the messages it calls spam, "this one".
-   procedure Verdicts (Out_Text : String; Where : Index_Maps.Map;
-                       Messages : in out Asked_Vectors.Vector; Folder : String)
-   is
-      I : Positive := Out_Text'First;
+   procedure Leave_All (Messages : Asked_Vectors.Vector) is
    begin
-      while I <= Out_Text'Last loop
-         declare
-            Stop : constant Natural :=
-              Ada.Strings.Fixed.Index (Out_Text (I .. Out_Text'Last), [1 => LF]);
-            Last : constant Natural := (if Stop = 0 then Out_Text'Last else Stop - 1);
-            Line : constant String := Out_Text (I .. Last);
-            S2   : constant Natural :=
-              Ada.Strings.Fixed.Index (Line, " ", Ada.Strings.Backward);
-            S1   : constant Natural :=
-              (if S2 > Line'First
-               then Ada.Strings.Fixed.Index
-                 (Line (Line'First .. S2 - 1), " ", Ada.Strings.Backward)
-               else 0);
-         begin
-            if S1 > Line'First and then S2 = S1 + 2
-              and then Where.Contains (Line (Line'First .. S1 - 1))
-            then
-               declare
-                  M : Asked renames
-                    Messages.Reference (Where (Line (Line'First .. S1 - 1)));
-               begin
-                  if Line (S1 + 1) = 'S' then
-                     M.Claims := M.Claims + 1;
-                     M.Target := To_Unbounded_String (Folder);
-                  elsif Line (S1 + 1) = 'U' then
-                     M.Unsure := True;
-                  end if;
-               end;
-            end if;
-            exit when Stop = 0;
-            I := Stop + 1;
-         end;
+      for M of Messages loop
+         Channel.Put ("?" & Tab & To_String (M.Folder) & Tab & To_String (M.Id));
       end loop;
-   end Verdicts;
+   end Leave_All;
 
-   procedure File_Messages (Boxes : Box_Vectors.Vector;
-                            Messages : in out Asked_Vectors.Vector)
+   --  One account: its map brought up to date, then its messages filed.
+   procedure Account (All_Classes : Class_Vectors.Vector; In_Path : String;
+                      Messages : Asked_Vectors.Vector)
    is
-      Where : Index_Maps.Map;
-      Total : constant Natural := Natural (Messages.Length);
+      Dir       : constant String := Dir_Of (In_Path);
+      Classes   : Class_Vectors.Vector;
+      Total     : Natural := 0;
+      Model     : Mail_Som.Model_Access;
+      Learnt    : Text_Maps.Map;  -- key, the path of the mailbox it was learnt in
+      Same      : Boolean;
+      Count     : Natural := 0;
+      Junk_At   : Natural := 0;  -- the junk mailbox's class
+      Paths     : Unbounded_String;  -- the classes file's text
+
+      procedure Learnt_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) > 0 then
+            Learnt.Include (To_String (A), To_String (B));
+         end if;
+      end Learnt_Line;
+
+      procedure Read_Learnt is new For_Lines (Learnt_Line);
    begin
-      if Total = 0 then
+      if In_Path = "" then
+         Leave_All (Messages);
          return;
       end if;
-      for K in 1 .. Total loop
-         Where.Include (To_String (Messages (K).Path), K);
-      end loop;
-      for B of Boxes loop
-         exit when Channel.Stopped;
-         if B.Ready then
-            declare
-               Dir   : constant String := Dir_Of (To_String (B.Path));
-               First : Positive := 1;
-            begin
-               while First <= Total and then not Channel.Stopped loop
-                  declare
-                     Last : constant Natural :=
-                       Natural'Min (First + Per_Run - 1, Total);
-                     Args : Argument_List (1 .. 10 + Last - First);
-                     Code : Integer;
-                  begin
-                     Args (1) := new String'("-C");
-                     Args (2) := new String'("-d");
-                     Args (3) := new String'(Dir);
-                     Args (4) := new String'("-o");
-                     Args (5) := new String'("0.99,0.45");  -- this one, not this one
-                     --  robs 1, not 0.0178: a word met in a message or two
-                     --  weighs next to nothing, so that a message known by a
-                     --  word or two is unsure, never filed on so little.
-                     Args (6) := new String'("-m");
-                     Args (7) := new String'("0.375,1,0.52");
-                     Args (8) := new String'("-T");
-                     Args (9) := new String'("-B");
-                     for K in First .. Last loop
-                        Args (10 + K - First) := new String'(To_String (Messages (K).Path));
-                     end loop;
-                     Code := Run (Args, Dir & "/score.out");
-                     Free_All (Args);
-                     if Code in 0 .. 2 then
-                        Verdicts (Read_File (Dir & "/score.out"), Where, Messages,
-                                  To_String (B.Folder));
-                     else
-                        Problem ("bogofilter could not score for " & To_String (B.Path)
-                                 & ": " & Clean (Read_File (Dir & "/score.out")));
-                     end if;
-                     First := Last + 1;
-                  end;
-               end loop;
-            end;
-         end if;
-      end loop;
-      for M of Messages loop
-         if M.Claims = 1 and then not M.Unsure then
-            Channel.Put ("=" & Tab & To_String (M.Folder) & Tab & To_String (M.Id)
-                         & Tab & To_String (M.Target));
-         else
-            Channel.Put ("?" & Tab & To_String (M.Folder) & Tab & To_String (M.Id));
-         end if;
-      end loop;
-   end File_Messages;
 
-   --  One account: its word lists brought up to date, then its messages filed.
-   procedure Account (Boxes : in out Box_Vectors.Vector; In_Path : String;
-                      Messages : in out Asked_Vectors.Vector)
-   is
-      type Content is array (Positive range <>) of Message_Vectors.Vector;
-      Held  : Content (1 .. Natural (Boxes.Length));
-      Inbox : Message_Vectors.Vector;
-      Learnt : Natural := 0;
-   begin
-      for K in Held'Range loop
-         Gather (To_String (Boxes (K).Path), False, Held (K));
-      end loop;
-      if In_Path /= "" then
-         Gather (In_Path, True, Inbox);
+      --  What each mailbox holds, a stable part of it when it is large.
+      declare
+         Limit : constant Positive := Positive'Max
+           (100, Natural'Min (Most, Most_Total / Natural'Max (1, Natural (All_Classes.Length))));
+      begin
+         for C of All_Classes loop
+            exit when Channel.Stopped;
+            declare
+               Everything : Message_Vectors.Vector;
+               Kept       : Class := C;
+            begin
+               Gather (To_String (C.Path), C.What = Inbox, Everything);
+               for M of Everything loop
+                  if Taken (To_String (M.Key), Natural (Everything.Length), Limit) then
+                     Kept.Held.Append (M);
+                  end if;
+               end loop;
+               if Natural (Kept.Held.Length) >= Least then
+                  Classes.Append (Kept);
+                  Total := Total + Natural (Kept.Held.Length);
+                  Append (Paths, To_String (C.Path) & LF);
+                  if C.What = Junk then
+                     Junk_At := Natural (Classes.Length);
+                  end if;
+               end if;
+            end;
+         end loop;
+      end;
+      Save_Caches;
+      if Channel.Stopped then
+         return;
       end if;
-      Save_Keys;
-      for K in Held'Range loop
-         exit when Channel.Stopped;
-         declare
-            Rest : Message_Vectors.Vector := Inbox;
-            Mine, Theirs : Natural;
-         begin
-            for J in Held'Range loop
-               if J /= K then
-                  Rest.Append (Held (J));
+      if Natural (Classes.Length) < 2 then
+         Leave_All (Messages);  -- nothing to tell apart yet
+         return;
+      end if;
+
+      Dirs.Create_Path (Dir);
+      Model := Mail_Som.Load (Dir & "/model");
+      Same := Model /= null
+        and then Read_File (Dir & "/classes") = To_String (Paths)
+        and then Mail_Som.Class_Count (Model.all) = Natural (Classes.Length);
+      if Same then
+         Read_Learnt (Dir & "/learnt");
+      end if;
+
+      --  The lessons: messages not learnt yet, or learnt in another mailbox.
+      declare
+         Lessons : Natural := 0;
+      begin
+         for C of Classes loop
+            for M of C.Held loop
+               if not Learnt.Contains (To_String (M.Key))
+                 or else Learnt (To_String (M.Key)) /= To_String (C.Path)
+               then
+                  Lessons := Lessons + 1;
                end if;
             end loop;
-            Learnt := Learnt + Learn (To_String (Boxes (K).Path), Held (K), Rest,
-                                      Mine, Theirs);
-            Boxes (K).Ready := Mine >= Least and then Theirs >= Least;
+         end loop;
+         if not Same
+           or else Lessons > Natural'Max (Retrain_Least, Total / 4)
+         then
+            --  Trained anew, on everything.
+            declare
+               Samples : Mail_Som.Sample_Array (1 .. Total);
+               K       : Natural := 0;
+               Wanted  : Text_Maps.Map;
+               Text    : Unbounded_String;
+            begin
+               for N in 1 .. Natural (Classes.Length) loop
+                  for M of Classes (N).Held loop
+                     exit when Channel.Stopped;
+                     K := K + 1;
+                     Samples (K) :=
+                       (Data    => Features_For (To_String (M.Key), To_String (M.Path)),
+                        Class   => N,
+                        Holdout => Held_Out (To_String (M.Key)));
+                     Wanted.Include (To_String (M.Key), "");
+                     Append (Text, To_String (M.Key) & Tab
+                             & To_String (Classes (N).Path) & LF);
+                  end loop;
+               end loop;
+               Save_Caches;
+               if Channel.Stopped then
+                  Mail_Som.Free (Model);
+                  return;
+               end if;
+               Mail_Som.Free (Model);
+               Model := Mail_Som.Train
+                 (Samples (1 .. K), Natural (Classes.Length), Junk_At, Stopped'Access);
+               if Model = null then
+                  return;  -- stopped
+               end if;
+               Mail_Som.Save (Model.all, Dir & "/model");
+               Write_File (Dir & "/classes", To_String (Paths));
+               Write_File (Dir & "/learnt", To_String (Text));
+               Compact (Wanted);
+               Count := K;
+               Mail_Log.Write ("filing: trained, " & Mail_Som.Summary (Model.all));
+            end;
+         elsif Lessons > 0 then
+            --  One lesson each.
+            declare
+               Text : Unbounded_String;
+            begin
+               for N in 1 .. Natural (Classes.Length) loop
+                  for M of Classes (N).Held loop
+                     declare
+                        Key  : constant String := To_String (M.Key);
+                        Path : constant String := To_String (Classes (N).Path);
+                     begin
+                        if not Learnt.Contains (Key) or else Learnt (Key) /= Path then
+                           Mail_Som.Adapt
+                             (Model.all, Features_For (Key, To_String (M.Path)).all, N,
+                              (if Learnt.Contains (Key) then Correction_Rate
+                               else Newcomer_Rate),
+                              Until_Right => Learnt.Contains (Key));
+                           Append (Text, Key & Tab & Path & LF);
+                           Count := Count + 1;
+                        end if;
+                     end;
+                  end loop;
+               end loop;
+               Save_Caches;
+               Mail_Som.Save (Model.all, Dir & "/model");
+               Append_To (Dir & "/learnt", To_String (Text));
+            end;
+         end if;
+      end;
+      if Count > 0 then
+         Mail_Log.Write ("filing: learnt" & Count'Image);
+         Channel.Put ("+" & Tab & Trimmed (Count'Image));
+      end if;
+
+      --  The messages asked about.
+      for M of Messages loop
+         exit when Channel.Stopped;
+         declare
+            Path : constant String := To_String (M.Path);
+            Slash : constant Natural := Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward);
+            Key  : constant String :=
+              (if Slash > Path'First
+               then Key_For (Dirs.Containing_Directory (Path (Path'First .. Slash - 1)),
+                             Path (Path'First .. Slash - 1),
+                             Path (Slash + 1 .. Path'Last))
+               else "");
+            Class_Of : Natural := 0;
+            Sure_Of  : Float := 0.0;
+         begin
+            if Key /= "" then
+               Mail_Som.Classify (Model.all, Features_For (Key, Path).all,
+                                  Class_Of, Sure_Of);
+            end if;
+            if Move_Allowed and then Class_Of > 0
+              and then Classes (Class_Of).What = Filed
+              and then Sure_Of >= Sure
+              and then Classes (Class_Of).Folder /= M.Folder
+            then
+               Channel.Put ("=" & Tab & To_String (M.Folder) & Tab & To_String (M.Id)
+                            & Tab & To_String (Classes (Class_Of).Folder));
+            else
+               Channel.Put ("?" & Tab & To_String (M.Folder) & Tab & To_String (M.Id));
+            end if;
          end;
       end loop;
-      if Learnt > 0 then
-         Mail_Log.Write ("filing: learnt" & Learnt'Image);
-         Channel.Put ("+" & Tab & Trimmed (Learnt'Image));
-      end if;
-      File_Messages (Boxes, Messages);
+      Save_Caches;
+      Mail_Som.Free (Model);
+   exception
+      when others =>
+         Mail_Som.Free (Model);
+         raise;
    end Account;
 
    procedure Work (Config : String) is
-      Boxes    : Box_Vectors.Vector;
+      Classes  : Class_Vectors.Vector;
       Messages : Asked_Vectors.Vector;
       In_Path  : Unbounded_String;
       Begun    : Boolean := False;
@@ -649,10 +661,16 @@ package body Mail_Filing is
 
       procedure Finish is
       begin
-         if Begun then
-            Account (Boxes, To_String (In_Path), Messages);
+         if Begun and then not Channel.Stopped then
+            begin
+               Account (Classes, To_String (In_Path), Messages);
+            exception
+               when Error : others =>
+                  Problem (Ada.Exceptions.Exception_Information (Error));
+                  Leave_All (Messages);
+            end;
          end if;
-         Boxes.Clear;
+         Classes.Clear;
          Messages.Clear;
          In_Path := Null_Unbounded_String;
       end Finish;
@@ -678,10 +696,19 @@ package body Mail_Filing is
          end loop;
          return "";
       end Field;
+
+      procedure Add (What : Kind; Line : String) is
+      begin
+         Classes.Append (Class'(Folder => To_Unbounded_String (Field (Line, 2)),
+                                Path   => To_Unbounded_String (Field (Line, 3)),
+                                What   => What,
+                                Held   => <>));
+      end Add;
    begin
       if not Loaded then
-         Load_Keys;
+         Load_Caches;
       end if;
+      Move_Allowed := True;
       while I <= Config'Last and then not Channel.Stopped loop
          declare
             Stop : constant Natural :=
@@ -692,17 +719,19 @@ package body Mail_Filing is
             if Line = "A" then
                Finish;
                Begun := True;
+            elsif Line'Length > 2 and then Line (Line'First) = 'M' then
+               Move_Allowed := Line (Line'Last) = '1';
             elsif Line'Length > 2 and then Line (Line'First) = 'F' then
-               Boxes.Append (Box'(Folder => To_Unbounded_String (Field (Line, 2)),
-                              Path   => To_Unbounded_String (Field (Line, 3)),
-                              Ready  => False));
+               Add (Filed, Line);
             elsif Line'Length > 2 and then Line (Line'First) = 'I' then
                In_Path := To_Unbounded_String (Field (Line, 3));
+               Add (Inbox, Line);
+            elsif Line'Length > 2 and then Line (Line'First) = 'J' then
+               Add (Junk, Line);
             elsif Line'Length > 2 and then Line (Line'First) = 'C' then
                Messages.Append (Asked'(Folder => To_Unbounded_String (Field (Line, 2)),
-                                 Id     => To_Unbounded_String (Field (Line, 3)),
-                                 Path   => To_Unbounded_String (Field (Line, 4)),
-                                 others => <>));
+                                       Id     => To_Unbounded_String (Field (Line, 3)),
+                                       Path   => To_Unbounded_String (Field (Line, 4))));
             end if;
             I := Last + 2;
          end;
@@ -745,10 +774,6 @@ package body Mail_Filing is
       Lines : Unbounded_String;
       I     : Positive := 1;
    begin
-      if Program = null then
-         Channel.Put ("!" & Tab & "bogofilter is not installed");
-         return;
-      end if;
       while I <= C'Last loop
          declare
             Stop : constant Natural :=
@@ -756,7 +781,7 @@ package body Mail_Filing is
             Last : constant Natural := (if Stop = 0 then C'Last else Stop - 1);
             Line : constant String := C (I .. Last);
          begin
-            if Line'Length > 2 and then Line (Line'First) in 'F' | 'I' then
+            if Line'Length > 2 and then Line (Line'First) in 'F' | 'I' | 'J' then
                declare
                   Number : constant String := Line (Line'First + 2 .. Line'Last);
                   Path   : constant String :=

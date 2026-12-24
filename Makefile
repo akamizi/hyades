@@ -45,6 +45,9 @@ check:
 		tests/html_view_test.cpp $(LITEHTML_OBJS) \
 		-o obj/html_view_test -lQt6Widgets -lQt6Gui -lQt6Core
 	QT_QPA_PLATFORM=offscreen ./obj/html_view_test
+	# The Kohonen map behind filters and junk, on made-up mail.
+	gnatmake -q -O2 -gnat2022 -Isrc -D obj tests/som_test.adb -o obj/som_test
+	./obj/som_test
 
 # What building needs, on Debian.
 deps:
@@ -74,7 +77,7 @@ package-rpm:
 	$(AS_USER) sh packaging/build-rpm.sh $(VERSION)
 
 # The AppImage, for any Linux as new as the Debian 12 it is built on.
-APPIMAGE_DEPS := bogofilter qt6-wayland qt6-base-dev-tools curl ca-certificates file
+APPIMAGE_DEPS := qt6-wayland qt6-base-dev-tools curl ca-certificates file
 appimage: deps appimage-deps package-appimage
 
 appimage-deps:
