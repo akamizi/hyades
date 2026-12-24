@@ -8,7 +8,7 @@ OpenPGP or S/MIME (through `gpgsm`), checks spelling with Hunspell, and
 shows HTML mail without scripts or remote styles, remote images only when
 asked.
 
-This is a release candidate: version 1.0.0-rc26.2.
+This is a release candidate: version 1.0.0-rc27.
 
 ## Getting a package
 
