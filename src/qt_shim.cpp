@@ -1065,9 +1065,6 @@ extern "C" void gd_import_cancel(void);
 extern "C" int gd_spool_take(const char *spool, int len);
 extern "C" void gd_pgp_check(const char *path, int len);
 extern "C" int gd_decrypt_file(const char *path, int len, char *buf, int cap);
-extern "C" int gd_junk_available(void);
-extern "C" void gd_junk_train(const char *config, int len);
-extern "C" int gd_junk_poll(char *buf, int cap, int *running);
 extern "C" void gd_filing_start(const char *config, int len);
 extern "C" int gd_filing_poll(char *buf, int cap, int *running);
 
@@ -2421,8 +2418,6 @@ class Interface {
     QAction *active = tools->addMenu("&Filters")->addAction("&Active");
     active->setCheckable(true);
     active->setChecked(filing_on_);
-    active->setEnabled(gd_junk_available());
-    if (!gd_junk_available()) active->setToolTip("bogofilter is not installed");
     QObject::connect(active, &QAction::toggled, &window_, [this](bool on) {
       filing_on_ = on;
       QSettings("Hyades", "Hyades").setValue("filing/on", on);
@@ -2736,7 +2731,9 @@ class Interface {
     show_unsubscribed_ = o.value("box/unsubscribed", true).toBool();
     junk_on_ = o.value("junk/on", false).toBool();
     filing_on_ = o.value("filing/on", true).toBool();
-    junk_cutoff_ = qBound(1, o.value("junk/cutoff", 99).toInt(), 100);
+    // A score of the map, not bogofilter's spamicity: "junk/cutoff" is no
+    // longer read.
+    junk_cutoff_ = qBound(1, o.value("junk/threshold", 90).toInt(), 100);
     junk_book_ = o.value("junk/book", true).toBool();
     junk_add_ = o.value("junk/add", false).toBool();
     uuencode_ = o.value("attach/uuencode", false).toBool();
@@ -3040,7 +3037,9 @@ class Interface {
     QCheckBox *b_unsub = check(f, "Show unsubscribed IMAP mailboxes", show_unsubscribed_);
 
     f = page("Junk Mail",
-             "bogofilter learns from each account's junk mailbox and from what you read in In.");
+             "Each account's map learns its junk mailbox as one more of its mailboxes. "
+             "A message's junk score is over 50 when the map takes it for junk, "
+             "the surer the higher.");
     QCheckBox *j_on = check(f, "Automatically place junk in the account's junk mailbox",
                             junk_on_);
     auto *j_cut = new QSpinBox;
@@ -3051,10 +3050,6 @@ class Interface {
         check(f, "Mail isn't junk if the sender is in an address book", junk_book_);
     QCheckBox *j_add =
         check(f, "Put Not Junk-ed senders in the address book", junk_add_);
-    if (!gd_junk_available()) {
-      j_on->setEnabled(false);
-      f->addRow(new QLabel("bogofilter is not installed: install the bogofilter package."));
-    }
 
     f = page("Spell Checking", "Hunspell, with the dictionaries installed on this system.");
     auto *sp_dict = new QComboBox;
@@ -3340,12 +3335,12 @@ class Interface {
     keep("box/dragselect", b_select, drag_select_);
     keep("box/unsubscribed", b_unsub, show_unsubscribed_);
     const bool junk_was_on = junk_on_;
-    if (j_on->isEnabled()) keep("junk/on", j_on, junk_on_);
+    keep("junk/on", j_on, junk_on_);
     junk_cutoff_ = j_cut->value();
-    o.setValue("junk/cutoff", junk_cutoff_);
+    o.setValue("junk/threshold", junk_cutoff_);
     keep("junk/book", j_book, junk_book_);
     keep("junk/add", j_add, junk_add_);
-    if (junk_on_ && !junk_was_on) trainJunk();  // the first lessons, from what is here
+    if (junk_on_ && !junk_was_on) relearn();  // the first lessons, from what is here
     fillTree();
     updateTrash();
     uuencode_ = a_method->currentIndex() == 1;
@@ -4286,6 +4281,7 @@ class Interface {
         4000);
     logf("moved %d of %d from %s to %s", moved, int(ids.size()),
          qPrintable(folders[folder].name), qPrintable(folders[target].name));
+    if (moved > 0) relearn();  // a move by hand is a lesson, a correction maybe
     // Options > Viewing Mail: the next message opens, if it is unread.
     if (open_next_ && reading && moved > 0) {
       reading->close();
@@ -4331,7 +4327,7 @@ class Interface {
 
   // ------- Junk mail -------
 
-  bool junkActive() const { return junk_on_ && gd_junk_available(); }
+  bool junkActive() const { return junk_on_; }
 
   // The account line above a folder in the tree: Local, or a personality's.
   int accountOf(int folder) const {
@@ -4368,8 +4364,15 @@ class Interface {
     return -1;
   }
 
-  // From the X-Bogosity header bogofilter wrote on arrival; -1 if none.
+  // From the X-GrumpyDove-Junk header Mail_Junk wrote on arrival, 0 .. 1;
+  // -1 if none. Mail from before the map has bogofilter's X-Bogosity.
   double spamicity(int folder, int id) {
+    const QString score = header(folder, id, "x-grumpydove-junk").trimmed();
+    if (!score.isEmpty()) {
+      bool ok = false;
+      const int value = score.toInt(&ok);
+      return ok ? qBound(0, value, 100) / 100.0 : -1;
+    }
     const QString bogosity = header(folder, id, "x-bogosity");
     const int at = bogosity.indexOf("spamicity=");
     if (at < 0) return -1;
@@ -4395,8 +4398,8 @@ class Interface {
   }
 
   // Message > Junk and Not Junk. In an account, to and from its junk mailbox
-  // on the server, and bogofilter learns; under Local, between Junk and In,
-  // nothing learnt.
+  // on the server, and the account's map learns, as after any move; under
+  // Local, between Junk and In.
   void junkSelected(bool junk) {
     const int folder = folderOf(view_);
     const QList<int> rows = selectedRows();
@@ -4440,59 +4443,6 @@ class Interface {
       }
     }
     moveSelected(junk ? junk_box : local ? folderNamed("In") : account);
-    if (!local) trainJunk();
-  }
-
-  // bogofilter learns, in a task of its own: each account's junk mailbox as
-  // spam, its In as ham.
-  void trainJunk() {
-    if (!junkActive()) return;
-    if (junk_timer_ && junk_timer_->isActive()) {
-      junk_again_ = true;
-      return;
-    }
-    QByteArray spam, ham;
-    for (int i : shown) {
-      if (folders[i].depth != 0 || folders[i].name == "Local" || !cb_.has_box(i)) continue;
-      const int junk = junkFolder(i);
-      if (junk < 0) continue;
-      spam += "S\t" + QByteArray::number(junk) + '\n';
-      ham += "H\t" + QByteArray::number(i) + '\n';
-    }
-    if (spam.isEmpty()) return;
-    const QByteArray config = spam + ham;
-    if (!junk_timer_) {
-      junk_timer_ = new QTimer(&window_);
-      QObject::connect(junk_timer_, &QTimer::timeout, &window_, [this] { pollJunk(); });
-    }
-    junk_problems_ = 0;
-    gd_junk_train(config.constData(), config.size());
-    junk_timer_->start(500);
-  }
-
-  void pollJunk() {
-    QByteArray buffer(16 * 1024, 0);
-    int running = 0;
-    const int got = gd_junk_poll(buffer.data(), buffer.size(), &running);
-    for (const QByteArray &line : buffer.left(got).split('\n')) {
-      const QList<QByteArray> cells = line.split('\t');
-      if (line.isEmpty()) continue;
-      if (line[0] == '!') {
-        ++junk_problems_;
-      } else if (line[0] == '+' && cells.size() > 2) {
-        const int spam = cells[1].toInt(), ham = cells[2].toInt();
-        if (spam + ham > 0)
-          say(QString("Junk mail: learnt %1 junk and %2 good messages").arg(spam).arg(ham));
-      }
-    }
-    if (running) return;
-    junk_timer_->stop();
-    if (junk_problems_ > 0)
-      say(QString("Junk mail: %1 problems in the log").arg(junk_problems_));
-    if (junk_again_) {
-      junk_again_ = false;
-      trainJunk();
-    }
   }
 
   void sortBy(int column) {
@@ -6043,7 +5993,7 @@ class Interface {
     bool undone;
   };
 
-  bool filingActive() const { return filing_on_ && gd_junk_available(); }
+  bool filingActive() const { return filing_on_; }
 
   // The mailboxes an account's mail may be filed into: its subscribed ones,
   // nothing inside an unsubscribed folder, and not In, Out, Sent, Drafts,
@@ -6084,7 +6034,7 @@ class Interface {
   }
 
   // One account's part of a request to Mail_Filing; messages, (folder, id),
-  // are filed once its word lists have learnt what is in its mailboxes.
+  // are filed once its map has learnt what is in its mailboxes, junk too.
   QByteArray filingPart(int account, const QList<QPair<int, int>> &messages) {
     const QList<int> boxes = filingBoxes(account);
     if (boxes.isEmpty()) return {};
@@ -6092,6 +6042,8 @@ class Interface {
     for (int b : boxes) c += "F\t" + QByteArray::number(b) + '\n';
     const int in = inOf(account);
     if (in >= 0) c += "I\t" + QByteArray::number(in) + '\n';
+    const int junk = junkFolder(account);
+    if (junk >= 0) c += "J\t" + QByteArray::number(junk) + '\n';
     for (const auto &m : messages) {
       char where[4096];
       const int n = cb_.path(m.first, m.second, where, sizeof where);
@@ -6102,16 +6054,15 @@ class Interface {
     return c;
   }
 
-  // Every account's word lists brought up to date, then these messages filed
-  // into their own account's mailboxes. Asked: from a menu, so it says so.
+  // Every account's map brought up to date, then these messages filed into
+  // their own account's mailboxes. Asked: from a menu, so it says so. With
+  // filters off and junk on, the maps learn and nothing is filed.
   void fileMail(const QList<QPair<int, int>> &messages, bool asked) {
     if (!filingActive()) {
-      if (asked)
-        say(gd_junk_available() ? "Filters are off: Tools > Filters > Active"
-                                : "Filters need bogofilter: install the bogofilter package");
-      return;
+      if (asked) say("Filters are off: Tools > Filters > Active");
+      if (!junkActive()) return;
     }
-    QByteArray config;
+    QByteArray config = filingActive() ? "M\t1\n" : "M\t0\n";
     for (int i : shown) {
       if (folders[i].depth != 0) continue;
       QList<QPair<int, int>> mine;
@@ -6119,11 +6070,24 @@ class Interface {
         if (accountOf(m.first) == i) mine << m;
       config += filingPart(i, mine);
     }
-    if (config.isEmpty()) {
+    if (config.size() <= 4) {
       if (asked) say("No mailbox to file into yet");
       return;
     }
     startFiling(config, asked);
+  }
+
+  // The maps learn what was moved by hand, a few seconds after the last move
+  // so that a row of moves is one lesson.
+  void relearn() {
+    if (!filingActive() && !junkActive()) return;
+    if (!relearn_timer_) {
+      relearn_timer_ = new QTimer(&window_);
+      relearn_timer_->setSingleShot(true);
+      QObject::connect(relearn_timer_, &QTimer::timeout, &window_,
+                       [this] { fileMail({}, false); });
+    }
+    relearn_timer_->start(5000);
   }
 
   void startFiling(const QByteArray &config, bool asked) {
@@ -6174,7 +6138,7 @@ class Interface {
       } else if (line[0] == '?') {
         ++filing_left_;
       } else if (line[0] == '+' && cells.size() > 1) {
-        logf("filters: learnt %s messages", cells[1].constData());
+        logf("filters: the map learnt %s messages", cells[1].constData());
       } else if (line[0] == '!') {
         logf("ERR filters: %s", line.constData() + 2);
       }
@@ -7203,8 +7167,7 @@ class Interface {
     rereadFolders(server_op_);
     server_op_ = false;
     deliverArrived();
-    trainJunk();
-    fileMail(filing_new_, false);  // and the word lists learn what moved
+    fileMail(filing_new_, false);  // and the maps learn what moved
     filing_new_.clear();
     for (auto &entry : views_)
       if (cb_.absorb(entry.first) > 0) {
@@ -10400,6 +10363,7 @@ class Interface {
   QList<Report> report_;
   bool filing_on_ = true;               // Tools > Filters > Active
   QTimer *filing_timer_ = nullptr;
+  QTimer *relearn_timer_ = nullptr;
   QByteArray filing_queue_;             // the next request, while one runs
   bool filing_asked_ = false, filing_queue_asked_ = false;
   int filing_moved_ = 0, filing_left_ = 0;
@@ -10495,9 +10459,6 @@ class Interface {
   QSet<QString> looking_up_;  // addresses whose key is being looked up online
   bool junk_on_ = false, junk_book_ = true, junk_add_ = false;
   int junk_cutoff_ = 99;  // a spamicity of 0.99 and more is junk
-  QTimer *junk_timer_ = nullptr;
-  bool junk_again_ = false;  // asked while training: once more at the end
-  int junk_problems_ = 0;
   int import_count_ = 0, import_skipped_ = 0, import_problems_ = 0;
   QList<int> send_only_;
   QString as_from_;

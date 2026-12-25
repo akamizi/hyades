@@ -279,6 +279,8 @@ package body Mail_Boxes is
       Priority : constant String := Field (Raw, "x-priority");
       Label    : constant String := Field (Raw, "x-grumpydove-label");
       Kind     : constant String := Field (Raw, "content-type");
+      Score    : constant String := Field (Raw, "x-grumpydove-junk");
+      --  bogofilter's, on mail that came before the map
       Bogosity : constant String := Field (Raw, "x-bogosity");
       Mark     : constant Natural := Index (Bogosity, "spamicity=");
    begin
@@ -296,7 +298,14 @@ package body Mail_Boxes is
          M.Label := Character'Pos (Label (Label'First)) - Character'Pos ('0');
       end if;
       M.Attached := Index (Kind, "ultipart/mixed") /= 0;
-      if Mark > 0 then
+      if Score'Length > 0 then
+         begin
+            M.Junk := Integer'Max (0, Integer'Min (100, Integer'Value (Score)));
+         exception
+            when Constraint_Error =>
+               null;  -- not a number: not scored
+         end;
+      elsif Mark > 0 then
          declare
             From : constant Positive := Mark + 10;
             Stop : Natural := From;

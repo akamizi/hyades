@@ -1092,7 +1092,8 @@ package body Mail_Imap is
    --  select it holds it as their container only, which is no error. Not so
    --  if it gave no answer, or if messages of it are here: it was selected
    --  once, and Prune would remove them for what may be a passing refusal.
-   --  Cutoff > 0: what arrives is scored by bogofilter, as Mail_Junk.Score.
+   --  Cutoff > 0: what arrives is scored by the account's map, as
+   --  Mail_Junk.Score.
    procedure Copy_Mailbox
      (S : System.Address; Persona, Base, Name : String; Delimiter : Character;
       Limit : unsigned; Parent : Boolean; Unselectable : in out Name_Sets.Set;
@@ -1398,7 +1399,9 @@ package body Mail_Imap is
                   Close (Fd);
                   if Ok and then Cutoff > 0 then
                      T_Msg := Ada.Calendar.Clock;
-                     Scored := Mail_Junk.Score (Temp, Temp & ".scored", Cutoff);
+                     Scored := Mail_Junk.Score
+                       (Local_Path (Base, "INBOX", Delimiter),
+                        Temp, Temp & ".scored");
                      D_Score := D_Score + Us (Ada.Calendar.Clock - T_Msg);
                      if Scored then
                         N_Scored := N_Scored + 1;

@@ -13,7 +13,6 @@ with Mail_Folders;
 with Mail_Carddav;
 with Mail_Imap;
 with Mail_Import;
-with Mail_Junk;
 with Mail_Log;
 with Mail_Mode;
 with Mail_Send;
@@ -50,7 +49,6 @@ procedure Hyades is
       loop
          Busy := Running (Mail_Imap.Poll'Access)
            or else Running (Mail_Import.Poll'Access)
-           or else Running (Mail_Junk.Poll'Access)
            or else Running (Mail_Filing.Poll'Access)
            or else Running (Mail_Carddav.Poll'Access)
            or else Running (Mail_Find.Poll'Access)
@@ -143,7 +141,6 @@ begin
    Mail_Log.Write ("---- exit");
    Mail_Imap.Cancel;
    Mail_Import.Cancel;
-   Mail_Junk.Cancel;
    Mail_Filing.Cancel;
    Mail_Carddav.Cancel;
    Mail_Find.Cancel;
@@ -156,7 +153,6 @@ exception
       Mail_Send.Cancel;
       Mail_Imap.Cancel;
       Mail_Import.Cancel;
-      Mail_Junk.Cancel;
       Mail_Filing.Cancel;
       Mail_Carddav.Cancel;
       Mail_Log.Write ("ERR " & Ada.Exceptions.Exception_Information (Error));

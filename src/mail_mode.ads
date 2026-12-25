@@ -6,8 +6,7 @@
 package Mail_Mode is
 
    --  Set the process umask to 077 and leave it there: the workers are
-   --  threads of this same process and the subprocesses (bogofilter,
-   --  gpg) inherit it. Not undone until the program exits.
+   --  threads of this same process and the subprocesses (gpg) inherit it. Not undone until the program exits.
    procedure Owner_Only;
 
 end Mail_Mode;

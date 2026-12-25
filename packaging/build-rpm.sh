@@ -49,7 +49,7 @@ Summary: Mail client in the manner of Eudora Pro
 Packager: Maurizio Cavalletti <drupal@akabit.it>
 License: EUPL-1.2 AND BSD-3-Clause AND Apache-2.0
 URL: https://github.com/akamizi/hyades
-Requires: qt6-qtbase-gui, gnupg2, ca-certificates, bogofilter
+Requires: qt6-qtbase-gui, gnupg2, ca-certificates
 Recommends: pinentry-qt, qt6-qtwayland, hunspell-en, gnupg2-smime
 
 %description

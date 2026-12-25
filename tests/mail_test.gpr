@@ -5,7 +5,8 @@ project Mail_Test is
    for Source_Dirs use (".", "../src");
    for Excluded_Source_Files use
      ("hyades.adb", "qt_shim.cpp", "ada_fixes_test.adb", "boxes_test.adb",
-      "mode_test.adb", "html_view_test.cpp", "privacy_test.cpp",
+      "mode_test.adb", "som_test.adb",
+      "html_view_test.cpp", "privacy_test.cpp",
       "styled_test.cpp", "themed_text_test.cpp", "wazoo_test.cpp");
    for Object_Dir use "../obj/mail_test";
    for Exec_Dir use "../obj/mail_test";

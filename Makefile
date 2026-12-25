@@ -1,7 +1,7 @@
 GPRBUILD ?= gprbuild
 JOBS ?= 0
 
-VERSION := 1.0.0~rc32
+VERSION := 1.0.0~rc33
 MULTIARCH := $(shell gcc -print-multiarch 2>/dev/null)
 SUDO := $(shell [ "$$(id -u)" = 0 ] || echo sudo)
 # Root through sudo (sudo -s, sudo make): build as the user who asked, so
@@ -16,7 +16,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all check prove run clean desktop deps deb rpm-deps rpm appimage
+.PHONY: all check prove run clean desktop deps deb rpm-deps rpm appimage appimage-deps package-deb package-rpm package-appimage
 
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
@@ -41,6 +41,10 @@ check:
 	cd obj/ada_test && gnatmake -q -gnat2022 -O2 -g -I../../src \
 		-o mode_test ../../tests/mode_test.adb
 	./obj/ada_test/mode_test
+	# The Kohonen map behind filters and junk, on made-up mail.
+	cd obj/ada_test && gnatmake -q -gnat2022 -gnata -O2 -g -I../../src \
+		-o som_test ../../tests/som_test.adb
+	./obj/ada_test/som_test
 	g++ -std=c++17 -fPIC -g -Isrc -I$(QT_INCLUDE) -I$(QT_INCLUDE)/QtCore \
 		-I$(QT_INCLUDE)/QtGui -I$(QT_INCLUDE)/QtWidgets tests/wazoo_test.cpp \
 		-o obj/wazoo_test -lQt6Widgets -lQt6Gui -lQt6Core
@@ -87,24 +91,34 @@ deps:
 	$(SUDO) apt-get install -y --no-install-recommends $(DEPS)
 
 # The package, for the Debian this runs on.
-deb: deps
+deb: deps package-deb
+
+# The package alone, where what building needs is already there (a
+# container prepared for it).
+package-deb:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-deb.sh $(VERSION)
 
 # What building needs, on Fedora.
 rpm-deps:
 	@command -v dnf >/dev/null || { echo "ERR no dnf here: make rpm is for Fedora, make deb for Debian and Ubuntu"; exit 1; }
-	$(SUDO) dnf install -y --setopt=install_weak_deps=False $(RPM_DEPS)
+	$(SUDO) dnf install -y --setopt=install_weak_deps=False --setopt=retries=10 --setopt=timeout=20 $(RPM_DEPS)
 
 # The package, for the Fedora this runs on.
-rpm: rpm-deps
+rpm: rpm-deps package-rpm
+
+package-rpm:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-rpm.sh $(VERSION)
 
 # The AppImage, for any Linux as new as the Debian 12 it is built on.
-APPIMAGE_DEPS := bogofilter qt6-wayland qt6-base-dev-tools curl ca-certificates file
-appimage: deps
+APPIMAGE_DEPS := qt6-wayland qt6-base-dev-tools curl ca-certificates file
+appimage: deps appimage-deps package-appimage
+
+appimage-deps:
 	$(SUDO) apt-get install -y --no-install-recommends $(APPIMAGE_DEPS)
+
+package-appimage:
 	$(AS_USER) $(MAKE) all
 	$(AS_USER) sh packaging/build-appimage.sh $(VERSION)
 
