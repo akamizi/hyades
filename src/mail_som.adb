@@ -27,6 +27,10 @@ package body Mail_Som is
    Passes       : constant := 4;     -- of LVQ1 over what is learnt
    Rate_Start   : constant := 0.05;
    Holdout_Rate : constant := 0.02;
+   --  Of the least likeness and margin seen in training, what is enough for a
+   --  message to be judged at all.
+   Slack_Cos    : constant := 0.75;
+   Slack_Margin : constant := 0.5;
    Body_Bytes   : constant := 64 * 1024;
    Body_Tokens  : constant := 3000;
 
@@ -375,11 +379,13 @@ package body Mail_Som is
 
    --  How far the verdict on X is from the next class: (d2 - d1) / (d2 + d1),
    --  0 .. 1, with d the cosine distances.
-   procedure Verdict (M : Model; X : Vec; Class : out Natural; Margin : out Float) is
+   procedure Verdict (M : Model; X : Vec; Class : out Natural;
+                      Margin, Cos : out Float)
+   is
       Best, Other : Natural;
-      Cos1, Cos2  : Float;
+      Cos2        : Float;
    begin
-      Nearest (M, X, Best, Cos1, Labelled => True);
+      Nearest (M, X, Best, Cos, Labelled => True);
       if Best = 0 then
          Class := 0;
          Margin := 0.0;
@@ -391,7 +397,7 @@ package body Mail_Som is
          Margin := 1.0;
       else
          declare
-            D1 : constant Float := Float'Max (0.0, 1.0 - Cos1);
+            D1 : constant Float := Float'Max (0.0, 1.0 - Cos);
             D2 : constant Float := Float'Max (0.0, 1.0 - Cos2);
          begin
             Margin := (if D1 + D2 <= 0.0 then 0.0 else (D2 - D1) / (D2 + D1));
@@ -399,19 +405,9 @@ package body Mail_Som is
       end if;
    end Verdict;
 
-   function Confidence_At (M : Model; Margin : Float) return Float is
-      K : Natural := 0;
-   begin
-      if M.Bins = 0 then
-         return 0.0;
-      end if;
-      for B in 1 .. M.Bins loop
-         if M.Edge (B) <= Margin then
-            K := B;
-         end if;
-      end loop;
-      return M.Prob (Natural'Max (K, 1));
-   end Confidence_At;
+   function Confidence_At (M : Model; Margin, Cos : Float) return Float is
+     (if M.Bins = 0 then 0.0
+      else Mail_Verdict.Confidence (M.Edge.all, M.Prob.all, Margin, Cos, M.Floor));
 
    ---------------
    -- Training --
@@ -449,11 +445,11 @@ package body Mail_Som is
    is
       Right  : Natural := 0;
       Class  : Natural;
-      Margin : Float;
+      Margin, Cos : Float;
    begin
       for K in V'Range loop
          if Samples (Samples'First + K - V'First).Holdout then
-            Verdict (M, V (K).all, Class, Margin);
+            Verdict (M, V (K).all, Class, Margin, Cos);
             if Class = Samples (Samples'First + K - V'First).Class then
                Right := Right + 1;
             end if;
@@ -770,13 +766,16 @@ package body Mail_Som is
       --  How often a verdict at a given margin is right, from the held out.
       declare
          type Point is record
-            Margin : Float;
-            Right  : Boolean;
+            Margin, Cos : Float;
+            Right       : Boolean;
          end record;
          type Point_Array is array (Positive range <>) of Point;
          function "<" (A, B : Point) return Boolean is (A.Margin < B.Margin);
          procedure Sort is new Ada.Containers.Generic_Array_Sort
            (Positive, Point, Point_Array);
+         function Farther (A, B : Point) return Boolean is (A.Cos < B.Cos);
+         procedure Sort_By_Cos is new Ada.Containers.Generic_Array_Sort
+           (Positive, Point, Point_Array, Farther);
          Held : constant Natural := N - Learn_Count;
          P    : Point_Array (1 .. Held);
          H    : Natural := 0;
@@ -785,11 +784,11 @@ package body Mail_Som is
             if Samples (Samples'First + K - 1).Holdout then
                declare
                   Class  : Natural;
-                  Margin : Float;
+                  Margin, Cos : Float;
                begin
-                  Verdict (M.all, V (K).all, Class, Margin);
+                  Verdict (M.all, V (K).all, Class, Margin, Cos);
                   H := H + 1;
-                  P (H) := (Margin, Class = Samples (Samples'First + K - 1).Class);
+                  P (H) := (Margin, Cos, Class = Samples (Samples'First + K - 1).Class);
                end;
             end if;
          end loop;
@@ -801,6 +800,12 @@ package body Mail_Som is
             end if;
          end loop;
          if Held >= 20 then
+            --  How near familiar mail is, by all but one in fifty of the held
+            --  out: those farther are the odd ones of every mailbox. With
+            --  some slack, as mail that is all alike would leave none.
+            Sort_By_Cos (P);
+            M.Floor := Float'Max
+              (0.0, Float'Min (1.0, Slack_Cos * P (Held / 50 + 1).Cos));
             Sort (P);
             declare
                Size  : constant Positive := Positive'Max (10, Held / 10);
@@ -841,6 +846,7 @@ package body Mail_Som is
                end loop;
                M.Bins := Bins;
                M.Edge := new Float_Array'(Edge);
+               M.Edge (1) := Slack_Margin * Float'Max (0.0, M.Edge (1));
                M.Prob := new Float_Array (1 .. Bins);
                for K in 1 .. Blocks loop
                   declare
@@ -853,7 +859,6 @@ package body Mail_Som is
                      end loop;
                   end;
                end loop;
-               M.Edge (1) := -1.0;
             end;
          end if;
       end;
@@ -876,13 +881,14 @@ package body Mail_Som is
    end Train;
 
    function Class_Count (M : Model) return Natural is (M.Classes);
+   function Trained_Count (M : Model) return Natural is (M.Trained);
    function Junk_Class (M : Model) return Natural is (M.Junk);
 
    procedure Classify
      (M : Model; C : Counts; Class : out Natural; Confidence : out Float)
    is
-      X      : Vec_Access;
-      Margin : Float;
+      X           : Vec_Access;
+      Margin, Cos : Float;
    begin
       Class := 0;
       Confidence := 0.0;
@@ -890,10 +896,10 @@ package body Mail_Som is
          return;
       end if;
       X := Vectorize (M.Idf.all, C);
-      Verdict (M, X.all, Class, Margin);
+      Verdict (M, X.all, Class, Margin, Cos);
       Free_Vec (X);
       if Class > 0 then
-         Confidence := Confidence_At (M, Margin);
+         Confidence := Confidence_At (M, Margin, Cos);
       end if;
    end Classify;
 
@@ -913,19 +919,29 @@ package body Mail_Som is
    end Junk_Score;
 
    procedure Adapt (M : in out Model; C : Counts; Class : Positive;
-                    Rate : Float; Until_Right : Boolean := False)
+                    Rate : Float; Until_Sure : Float := 0.0)
    is
       X           : Vec_Access;
       Best, Own   : Natural;
       Cos1, Cos2  : Float;
+      Enough      : constant Float :=
+        (if M.Bins = 0 then 0.0 else Float'Min (Until_Sure, M.Prob (M.Bins)));
+
+      function Learnt return Boolean is
+         Given       : Natural;
+         Margin, Cos : Float;
+      begin
+         Verdict (M, X.all, Given, Margin, Cos);
+         return Given = Class and then Confidence_At (M, Margin, Cos) >= Enough;
+      end Learnt;
    begin
       if M.Neurons = 0 or else Class > M.Classes then
          return;
       end if;
       X := Vectorize (M.Idf.all, C);
-      for Step in 1 .. (if Until_Right then 20 else 1) loop
+      for Step in 1 .. (if Until_Sure > 0.0 then 20 else 1) loop
+         exit when Step > 1 and then Learnt;
          Nearest (M, X.all, Best, Cos2, Labelled => True);
-         exit when Step > 1 and then Best > 0 and then M.Label (Best) = Class;
          Nearest (M, X.all, Own, Cos1, Labelled => True, Of_Class => Class);
          if Own > 0 then
             Move (M, Own, X.all, Rate);
@@ -941,7 +957,7 @@ package body Mail_Som is
    -- On the disk --
    ---------------------
 
-   Magic : constant String := "GDSOM1";
+   Magic : constant String := "GDSOM2";
 
    procedure Save (M : Model; Path : String) is
       use Ada.Streams.Stream_IO;
@@ -970,6 +986,7 @@ package body Mail_Som is
       loop
          Integer'Write (S, Value);
       end loop;
+      Float'Write (S, M.Floor);
       for J in 1 .. M.Neurons loop
          Integer'Write (S, M.Label (J));
       end loop;
@@ -1044,14 +1061,24 @@ package body Mail_Som is
       if M.Neurons > Max_Neurons * 2 or else M.Bins > 100_000 then
          raise Data_Error;
       end if;
+      Float'Read (S, M.Floor);
+      if M.Floor not in 0.0 .. 1.0 or else M.Junk > M.Classes then
+         raise Data_Error;
+      end if;
       M.Label := new Natural_Array (1 .. M.Neurons);
       for J in 1 .. M.Neurons loop
          M.Label (J) := Integer'Input (S);
+         if M.Label (J) > M.Classes then
+            raise Data_Error;
+         end if;
       end loop;
       M.Idf := Floats (Dim);
       M.Norm := Floats (M.Neurons);
       M.Edge := Floats (M.Bins);
       M.Prob := Floats (M.Bins);
+      if not Mail_Verdict.Sound (M.Edge.all, M.Prob.all) then
+         raise Data_Error;
+      end if;
       M.Proto := Floats (M.Neurons * Dim);
       Close (File);
       return M;

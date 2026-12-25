@@ -13,8 +13,12 @@
 --    decrypt <file>        the same for an encrypted one, and its text
 --    send <port> <file>    sent through the JMAP server on localhost
 --    sent <text>           Text queued for the Sent mailbox of Acc
+--    filing <file>...      the mail of Acc learnt, then these messages of
+--                          its In filed: into Alpha, Beta or Gamma;
+--                          their numbers come first
 
 with Ada.Command_Line;      use Ada.Command_Line;
+with Ada.Environment_Variables;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Text_IO;           use Ada.Text_IO;
 with GNAT.OS_Lib;
@@ -22,6 +26,7 @@ with Interfaces.C;          use Interfaces.C;
 
 with Mail_Boxes;
 with Mail_Compose;
+with Mail_Filing;
 with Mail_Folders;
 with Mail_Header;
 with Mail_Imap;
@@ -118,6 +123,54 @@ procedure Mail_Test is
       end loop;
    end Send;
 
+   procedure Filing is
+      function Number (Mailbox : String) return String is
+         Path : constant String :=
+           Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Acc/" & Mailbox;
+      begin
+         for I in int range 0 .. 100 loop
+            if Mail_Folders.Path_Of (I) = Path then
+               declare
+                  Image : constant String := I'Image;
+               begin
+                  return Image (2 .. Image'Last);
+               end;
+            end if;
+         end loop;
+         raise Program_Error with "no mailbox " & Path;
+      end Number;
+
+      Config  : Unbounded_String;
+      Buffer  : aliased String (1 .. 65536);
+      Running : int := 1;
+      N       : int;
+   begin
+      Append (Config, "M" & Tab & "1" & LF & "A" & LF
+              & "F" & Tab & Number ("Alpha") & LF
+              & "F" & Tab & Number ("Beta") & LF
+              & "F" & Tab & Number ("Gamma") & LF
+              & "I" & Tab & Number ("INBOX") & LF
+              & "J" & Tab & Number ("Junk") & LF);
+      for K in 2 .. Argument_Count loop
+         Append (Config, "C" & Tab & Number ("INBOX") & Tab & K'Image & Tab
+                 & Argument (K) & LF);
+      end loop;
+      declare
+         Request : aliased constant String := To_String (Config);
+      begin
+         Mail_Filing.Start (Request'Address, Request'Length);
+      end;
+      Put_Line ("Alpha " & Number ("Alpha"));
+      Put_Line ("Beta " & Number ("Beta"));
+      Put_Line ("Gamma " & Number ("Gamma"));
+      loop
+         N := Mail_Filing.Poll (Buffer'Address, Buffer'Length, Running);
+         Put (Buffer (1 .. Natural (N)));
+         exit when Running = 0 and then N = 0;
+         delay 0.01;
+      end loop;
+   end Filing;
+
    procedure Date (Value : String) is
       Minutes : Long_Long_Integer;
       Text    : String (1 .. 40);
@@ -166,6 +219,8 @@ begin
       Put_Line (Mail_Pgp.Outcome (Contents (Argument (2)).all));
    elsif Action = "decrypt" then
       Put_Line (Mail_Pgp.Decrypted (Contents (Argument (2)).all));
+   elsif Action = "filing" then
+      Filing;
    elsif Action = "send" then
       Send (Argument (2), Argument (3));
    elsif Action = "sent" then

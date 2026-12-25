@@ -11,10 +11,12 @@ import http.server
 import itertools
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -722,6 +724,149 @@ def test_queue_sent():
     expect("one that cannot be kept is told", text == "not kept\n", text)
 
 
+class Filing:
+    """An account with Alpha, Beta, Gamma, In and Junk, each of a kind of mail
+    of its own: half of a message's words are its kind's, half everyone's."""
+
+    BOXES = ("Alpha", "Beta", "Gamma", "INBOX", "Junk")
+
+    def __init__(self, seed, each=40):
+        self.random = random.Random(seed)
+        self.root = tempfile.mkdtemp(dir=PLACE)
+        self.count = 0
+        for name in self.BOXES:
+            for part in ("cur", "new", "tmp"):
+                os.makedirs(f"{self.root}/Mail/Acc/{name}/{part}")
+            for n in range(each):
+                self.put(name, self.mail(name, f"{name}{n}@x"))
+
+    @staticmethod
+    def word(kind, n):
+        letters = random.Random(f"{kind}/{n}")
+        return "".join(letters.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(7))
+
+    def mail(self, kind, ident=None):
+        r, word = self.random, self.word
+        sender = r.randrange(5)
+        body = " ".join(word(kind, r.randrange(60)) if r.random() < 0.5
+                        else word("all", r.randrange(200)) for _ in range(40))
+        return (f"From: {word(kind, 900 + sender)}@{word(kind, 950 + sender)}.org\n"
+                f"Message-ID: <{ident or r.random()}>\n"
+                f"Subject: {word(kind, r.randrange(60))}\n\n{body}\n")
+
+    def put(self, name, text, seen=True):
+        self.count += 1
+        path = (f"{self.root}/Mail/Acc/{name}/cur/imap.7.{self.count}:2,"
+                + "S" * seen)
+        with open(path, "w") as file:
+            file.write(text)
+        return path
+
+    def move(self, path, name):
+        base = os.path.basename(path).split(":")[0]
+        goal = f"{self.root}/Mail/Acc/{name}/cur/{base}:2,S"
+        os.rename(path, goal)
+        return goal
+
+    def run(self, *paths):
+        """(messages learnt, where each of paths is filed, None if left)"""
+        done = subprocess.run(
+            [PROGRAM, "filing", *paths], capture_output=True, text=True,
+            timeout=100, env=dict(os.environ, HOME=self.root,
+                                  HYADES_MAIL=self.root + "/Mail"))
+        if done.returncode:
+            raise RuntimeError(done.stderr[-500:])
+        lines = [line for line in done.stdout.splitlines() if line]
+        names = {line.split()[1]: line.split()[0] for line in lines[:3]}
+        learnt, where = 0, {}
+        for line in lines[3:]:
+            cells = line.split("\t")
+            if cells[0] == "+":
+                learnt = int(cells[1])
+            elif cells[0] == "=":
+                where[int(cells[2])] = names[cells[3]]
+            elif cells[0] == "?":
+                where[int(cells[2])] = None
+            else:
+                raise RuntimeError(line)
+        return learnt, [where[n + 2] for n in range(len(paths))]
+
+    def file(self, name):
+        found, = glob.glob(f"{self.root}/.local/share/Hyades/som/*/{name}")
+        return found
+
+    def trained(self):
+        with open(self.file("model"), "rb") as file:
+            return struct.unpack("<8i", file.read(38)[6:])[5]
+
+
+def test_filing_unknown():
+    home = Filing(1, each=60)
+    known = [(k, home.put("INBOX", home.mail(k), seen=False))
+             for k in ("Alpha", "Beta", "Gamma") for _ in range(10)]
+    other = [home.put("INBOX", home.mail(f"other{n}"), seen=False) for n in range(40)]
+    empty = home.put("INBOX", "", seen=False)
+    _, where = home.run(*(p for _, p in known), *other, empty)
+    right = sum(w == k for (k, _), w in zip(known, where))
+    wrong = sum(w not in (k, None) for (k, _), w in zip(known, where))
+    expect("mail like a mailbox's is filed there", right >= 24 and wrong == 0,
+           (right, wrong))
+    expect("mail like nothing learnt, or empty, stays in In",
+           not any(where[len(known):]), where[len(known):])
+
+
+def test_filing_corrected(goal):
+    learnt = moved = 0
+    for seed in range(5):
+        home = Filing(seed)
+        home.run()
+        path = home.put("INBOX", home.mail("Alpha"), seen=False)
+        _, (where,) = home.run(path)
+        if where != "Alpha":
+            continue        # not sure of this one: nothing to correct
+        moved += 1
+        path = home.move(path, goal)
+        home.run()
+        _, (where,) = home.run(path)
+        learnt += where == (None if goal == "INBOX" else goal)
+    expect(f"mail just filed and moved to {goal} by hand is learnt there",
+           moved >= 3 and learnt == moved, (learnt, moved))
+
+
+def test_filing_retrained():
+    home = Filing(2)
+    home.run()
+    first = home.trained()
+    for turn in range(3):
+        for n in range(30):
+            home.put(home.BOXES[n % 3], home.mail(home.BOXES[n % 3]))
+        home.run()
+    expect("lessons of several runs add up to a new training",
+           first == 200 and home.trained() > first, (first, home.trained()))
+
+
+def test_filing_small():
+    home = Filing(4, each=10)
+    seen = [home.run()[0] for _ in range(3)]
+    expect("a map too small to know how sure it is is kept, not made again",
+           seen == [50, 0, 0], seen)
+
+
+def test_filing_same_id():
+    home = Filing(3)
+    text = home.mail("Alpha", "twice@x")
+    home.put("Alpha", text)
+    home.put("Beta", text)
+    home.run()
+    again = [home.run()[0] for _ in range(3)]
+    expect("a message in two mailboxes is learnt once", again == [0, 0, 0], again)
+    paths = [home.put("INBOX", home.mail("Beta", f"Alpha{n}@x"), seen=False)
+             for n in range(5)]
+    _, where = home.run(*paths)
+    expect("a Message-ID used again does not decide where a message goes",
+           "Alpha" not in where and where.count("Beta") >= 3, where)
+
+
 def one(test):
     try:
         test()
@@ -746,7 +891,11 @@ try:
                  lambda: test_renumbered(old_notes=True),
                  test_large, test_large_copy, test_sheet, test_redirect,
                  test_flags_change_meanwhile, test_from, test_dates,
-                 test_signatures, test_jmap_send, test_queue_sent)))
+                 test_signatures, test_jmap_send, test_queue_sent,
+                 test_filing_unknown, test_filing_retrained, test_filing_same_id,
+                 test_filing_small,
+                 lambda: test_filing_corrected("Beta"),
+                 lambda: test_filing_corrected("INBOX"))))
 finally:
     shutil.rmtree(PLACE, ignore_errors=True)
 print(f"{failures} failed" if failures else "mail_test: all passed")

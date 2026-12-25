@@ -15,11 +15,13 @@ with Mail_Folders;
 with Mail_Junk;
 with Mail_Log;
 with Mail_Som;
+with Mail_Verdict;
 
 package body Mail_Filing is
 
    package Dirs renames Ada.Directories;
    use type Mail_Som.Model_Access;
+   use type Mail_Verdict.Lesson;
 
    LF  : constant Character := Character'Val (10);
    Tab : constant Character := Character'Val (9);
@@ -32,9 +34,6 @@ package body Mail_Filing is
    Most_Total : constant := 8000;
    --  How sure the map is, at least, for a message to be moved.
    Sure : constant := 0.75;
-   --  Lessons since the last training beyond which it is trained anew:
-   --  a quarter of what it knows, and at least this many.
-   Retrain_Least : constant := 50;
    --  Steps of one lesson: a correction weighs more than a newcomer.
    Correction_Rate : constant := 0.1;
    Newcomer_Rate   : constant := 0.03;
@@ -249,7 +248,8 @@ package body Mail_Filing is
          A, B : Unbounded_String;
       begin
          Split (Line, A, B);
-         if Length (A) > 0 then
+         --  Those of before were Message-IDs alone: made again.
+         if Length (A) > 0 and then Index (B, " sha1:") > 0 then
             Keys.Include (To_String (A), To_String (B));
          end if;
       end Key_Line;
@@ -458,6 +458,10 @@ package body Mail_Filing is
       Total     : Natural := 0;
       Model     : Mail_Som.Model_Access;
       Learnt    : Text_Maps.Map;  -- key, the path of the mailbox it was learnt in
+      Lines     : Natural := 0;   -- of the learnt file: a lesson each
+      Chosen    : Text_Maps.Map;  -- key, the path of the one mailbox it counts in
+      Filed_In  : Text_Maps.Map;  -- key, the path of where the map filed it
+      Asking    : Text_Maps.Map;  -- the keys of Messages
       Same      : Boolean;
       Count     : Natural := 0;
       Junk_At   : Natural := 0;  -- the junk mailbox's class
@@ -469,18 +473,95 @@ package body Mail_Filing is
          Split (Line, A, B);
          if Length (A) > 0 then
             Learnt.Include (To_String (A), To_String (B));
+            Lines := Lines + 1;
          end if;
       end Learnt_Line;
 
       procedure Read_Learnt is new For_Lines (Learnt_Line);
+
+      procedure Filed_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) > 0 then
+            Filed_In.Include (To_String (A), To_String (B));
+         end if;
+      end Filed_Line;
+
+      procedure Read_Filed is new For_Lines (Filed_Line);
+
+      --  The key of a message asked about, "" if it is gone.
+      function Key_At (Path : String) return String is
+         Slash : constant Natural :=
+           Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward);
+      begin
+         return (if Slash > Path'First
+                 then Key_For (Dirs.Containing_Directory (Path (Path'First .. Slash - 1)),
+                               Path (Path'First .. Slash - 1),
+                               Path (Slash + 1 .. Path'Last))
+                 else "");
+      end Key_At;
+
+      --  A message in several mailboxes counts in one, or each run would find
+      --  it moved and correct the map back and forth: in the one it was
+      --  learnt in, if it is still there, else in the first.
+      procedure Choose (Path : String; Held : Message_Vectors.Vector) is
+      begin
+         for M of Held loop
+            declare
+               Key : constant String := To_String (M.Key);
+            begin
+               if not Chosen.Contains (Key)
+                 or else (Learnt.Contains (Key) and then Learnt (Key) = Path)
+               then
+                  Chosen.Include (Key, Path);
+               end if;
+            end;
+         end loop;
+      end Choose;
+
+      --  Whether a message in the mailbox Path was brought there from where
+      --  it was learnt, or from where the map had filed it.
+      function Moved (Key, Path : String) return Boolean is
+        (if Filed_In.Contains (Key) then Filed_In (Key) /= Path
+         else Learnt.Contains (Key) and then Learnt (Key) /= Path);
+
+      function Learnt_Here (Key, Path : String) return Boolean is
+        (Learnt.Contains (Key) and then Learnt (Key) = Path);
+
+      function Lesson_Of (M : Message; N : Positive) return Mail_Verdict.Lesson is
+         Key     : constant String := To_String (M.Key);
+         Path    : constant String := To_String (Classes (N).Path);
+         Given   : Natural := 0;
+         Sure_Of : Float := 0.0;
+      begin
+         if not Learnt.Contains (Key) then
+            Mail_Som.Classify (Model.all, Features_For (Key, To_String (M.Path)).all,
+                               Given, Sure_Of);
+         end if;
+         return Mail_Verdict.Lesson_For
+           (Moved => Moved (Key, Path),
+            Here  => Learnt_Here (Key, Path),
+            Right => Given = N,
+            --  Taken for junk, and yet read in In: brought back from Junk.
+            Stays => Classes (N).What = Inbox
+              and then not (Given > 0 and then Given = Junk_At and then Sure_Of >= Sure));
+      end Lesson_Of;
    begin
       if In_Path = "" then
          Leave_All (Messages);
          return;
       end if;
 
+      Read_Learnt (Dir & "/learnt");
+      Read_Filed (Dir & "/filed");
+      for M of Messages loop
+         Asking.Include (Key_At (To_String (M.Path)), "");
+      end loop;
+
       --  What each mailbox holds, a stable part of it when it is large.
       declare
+         Found : Class_Vectors.Vector;
          Limit : constant Positive := Positive'Max
            (100, Natural'Min (Most, Most_Total / Natural'Max (1, Natural (All_Classes.Length))));
       begin
@@ -492,8 +573,30 @@ package body Mail_Filing is
             begin
                Gather (To_String (C.Path), C.What = Inbox, Everything);
                for M of Everything loop
-                  if Taken (To_String (M.Key), Natural (Everything.Length), Limit) then
+                  --  One in In that is asked about, though read, is still to
+                  --  be filed: not yet mail that stays there.
+                  if Taken (To_String (M.Key), Natural (Everything.Length), Limit)
+                    and then not (C.What = Inbox
+                                  and then Asking.Contains (To_String (M.Key)))
+                  then
                      Kept.Held.Append (M);
+                  end if;
+               end loop;
+               Choose (To_String (C.Path), Kept.Held);
+               Found.Append (Kept);
+            end;
+         end loop;
+         for C of Found loop
+            declare
+               Kept : Class := C;
+            begin
+               Kept.Held.Clear;
+               for M of C.Held loop
+                  if Chosen.Contains (To_String (M.Key))
+                    and then Chosen (To_String (M.Key)) = To_String (C.Path)
+                  then
+                     Kept.Held.Append (M);
+                     Chosen.Exclude (To_String (M.Key));  -- twice in it: once
                   end if;
                end loop;
                if Natural (Kept.Held.Length) >= Least then
@@ -521,8 +624,8 @@ package body Mail_Filing is
       Same := Model /= null
         and then Read_File (Dir & "/classes") = To_String (Paths)
         and then Mail_Som.Class_Count (Model.all) = Natural (Classes.Length);
-      if Same then
-         Read_Learnt (Dir & "/learnt");
+      if not Same then
+         Learnt.Clear;
       end if;
 
       --  The lessons: messages not learnt yet, or learnt in another mailbox.
@@ -531,15 +634,18 @@ package body Mail_Filing is
       begin
          for C of Classes loop
             for M of C.Held loop
-               if not Learnt.Contains (To_String (M.Key))
-                 or else Learnt (To_String (M.Key)) /= To_String (C.Path)
+               if Moved (To_String (M.Key), To_String (C.Path))
+                 or else not Learnt_Here (To_String (M.Key), To_String (C.Path))
                then
                   Lessons := Lessons + 1;
                end if;
             end loop;
          end loop;
          if not Same
-           or else Lessons > Natural'Max (Retrain_Least, Total / 4)
+           or else Mail_Verdict.Retrain_Due
+             (Since   => Natural'Max (0, Lines - Mail_Som.Trained_Count (Model.all)),
+              Lessons => Lessons,
+              Total   => Total)
          then
             --  Trained anew, on everything.
             declare
@@ -575,6 +681,7 @@ package body Mail_Filing is
                Mail_Som.Save (Model.all, Dir & "/model");
                Write_File (Dir & "/classes", To_String (Paths));
                Write_File (Dir & "/learnt", To_String (Text));
+               Write_File (Dir & "/filed", "");
                Compact (Wanted);
                Count := K;
                Mail_Log.Write ("filing: trained, " & Mail_Som.Summary (Model.all));
@@ -582,20 +689,23 @@ package body Mail_Filing is
          elsif Lessons > 0 then
             --  One lesson each.
             declare
-               Text : Unbounded_String;
+               Text, Filed_Text : Unbounded_String;
             begin
                for N in 1 .. Natural (Classes.Length) loop
                   for M of Classes (N).Held loop
                      declare
                         Key  : constant String := To_String (M.Key);
                         Path : constant String := To_String (Classes (N).Path);
+                        What : constant Mail_Verdict.Lesson :=
+                          Lesson_Of (M, N);
                      begin
-                        if not Learnt.Contains (Key) or else Learnt (Key) /= Path then
+                        if What /= Mail_Verdict.None then
                            Mail_Som.Adapt
                              (Model.all, Features_For (Key, To_String (M.Path)).all, N,
-                              (if Learnt.Contains (Key) then Correction_Rate
+                              (if What = Mail_Verdict.Correction then Correction_Rate
                                else Newcomer_Rate),
-                              Until_Right => Learnt.Contains (Key));
+                              Until_Sure => (if What = Mail_Verdict.Correction then Sure else 0.0));
+                           Filed_In.Exclude (Key);
                            Append (Text, Key & Tab & Path & LF);
                            Count := Count + 1;
                         end if;
@@ -605,6 +715,10 @@ package body Mail_Filing is
                Save_Caches;
                Mail_Som.Save (Model.all, Dir & "/model");
                Append_To (Dir & "/learnt", To_String (Text));
+               for C in Filed_In.Iterate loop
+                  Append (Filed_Text, Text_Maps.Key (C) & Tab & Text_Maps.Element (C) & LF);
+               end loop;
+               Write_File (Dir & "/filed", To_String (Filed_Text));
             end;
          end if;
       end;
@@ -614,36 +728,36 @@ package body Mail_Filing is
       end if;
 
       --  The messages asked about.
-      for M of Messages loop
-         exit when Channel.Stopped;
-         declare
-            Path : constant String := To_String (M.Path);
-            Slash : constant Natural := Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward);
-            Key  : constant String :=
-              (if Slash > Path'First
-               then Key_For (Dirs.Containing_Directory (Path (Path'First .. Slash - 1)),
-                             Path (Path'First .. Slash - 1),
-                             Path (Slash + 1 .. Path'Last))
-               else "");
-            Class_Of : Natural := 0;
-            Sure_Of  : Float := 0.0;
-         begin
-            if Key /= "" then
-               Mail_Som.Classify (Model.all, Features_For (Key, Path).all,
-                                  Class_Of, Sure_Of);
-            end if;
-            if Move_Allowed and then Class_Of > 0
-              and then Classes (Class_Of).What = Filed
-              and then Sure_Of >= Sure
-              and then Classes (Class_Of).Folder /= M.Folder
-            then
-               Channel.Put ("=" & Tab & To_String (M.Folder) & Tab & To_String (M.Id)
-                            & Tab & To_String (Classes (Class_Of).Folder));
-            else
-               Channel.Put ("?" & Tab & To_String (M.Folder) & Tab & To_String (M.Id));
-            end if;
-         end;
-      end loop;
+      declare
+         New_Filed : Unbounded_String;
+      begin
+         for M of Messages loop
+            exit when Channel.Stopped;
+            declare
+               Path : constant String := To_String (M.Path);
+               Key  : constant String := Key_At (Path);
+               Class_Of : Natural := 0;
+               Sure_Of  : Float := 0.0;
+            begin
+               if Key /= "" then
+                  Mail_Som.Classify (Model.all, Features_For (Key, Path).all,
+                                     Class_Of, Sure_Of);
+               end if;
+               if Move_Allowed and then Class_Of > 0
+                 and then Classes (Class_Of).What = Filed
+                 and then Sure_Of >= Sure
+                 and then Classes (Class_Of).Folder /= M.Folder
+               then
+                  Channel.Put ("=" & Tab & To_String (M.Folder) & Tab & To_String (M.Id)
+                               & Tab & To_String (Classes (Class_Of).Folder));
+                  Append (New_Filed, Key & Tab & To_String (Classes (Class_Of).Path) & LF);
+               else
+                  Channel.Put ("?" & Tab & To_String (M.Folder) & Tab & To_String (M.Id));
+               end if;
+            end;
+         end loop;
+         Append_To (Dir & "/filed", To_String (New_Filed));
+      end;
       Save_Caches;
       Mail_Som.Free (Model);
    exception

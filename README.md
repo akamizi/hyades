@@ -68,10 +68,11 @@ original author. These are the changes since the fork:
   the log come out 0600 and directories 0700, subprocesses included; a
   temporary file is synced before its rename and the directory after it,
   so a power loss loses neither the content nor the name.
-- **Proved and checked**: the SPARK contracts in mail decoding, text and
-  search are tightened and all 737 checks are proved with GNATprove
-  (`make prove`), and contracts are checked at runtime too (-gnata), so a
-  broken precondition raises instead of passing silently.
+- **Proved and checked**: the SPARK contracts in mail decoding, text,
+  search and the decisions of the filters are tightened and all 768 checks
+  are proved with GNATprove (`make prove`), and contracts are checked at
+  runtime too (-gnata), so a broken precondition raises instead of passing
+  silently.
 - **Releases on GitHub**: every push and every pull request is built,
   tested and proved on GitHub Actions, every push and tag is mirrored to
   Codefloe, every tag publishes an AppImage tried on Ubuntu, Fedora and
@@ -243,16 +244,17 @@ At first you file your mail by hand, moving messages from In into your
 mailboxes as you always did. A mailbox takes part once it holds ten
 messages; then new mail like them goes there. The map moves a message only
 when it is sure enough: how sure, it measures on one message in five that
-it keeps out of its training and then asks about. When it is unsure, or
+it keeps out of its training and then asks about. Mail unlike anything it
+has learnt it does not judge: the junk score is 50. When it is unsure, or
 takes a message for one that stays in In, the message stays in In.
 
 When it is wrong, correct it: move the message where it belongs. A move by
 hand is a lesson, learnt a few seconds after the last move, and the map is
 taught again with that message until it would put it there itself. New
 messages in a mailbox are learnt the same way, more lightly; when many
-have come, or a mailbox joins or leaves, the map is trained anew on
-everything, which takes from a second to half a minute for a few thousand
-messages, in the background.
+have come since the last training, or a mailbox joins or leaves, the map
+is trained anew on everything, which takes from a second to half a minute
+for a few thousand messages, in the background.
 
 Junk mail is the same map's work (Tools > Options > Junk Mail, off at
 first): the junk mailbox is one of its classes. What arrives in an

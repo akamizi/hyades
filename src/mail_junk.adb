@@ -123,26 +123,13 @@ package body Mail_Junk is
          return False;
    end Score;
 
-   --  The Message-ID, or else a digest of what follows the header, which
-   --  the junk score never changes.
    function Key_Of (Path : String) return String is
-      Head : constant String := Read_File (Path, 64 * 1024);
-      Id   : constant String :=
-        Clean (Trimmed (Mail_Header.Field (Head, "message-id")));
+      Raw : constant String := Read_File (Path, Scored_Bytes);
+      Id  : constant String :=
+        Clean (Trimmed (Mail_Header.Field (Raw, "message-id")));
    begin
-      if Id /= "" then
-         return Id;
-      end if;
-      declare
-         Whole : constant String := Read_File (Path);
-         Cut   : Natural := Ada.Strings.Fixed.Index (Whole, LF & LF);
-      begin
-         if Cut = 0 then
-            Cut := Ada.Strings.Fixed.Index (Whole, CR & LF & CR & LF);
-         end if;
-         return "sha1:" & GNAT.SHA1.Digest
-           (if Cut = 0 then Whole else Whole (Cut .. Whole'Last));
-      end;
+      return (if Id = "" then "-" else Id) & " sha1:"
+        & GNAT.SHA1.Digest (Mail_Som.Image (Mail_Som.Features_Of (Raw)));
    end Key_Of;
 
 end Mail_Junk;

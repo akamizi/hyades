@@ -4,6 +4,7 @@
 
 with Ada.Command_Line;
 with Ada.Directories;
+with Ada.Streams.Stream_IO;
 with Ada.Text_IO; use Ada.Text_IO;
 
 with Mail_Som; use Mail_Som;
@@ -42,6 +43,13 @@ procedure Som_Test is
       & LF
       & Words (T).all & " number" & N'Image & " " & Words (T).all & LF);
 
+   Strangers : constant array (1 .. 3) of access constant String :=
+     [new String'(""),
+      new String'("From: clerk@bank.example" & LF & "Subject: statement" & LF & LF
+                  & "account balance transfer interest quarterly" & LF),
+      new String'("From: coach@club.example" & LF & "Subject: training" & LF & LF
+                  & "match referee pitch tuesday boots" & LF)];
+
    function Never return Boolean is (False);
 
    Per_Topic : constant := 40;
@@ -51,6 +59,16 @@ procedure Som_Test is
    Sure      : Float;
    K         : Natural := 0;
    Path      : constant String := "obj/som_test.model";
+
+   procedure Overwrite (At_Byte : Positive; Value : Integer) is
+      package Bytes renames Ada.Streams.Stream_IO;
+      File : Bytes.File_Type;
+   begin
+      Bytes.Open (File, Bytes.Append_File, Path);
+      Bytes.Set_Index (File, Bytes.Positive_Count (At_Byte));
+      Integer'Write (Bytes.Stream (File), Value);
+      Bytes.Close (File);
+   end Overwrite;
 begin
    for T in Topic loop
       for N in 1 .. Per_Topic loop
@@ -76,6 +94,12 @@ begin
       Expect (Class = Topic'Pos (T) + 1, "a new " & T'Image & " message classed");
       Expect (Sure > 0.5, "sure of a new " & T'Image & " message");
    end loop;
+   --  Mail like none of it, and none at all: nothing to be sure of.
+   for Text of Strangers loop
+      Classify (M.all, Features_Of (Text.all), Class, Sure);
+      Expect (Sure = 0.0, "not sure of mail of a new kind");
+      Expect (Junk_Score (M.all, Features_Of (Text.all)) = 50, "nor of it as junk");
+   end loop;
    Expect (Junk_Score (M.all, Features_Of (Mail (Shop, 1001))) > 50, "junk scored high");
    Expect (Junk_Score (M.all, Features_Of (Mail (Family, 1001))) < 50, "good mail scored low");
 
@@ -83,9 +107,10 @@ begin
    declare
       Odd : constant Counts := Features_Of (Mail (Family, 2000));
    begin
-      Adapt (M.all, Odd, Topic'Pos (Lists) + 1, 0.1, Until_Right => True);
+      Adapt (M.all, Odd, Topic'Pos (Lists) + 1, 0.1, Until_Sure => 0.75);
       Classify (M.all, Odd, Class, Sure);
-      Expect (Class = Topic'Pos (Lists) + 1, "a correction learnt");
+      Expect (Class = Topic'Pos (Lists) + 1 and then Sure >= 0.75,
+              "a correction learnt");
    end;
 
    Save (M.all, Path);
@@ -105,6 +130,13 @@ begin
       end loop;
       Expect (Score_File (Path, Mail (Shop, 4000)) > 50, "Score_File reads the model");
    end if;
+   --  A label and a likeness that cannot be, where the file has them.
+   Save (M.all, Path);
+   Overwrite (At_Byte => 43, Value => 99);
+   Expect (Load (Path) = null, "a label of no class refused");
+   Save (M.all, Path);
+   Overwrite (At_Byte => 39, Value => -1);
+   Expect (Load (Path) = null, "a likeness that is no number refused");
    Free (M);
    Free (Again);
    Ada.Directories.Delete_File (Path);

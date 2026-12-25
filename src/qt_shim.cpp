@@ -6198,6 +6198,7 @@ class Interface {
     refresh(r.target);
     refresh(r.source);
     refreshReport();
+    relearn();
   }
 
   QString accountPath() const { return dataPath("accounts.gpg"); }

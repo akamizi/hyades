@@ -18,6 +18,8 @@
 
 with Ada.Strings.Unbounded;
 
+with Mail_Verdict;
+
 package Mail_Som is
 
    Dim : constant := 4096;
@@ -60,11 +62,16 @@ package Mail_Som is
       return Model_Access;
 
    function Class_Count (M : Model) return Natural;
+
+   --  The messages of the last training: lessons since are not counted.
+   function Trained_Count (M : Model) return Natural;
+
    function Junk_Class (M : Model) return Natural;
 
    --  The class of the nearest neuron, and how sure: the share of held-out
-   --  messages at about this margin that were right. Class 0 when the model
-   --  cannot tell.
+   --  messages at about this margin that were right, 0.0 for a message like
+   --  none of them (Mail_Verdict.Familiar). Class 0 when the model cannot
+   --  tell.
    procedure Classify
      (M : Model; C : Counts; Class : out Natural; Confidence : out Float);
 
@@ -72,16 +79,17 @@ package Mail_Som is
    --  confidence then, 50 - 50 times it otherwise. -1 with no junk class.
    function Junk_Score (M : Model; C : Counts) return Integer;
 
-   --  One message's lesson, Rate 0.0 .. 1.0. Until_Right: again, at most
-   --  20 times, until the nearest neuron is of Class: a correction by hand
-   --  is learnt, not only heard.
+   --  One message's lesson, Rate 0.0 .. 1.0. Until_Sure > 0.0: again, at
+   --  most 20 times, until the nearest neuron is of Class and Classify is
+   --  that sure of it, or as sure as it ever is: a correction by hand is
+   --  learnt, not only heard.
    procedure Adapt (M : in out Model; C : Counts; Class : Positive;
-                    Rate : Float; Until_Right : Boolean := False);
+                    Rate : Float; Until_Sure : Float := 0.0);
 
    --  Written whole to Path & ".new", then renamed over Path.
    procedure Save (M : Model; Path : String);
 
-   --  null when there is none or it cannot be read.
+   --  null when there is none, it cannot be read or it makes no sense.
    function Load (Path : String) return Model_Access;
 
    procedure Free (M : in out Model_Access);
@@ -96,7 +104,7 @@ package Mail_Som is
 
 private
 
-   type Float_Array is array (Positive range <>) of Float;
+   subtype Float_Array is Mail_Verdict.Float_Array;
    type Float_Access is access Float_Array;
    type Natural_Array is array (Positive range <>) of Natural;
    type Natural_Access is access Natural_Array;
@@ -111,6 +119,7 @@ private
       Idf        : Float_Access;    -- Dim
       Edge, Prob : Float_Access;    -- the confidence by margin, Bins of it
       Bins       : Natural := 0;
+      Floor      : Float := 0.0;    -- the least cosine of familiar mail
       Trained    : Natural := 0;    -- samples, for Summary
       Right      : Natural := 0;    -- held-out ones classed right
       Held       : Natural := 0;

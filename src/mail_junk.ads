@@ -13,8 +13,10 @@ package Mail_Junk is
    --  Into, when there is no map yet, no junk in it, or a failure.
    function Score (In_Path, From, Into : String) return Boolean;
 
-   --  What a message is known by while it moves: its Message-ID, or else a
-   --  digest of what follows its header. Mail_Filing learns by it.
+   --  What a message is known by while it moves: its Message-ID and a digest
+   --  of the features the map sees in it. The sender chooses the Message-ID,
+   --  so it alone would let one message pass for another; the features do
+   --  not change with the junk score. Mail_Filing learns by it.
    function Key_Of (Path : String) return String;
 
 end Mail_Junk;
