@@ -730,7 +730,7 @@ class Filing:
 
     BOXES = ("Alpha", "Beta", "Gamma", "INBOX", "Junk")
 
-    def __init__(self, seed, each=40):
+    def __init__(self, seed, each=40, other=0):
         self.random = random.Random(seed)
         self.root = tempfile.mkdtemp(dir=PLACE)
         self.count = 0
@@ -739,6 +739,13 @@ class Filing:
                 os.makedirs(f"{self.root}/Mail/Acc/{name}/{part}")
             for n in range(each):
                 self.put(name, self.mail(name, f"{name}{n}@x"))
+            if other:       # a second account, Bcc
+                shutil.copytree(f"{self.root}/Mail/Acc/{name}",
+                                f"{self.root}/Mail/Bcc/{name}",
+                                ignore=lambda _, files: [
+                                    f for f in files if f.startswith("imap")])
+                for n in range(other):
+                    self.put(name, self.mail(name), account="Bcc")
 
     @staticmethod
     def word(kind, n):
@@ -754,9 +761,9 @@ class Filing:
                 f"Message-ID: <{ident or r.random()}>\n"
                 f"Subject: {word(kind, r.randrange(60))}\n\n{body}\n")
 
-    def put(self, name, text, seen=True):
+    def put(self, name, text, seen=True, account="Acc"):
         self.count += 1
-        path = (f"{self.root}/Mail/Acc/{name}/cur/imap.7.{self.count}:2,"
+        path = (f"{self.root}/Mail/{account}/{name}/cur/imap.7.{self.count}:2,"
                 + "S" * seen)
         with open(path, "w") as file:
             file.write(text)
@@ -852,6 +859,24 @@ def test_filing_small():
            seen == [50, 0, 0], seen)
 
 
+def test_filing_two_accounts():
+    home = Filing(5, each=10, other=100)
+
+    def kept():
+        with open(f"{home.root}/.local/share/Hyades/som/features") as file:
+            return len(file.readlines())
+
+    home.run()
+    expect("training one account keeps what the other's mail came to",
+           kept() == 550, kept())
+    for name in home.BOXES:     # Bcc: ten left in each, none in Gamma
+        paths = sorted(glob.glob(f"{home.root}/Mail/Bcc/{name}/cur/*"))
+        for path in paths[0 if name == "Gamma" else 10:]:
+            os.remove(path)
+    home.run()
+    expect("what left every mailbox is forgotten", kept() == 90, kept())
+
+
 def test_filing_same_id():
     home = Filing(3)
     text = home.mail("Alpha", "twice@x")
@@ -893,7 +918,7 @@ try:
                  test_flags_change_meanwhile, test_from, test_dates,
                  test_signatures, test_jmap_send, test_queue_sent,
                  test_filing_unknown, test_filing_retrained, test_filing_same_id,
-                 test_filing_small,
+                 test_filing_small, test_filing_two_accounts,
                  lambda: test_filing_corrected("Beta"),
                  lambda: test_filing_corrected("INBOX"))))
 finally:

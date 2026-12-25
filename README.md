@@ -242,9 +242,11 @@ are, by itself, as you would have moved it.
 
 At first you file your mail by hand, moving messages from In into your
 mailboxes as you always did. A mailbox takes part once it holds ten
-messages; then new mail like them goes there. The map moves a message only
-when it is sure enough: how sure, it measures on one message in five that
-it keeps out of its training and then asks about. Mail unlike anything it
+messages. The map moves a message only when it is sure enough: how sure,
+it measures on one message in five that it keeps out of its training and
+then asks about. It needs twenty of those before it moves anything, so
+about a hundred messages in all the mailboxes taking part, the read ones
+in In and the junk included. Then new mail like them goes there. Mail unlike anything it
 has learnt it does not judge: the junk score is 50. When it is unsure, or
 takes a message for one that stays in In, the message stays in In.
 

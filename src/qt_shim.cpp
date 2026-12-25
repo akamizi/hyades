@@ -9875,8 +9875,8 @@ class Interface {
     static const QStringList all = {
         "Drag a Wazoo tab (Mailboxes, Signatures, Address Book...) onto another group, or "
         "onto the empty area, to arrange the tool windows as you like.",
-        "Filters by similarity learn from you: move ten messages into a mailbox by hand, "
-        "and new mail like them goes there by itself.",
+        "Filters by similarity learn from you: move messages into your mailboxes by hand, at "
+        "least ten in each and a hundred in all, and new mail like them goes there by itself.",
         "Message > Change > Queueing sends a queued message on or after a date and time.",
         "Ctrl+, on a To line completes the name you began into its address book entry.",
         "Find Messages has Save Search: Edit > Find > Find Messages Using runs it again.",

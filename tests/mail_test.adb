@@ -15,9 +15,11 @@
 --    sent <text>           Text queued for the Sent mailbox of Acc
 --    filing <file>...      the mail of Acc learnt, then these messages of
 --                          its In filed: into Alpha, Beta or Gamma;
---                          their numbers come first
+--                          their numbers come first; the mail of
+--                          Bcc, if there is any, is learnt too
 
 with Ada.Command_Line;      use Ada.Command_Line;
+with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Ada.Text_IO;           use Ada.Text_IO;
@@ -124,9 +126,10 @@ procedure Mail_Test is
    end Send;
 
    procedure Filing is
-      function Number (Mailbox : String) return String is
+      function Number (Mailbox : String; Account : String := "Acc") return String is
          Path : constant String :=
-           Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Acc/" & Mailbox;
+           Ada.Environment_Variables.Value ("HYADES_MAIL")
+           & "/" & Account & "/" & Mailbox;
       begin
          for I in int range 0 .. 100 loop
             if Mail_Folders.Path_Of (I) = Path then
@@ -144,13 +147,24 @@ procedure Mail_Test is
       Buffer  : aliased String (1 .. 65536);
       Running : int := 1;
       N       : int;
+
+      procedure Learn (Account : String) is
+      begin
+         Append (Config, "A" & LF
+                 & "F" & Tab & Number ("Alpha", Account) & LF
+                 & "F" & Tab & Number ("Beta", Account) & LF
+                 & "F" & Tab & Number ("Gamma", Account) & LF
+                 & "I" & Tab & Number ("INBOX", Account) & LF
+                 & "J" & Tab & Number ("Junk", Account) & LF);
+      end Learn;
    begin
-      Append (Config, "M" & Tab & "1" & LF & "A" & LF
-              & "F" & Tab & Number ("Alpha") & LF
-              & "F" & Tab & Number ("Beta") & LF
-              & "F" & Tab & Number ("Gamma") & LF
-              & "I" & Tab & Number ("INBOX") & LF
-              & "J" & Tab & Number ("Junk") & LF);
+      Append (Config, "M" & Tab & "1" & LF);
+      if Ada.Directories.Exists
+        (Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Bcc")
+      then
+         Learn ("Bcc");
+      end if;
+      Learn ("Acc");
       for K in 2 .. Argument_Count loop
          Append (Config, "C" & Tab & Number ("INBOX") & Tab & K'Image & Tab
                  & Argument (K) & LF);

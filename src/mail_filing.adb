@@ -280,12 +280,33 @@ package body Mail_Filing is
       New_Features := Null_Unbounded_String;
    end Save_Caches;
 
-   --  The features file again with only Wanted's keys, when it holds more
-   --  than twice as many: what left every mailbox is forgotten.
-   procedure Compact (Wanted : Text_Maps.Map) is
-      Kept : Unbounded_String;
-      Old  : Feature_Maps.Map;
+   --  The features file again with only the keys some account has learnt,
+   --  when it holds more than twice as many: what left every mailbox is
+   --  forgotten. All the accounts share the file.
+   procedure Compact is
+      Wanted : Text_Maps.Map;
+      Kept   : Unbounded_String;
+      Old    : Feature_Maps.Map;
+
+      procedure Learnt_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) > 0 then
+            Wanted.Include (To_String (A), "");
+         end if;
+      end Learnt_Line;
+
+      procedure Read_Learnt is new For_Lines (Learnt_Line);
+
+      procedure Look (Item : Dirs.Directory_Entry_Type) is
+      begin
+         if Dirs.Simple_Name (Item) not in "." | ".." then
+            Read_Learnt (Dirs.Full_Name (Item) & "/learnt");
+         end if;
+      end Look;
    begin
+      Dirs.Search (Root, "", [Dirs.Directory => True, others => False], Look'Access);
       if Natural (Features.Length) <= 2 * Natural (Wanted.Length) + 100 then
          return;
       end if;
@@ -651,7 +672,6 @@ package body Mail_Filing is
             declare
                Samples : Mail_Som.Sample_Array (1 .. Total);
                K       : Natural := 0;
-               Wanted  : Text_Maps.Map;
                Text    : Unbounded_String;
             begin
                for N in 1 .. Natural (Classes.Length) loop
@@ -662,7 +682,6 @@ package body Mail_Filing is
                        (Data    => Features_For (To_String (M.Key), To_String (M.Path)),
                         Class   => N,
                         Holdout => Held_Out (To_String (M.Key)));
-                     Wanted.Include (To_String (M.Key), "");
                      Append (Text, To_String (M.Key) & Tab
                              & To_String (Classes (N).Path) & LF);
                   end loop;
@@ -682,7 +701,7 @@ package body Mail_Filing is
                Write_File (Dir & "/classes", To_String (Paths));
                Write_File (Dir & "/learnt", To_String (Text));
                Write_File (Dir & "/filed", "");
-               Compact (Wanted);
+               Compact;
                Count := K;
                Mail_Log.Write ("filing: trained, " & Mail_Som.Summary (Model.all));
             end;
