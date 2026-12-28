@@ -1326,7 +1326,11 @@ class Interface {
   }
 
   void rereadFolders(bool changed = false) {
-    if (cb_.rescan() == 0 && !changed) return;
+    if (cb_.rescan() == 0 && !changed) {
+      // The same mailboxes, but the check may have learnt what they are.
+      for (QTreeWidgetItemIterator it(mail_tree_); *it; ++it) setTreeIcon(*it);
+      return;
+    }
     loadFolders();
     fillTree();
     fillFolderMenus();
@@ -1374,6 +1378,18 @@ class Interface {
     }
   }
 
+  void setTreeIcon(QTreeWidgetItem *item) {
+    const int i = item->data(0, Qt::UserRole).toInt();
+    const QString name = folders[i].name;
+    const int role = cb_.role_of(i);
+    item->setIcon(0, icons->tree(hasChildren(i) || !cb_.has_box(i) ? TreeFolder
+                                 : name == "In" ? TreeIn
+                                 : name == "Out" || role == RoleSent ? TreeOut
+                                 : name == "Junk" || role == RoleJunk ? TreeJunk
+                                 : name == "Trash" || role == RoleTrash ? TreeTrash
+                                                   : TreeMailbox));
+  }
+
   void fillTree() {
     mail_tree_->clear();
     QList<QTreeWidgetItem *> parents;
@@ -1394,13 +1410,7 @@ class Interface {
                                                              QPalette::Text));
       if (parents.isEmpty()) mail_tree_->addTopLevelItem(item);
       else parents.last()->addChild(item);
-      const int role = cb_.role_of(i);
-      item->setIcon(0, icons->tree(hasChildren(i) || !cb_.has_box(i) ? TreeFolder
-                                   : name == "In" ? TreeIn
-                                   : name == "Out" || role == RoleSent ? TreeOut
-                                   : name == "Junk" || role == RoleJunk ? TreeJunk
-                                   : name == "Trash" || role == RoleTrash ? TreeTrash
-                                                     : TreeMailbox));
+      setTreeIcon(item);
       if (hasChildren(i)) parents << item;
     }
     mail_tree_->expandAll();
