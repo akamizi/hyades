@@ -12,6 +12,7 @@
 --    outcome <file>        the line on the message's signature
 --    decrypt <file>        the same for an encrypted one, and its text
 --    send <port> <file>    sent through the JMAP server on localhost
+--    roles                 each mailbox of Acc with a role on its server
 --    sent <text>           Text queued for the Sent mailbox of Acc
 --    filing <file>...      the mail of Acc learnt, then these messages of
 --                          its In filed: into Alpha, Beta or Gamma;
@@ -185,6 +186,26 @@ procedure Mail_Test is
       end loop;
    end Filing;
 
+   procedure Roles is
+      Prefix : constant String :=
+        Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Acc/";
+      Names  : constant array (int range 1 .. 3) of Unbounded_String :=
+        [To_Unbounded_String ("sent"), To_Unbounded_String ("junk"),
+         To_Unbounded_String ("trash")];
+   begin
+      for I in int range 0 .. 100 loop
+         declare
+            Path : constant String := Mail_Folders.Path_Of (I);
+            Role : constant int := Mail_Folders.Role_Of (I);
+         begin
+            if Role /= 0 then
+               Put_Line (Path (Path'First + Prefix'Length .. Path'Last) & " "
+                         & To_String (Names (Role)));
+            end if;
+         end;
+      end loop;
+   end Roles;
+
    procedure Date (Value : String) is
       Minutes : Long_Long_Integer;
       Text    : String (1 .. 40);
@@ -235,6 +256,8 @@ begin
       Put_Line (Mail_Pgp.Decrypted (Contents (Argument (2)).all));
    elsif Action = "filing" then
       Filing;
+   elsif Action = "roles" then
+      Roles;
    elsif Action = "send" then
       Send (Argument (2), Argument (3));
    elsif Action = "sent" then

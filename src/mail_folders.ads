@@ -45,6 +45,15 @@ package Mail_Folders is
    function Has_Box (Folder : int) return int
    with Convention => C;
 
+   --  What the last check found the mailbox to be on its account's server:
+   --  0 nothing special, 1 the sent mail, 2 the junk, 3 the trash.
+   function Role_Of (Folder : int) return int
+   with Convention => C;
+
+   --  The empty file that marks a mailbox's directory with its role: "sent",
+   --  "junk" or "trash". Mail_Imap keeps it.
+   function Role_File (Role : String) return String;
+
    --  An account's folder as "persona<TAB>place", the place relative to the
    --  account and "" for the account's own line. Returns its length, at most
    --  Cap; 0 for an invalid folder or no room.

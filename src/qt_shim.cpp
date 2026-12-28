@@ -122,6 +122,7 @@ struct Callbacks {
   gd_make_folder_fn change_folder;
   gd_can_hold_fn forget;
   gd_can_hold_fn has_box;
+  gd_can_hold_fn role_of;
   gd_place_fn place;
   gd_find_start_fn imap_create;
   gd_find_start_fn book_start;
@@ -707,6 +708,9 @@ struct Folder {
   QString name;
   int depth;
 };
+
+// What Mail_Folders.Role_Of says of a mailbox on an account's server.
+enum { RoleSent = 1, RoleJunk = 2, RoleTrash = 3 };
 
 QList<Folder> folders;  // by number, which never changes while running
 QList<int> shown;       // the numbers in the order of the tree
@@ -1390,11 +1394,12 @@ class Interface {
                                                              QPalette::Text));
       if (parents.isEmpty()) mail_tree_->addTopLevelItem(item);
       else parents.last()->addChild(item);
+      const int role = cb_.role_of(i);
       item->setIcon(0, icons->tree(hasChildren(i) || !cb_.has_box(i) ? TreeFolder
-                                   : name == "In"    ? TreeIn
-                                   : name == "Out"   ? TreeOut
-                                   : name == "Junk"  ? TreeJunk
-                                   : name == "Trash" ? TreeTrash
+                                   : name == "In" ? TreeIn
+                                   : name == "Out" || role == RoleSent ? TreeOut
+                                   : name == "Junk" || role == RoleJunk ? TreeJunk
+                                   : name == "Trash" || role == RoleTrash ? TreeTrash
                                                      : TreeMailbox));
       if (hasChildren(i)) parents << item;
     }
@@ -1429,7 +1434,8 @@ class Interface {
     if (name.endsWith(" (unsubscribed)")) name.chop(15);
     const bool local = account >= 0 && folders[account].name == "Local";
     if (local && (name == "Out" || name == "Trash")) return 2;
-    if (!local && trash.contains(name.toLower())) return 2;
+    if (!local && (cb_.role_of(i) == RoleTrash || trash.contains(name.toLower())))
+      return 2;
     if (local ? name == "Junk" : i == junk) return 1;
     return 0;
   }
@@ -4339,14 +4345,16 @@ class Interface {
     return -1;
   }
 
-  // The account's junk mailbox on the server, by the names Check_Account in
-  // mail_imap.adb knows it by; -1 for Local or an account without one.
+  // The account's junk mailbox on the server: the one the last check found it
+  // to be or, before a check has, by the names Check_Account in mail_imap.adb
+  // knows it by; -1 for Local or an account without one.
   int junkFolder(int folder) {
     static const QStringList names{"junk", "spam", "spamverdacht", "junk email",
                                    "junk e-mail", "junk mail"};
     const int account = accountOf(folder);
     if (account < 0 || folders[account].name == "Local") return -1;
     bool inside = false;
+    int named = -1;
     for (int i : shown) {
       if (i == account) {
         inside = true;
@@ -4355,13 +4363,15 @@ class Interface {
       if (!inside) continue;
       if (folders[i].depth == 0) break;
       if (!cb_.has_box(i)) continue;
+      if (cb_.role_of(i) == RoleJunk) return i;
+      if (named >= 0) continue;
       char buf[1024];
       const int n = cb_.place(i, buf, sizeof buf);
       QString leaf = QString::fromUtf8(buf, qMax(0, n)).section('\t', 1).section('/', -1);
       if (leaf.endsWith(".sbd")) leaf.chop(4);
-      if (names.contains(leaf.toLower())) return i;
+      if (names.contains(leaf.toLower())) named = i;
     }
-    return -1;
+    return named;
   }
 
   // From the X-GrumpyDove-Junk header Mail_Junk wrote on arrival, 0 .. 1;
@@ -6019,7 +6029,8 @@ class Interface {
         hiding = folders[i].depth;
         continue;
       }
-      if (cb_.has_box(i) && !special.contains(name.toLower())) boxes << i;
+      if (cb_.has_box(i) && cb_.role_of(i) == 0 && !special.contains(name.toLower()))
+        boxes << i;
     }
     return boxes;
   }
@@ -10568,7 +10579,8 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
            gd_rescan_fn rescan, gd_shown_at_fn shown_at,
            gd_can_hold_fn can_hold, gd_make_folder_fn make_folder,
            gd_can_hold_fn can_change, gd_make_folder_fn change_folder,
-           gd_can_hold_fn forget, gd_can_hold_fn has_box, gd_place_fn place,
+           gd_can_hold_fn forget, gd_can_hold_fn has_box,
+           gd_can_hold_fn role_of, gd_place_fn place,
            gd_find_start_fn imap_create, gd_find_start_fn book_start,
            gd_find_poll_fn book_poll, gd_place_fn book_list,
            gd_queue_sent_fn queue_sent, gd_text_fn html, gd_text_fn images,
@@ -10606,7 +10618,7 @@ extern "C" int gd_run(gd_folder_fn folder, gd_open_fn open, gd_cell_fn cell,
                   find_poll, find_cancel, id_named, claim, send_done,
                   send_start, send_poll, imap_start, imap_poll, absorb,
                   rescan, can_hold, make_folder, can_change, change_folder, forget,
-                  has_box, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
+                  has_box, role_of, place, imap_create, book_start, book_poll, book_list, queue_sent, html, images, attachments, path,
                   unread, status, send_at, due, purge, set_trash, star});
     QTimer::singleShot(0, [] {
       logf("usable window after %lld ms", since_start_ms());

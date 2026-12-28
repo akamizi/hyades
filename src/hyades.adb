@@ -121,6 +121,7 @@ begin
       Change      => Mail_Folders.Change_Folder'Access,
       Forget      => Mail_Boxes.Forget'Access,
       Has_Box     => Mail_Folders.Has_Box'Access,
+      Role_Of     => Mail_Folders.Role_Of'Access,
       Place       => Mail_Folders.Place'Access,
       Imap_Create => Mail_Imap.Create'Access,
       Book_Start  => Mail_Carddav.Start'Access,

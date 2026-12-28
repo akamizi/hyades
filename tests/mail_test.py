@@ -58,6 +58,9 @@ class Server:
         self.boxes = {k.replace("__", "/"): v for k, v in boxes.items()}
         self.refuse_body = set()    # UIDs whose BODY gets a NO
         self.refuse_select = set()  # mailboxes that cannot be selected
+        self.roles = {}             # mailbox: its SPECIAL-USE attribute
+        self.roles_asked = False    # told only to LIST ... RETURN (SPECIAL-USE)
+        self.roles_refused = False  # and that is refused
         self.drop_at = None         # the command that ends the connection
         self.errors = []
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -108,11 +111,18 @@ class Server:
             if verb == "CAPABILITY":
                 say("* CAPABILITY IMAP4rev1 MOVE UIDPLUS"
                     + " CONDSTORE LIST-EXTENDED LIST-STATUS" * self.modern
+                    + " SPECIAL-USE" * self.roles_asked
                     + "\r\n")
             elif verb == "LIST":
+                if "SPECIAL-USE" in words[-1] and self.roles_refused:
+                    say(f"{tag} BAD what?\r\n")
+                    stream.flush()
+                    continue
+                told = not self.roles_asked or "SPECIAL-USE" in words[-1]
                 for name in self.boxes:
-                    say(f'* LIST () "/" "{name}"\r\n')
-                    if "RETURN" in rest.upper() and name not in self.refuse_select:
+                    role = self.roles.get(name, "") if told else ""
+                    say(f'* LIST ({role}) "/" "{name}"\r\n')
+                    if "RETURN (STATUS" in rest.upper() and name not in self.refuse_select:
                         say(f'* STATUS "{name}" (UIDVALIDITY '
                             f"{self.boxes[name][0]} UIDNEXT 9999 HIGHESTMODSEQ "
                             f"{self.changes})\r\n")
@@ -724,6 +734,59 @@ def test_queue_sent():
     expect("one that cannot be kept is told", text == "not kept\n", text)
 
 
+def test_roles(asked):
+    """The server says which mailbox is which, whatever they are called."""
+    kind = "roles when asked" if asked else "roles"
+    server = Server(INBOX=box(7, 1, 2), Trash=box(2), Sent=box(3), Junk=box(4),
+                    Bin=box(5), Posted=box(6), Rubbish=box(8), Plain=box(9))
+    server.roles = {"Bin": "\\HasNoChildren \\Trash", "Posted": "\\sent",
+                    "Rubbish": "\\Junk"}
+    server.roles_asked = asked
+    home = Home(server)
+    home.run("sent", "Subject: s\r\n\r\nhi\r\n")
+    text = home.check()
+    expect(f"{kind}: what is sent goes to the mailbox with \\Sent",
+           len(server.boxes["Posted"][1]) == 1 and not server.boxes["Sent"][1], text)
+    expect(f"{kind}: asked for only if a plain LIST does not tell",
+           server.asked.count("LIST") == 1 + asked, server.asked)
+    first = home.file("INBOX", 7, 1)
+    home.run("move", first, home.root + "/Local/Trash")
+    os.rename(first, home.root + "/Local/Trash/cur/" + os.path.basename(first))
+    text = home.check()
+    expect(f"{kind}: what is deleted goes to the mailbox with \\Trash",
+           len(server.boxes["Bin"][1]) == 1 and not server.boxes["Trash"][1], text)
+    text = home.run("roles")
+    expect(f"{kind}: the windows know them",
+           text == "Bin trash\nPosted sent\nRubbish junk\n", text)
+    server.roles = {"Plain": "\\Trash"}
+    home.check()
+    text = home.run("roles")
+    expect(f"{kind}: they change with the server's, and the names do for the rest",
+           text == "Junk junk\nPlain trash\nSent sent\n", text)
+
+
+def test_roles_unselectable():
+    server = Server(INBOX=box(7), Gone=box(2), Trash=box(3))
+    server.roles = {"Gone": "\\Noselect \\Trash"}
+    home = Home(server)
+    home.check()
+    text = home.run("roles")
+    expect("roles: a mailbox that cannot be selected has none",
+           text == "Trash trash\n", text)
+
+
+def test_roles_refused():
+    server = Server(INBOX=box(7, 1), Trash=box(3), Bin=box(2))
+    server.roles = {"Bin": "\\Trash"}
+    server.roles_asked = server.roles_refused = True
+    home = Home(server)
+    text = home.check()
+    expect("roles refused: the check goes on, without an error",
+           home.uids("INBOX", 7) == [1] and "!" not in text, text)
+    text = home.run("roles")
+    expect("roles refused: the usual names do", text == "Trash trash\n", text)
+
+
 class Filing:
     """An account with Alpha, Beta, Gamma, In and Junk, each of a kind of mail
     of its own: half of a message's words are its kind's, half everyone's."""
@@ -917,6 +980,8 @@ try:
                  test_large, test_large_copy, test_sheet, test_redirect,
                  test_flags_change_meanwhile, test_from, test_dates,
                  test_signatures, test_jmap_send, test_queue_sent,
+                 lambda: test_roles(asked=False), lambda: test_roles(asked=True),
+                 test_roles_unselectable, test_roles_refused,
                  test_filing_unknown, test_filing_retrained, test_filing_same_id,
                  test_filing_small, test_filing_two_accounts,
                  lambda: test_filing_corrected("Beta"),

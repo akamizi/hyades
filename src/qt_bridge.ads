@@ -159,6 +159,7 @@ package Qt_Bridge is
       Change      : Make_Folder_Fn;
       Forget      : Can_Hold_Fn;
       Has_Box     : Can_Hold_Fn;
+      Role_Of     : Can_Hold_Fn;
       Place       : Place_Fn;
       Imap_Create : Find_Start_Fn;
       Book_Start  : Find_Start_Fn;

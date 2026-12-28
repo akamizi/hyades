@@ -405,6 +405,19 @@ package body Mail_Folders is
    function Has_Box (Folder : int) return int is
      (if Path_Of (Folder) = "" then 0 else 1);
 
+   function Role_File (Role : String) return String is
+     ("/.grumpydove-role-" & Role);
+
+   function Role_Of (Folder : int) return int is
+      Box : constant String := Path_Of (Folder);
+   begin
+      return (if Box = "" then 0
+              elsif Dirs.Exists (Box & Role_File ("sent")) then 1
+              elsif Dirs.Exists (Box & Role_File ("junk")) then 2
+              elsif Dirs.Exists (Box & Role_File ("trash")) then 3
+              else 0);
+   end Role_Of;
+
    function Children_Of (Key : String) return String is
      (if Key = Root & "/Local" or else Ends_With (Key, ".sbd") then Key
       else Key & ".sbd");

@@ -16,6 +16,9 @@ void gd_imap_close(gd_imap *session);
 
 /* "delimiter<TAB>noselect<TAB>name" lines. Names as the server spells them. */
 char *gd_imap_list(gd_imap *session, char *why, size_t cap);
+/* The mailbox that the last gd_imap_list found to be the server's "trash",
+   "sent" or "junk" (SPECIAL-USE, RFC 6154); "" if the server does not say. */
+char *gd_imap_role(gd_imap *session, const char *role);
 /* 1 when selected, 0 when the server refused, -1 when it gave no answer. */
 int gd_imap_select(gd_imap *session, const char *mailbox, unsigned *validity,
                    unsigned *next, char *why, size_t cap);

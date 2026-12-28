@@ -26,11 +26,17 @@
    clients do: a balancer may send a connection to a backend that is gone. */
 enum { NETWORK_SECONDS = 60, HELLO_SECONDS = 15, TRIES = 3 };
 
+/* The SPECIAL-USE attributes (RFC 6154) that Hyades has a use for. */
+enum { ROLES = 3 };
+static const char *const role_names[ROLES] = {"trash", "sent", "junk"};
+
 struct gd_imap {
   mailimap *imap;
   int caps_checked;
   int condstore;
   int list_status;
+  int special_use;
+  char *roles[ROLES]; /* the mailbox with each, NULL for none */
 };
 
 struct tls_data {
@@ -305,12 +311,22 @@ gd_imap *gd_imap_open(const char *host, int port, int security,
   return s;
 }
 
+static void forget_roles(gd_imap *s) {
+  int i;
+
+  for (i = 0; i < ROLES; i++) {
+    free(s->roles[i]);
+    s->roles[i] = NULL;
+  }
+}
+
 void gd_imap_close(gd_imap *s) {
   if (s == NULL) return;
   if (s->imap != NULL) {
     if (s->imap->imap_stream != NULL) mailimap_logout(s->imap);
     mailimap_free(s->imap);
   }
+  forget_roles(s);
   free(s);
 }
 
@@ -342,6 +358,76 @@ static int append(char **text, size_t *used, size_t *room, const char *format,
   }
 }
 
+static int ensure_capabilities(gd_imap *s, char *why, size_t cap);
+
+static int is_oflag(const struct mailimap_mbx_list_oflag *o, const char *name) {
+  return o->of_type == MAILIMAP_MBX_LIST_OFLAG_FLAG_EXT &&
+         o->of_flag_ext != NULL && strcasecmp(o->of_flag_ext, name) == 0;
+}
+
+static int is_noselect(const struct mailimap_mailbox_list *box) {
+  clistiter *f;
+
+  if (box->mb_flag == NULL) return 0;
+  if (box->mb_flag->mbf_type == MAILIMAP_MBX_LIST_FLAGS_SFLAG &&
+      box->mb_flag->mbf_sflag == MAILIMAP_MBX_LIST_SFLAG_NOSELECT)
+    return 1;
+  /* A parent deleted while its children stay is \NonExistent (RFC 5258). */
+  if (box->mb_flag->mbf_oflags != NULL)
+    for (f = clist_begin(box->mb_flag->mbf_oflags); f != NULL; f = clist_next(f))
+      if (is_oflag(clist_content(f), "NonExistent") ||
+          is_oflag(clist_content(f), "Noselect"))
+        return 1;
+  return 0;
+}
+
+/* The first mailbox with an attribute has the role. */
+static void note_roles(gd_imap *s, const struct mailimap_mailbox_list *box) {
+  clistiter *f;
+  int i;
+
+  if (box->mb_flag == NULL || box->mb_flag->mbf_oflags == NULL ||
+      is_noselect(box))
+    return;
+  for (f = clist_begin(box->mb_flag->mbf_oflags); f != NULL; f = clist_next(f))
+    for (i = 0; i < ROLES; i++)
+      if (s->roles[i] == NULL && is_oflag(clist_content(f), role_names[i]))
+        s->roles[i] = strdup(box->mb_name);
+}
+
+/* A server may keep the attributes out of a plain LIST until it is asked for
+   them. A refusal is no error: the usual names do then. */
+static void ask_roles(gd_imap *s) {
+  static const char command[] = "LIST \"\" \"*\" RETURN (SPECIAL-USE)\r\n";
+  mailstream *stream = s->imap->imap_stream;
+  struct mailimap_response *response = NULL;
+  clistiter *at;
+
+  if (!ensure_capabilities(s, NULL, 0) || !s->special_use) return;
+  if (mailimap_send_current_tag(s->imap) != MAILIMAP_NO_ERROR ||
+      mailstream_write(stream, command, sizeof command - 1) !=
+        (ssize_t)(sizeof command - 1) ||
+      mailstream_flush(stream) < 0 || mailimap_read_line(s->imap) == NULL ||
+      mailimap_parse_response(s->imap, &response) != MAILIMAP_NO_ERROR)
+    return;
+  mailimap_response_free(response);
+  if (s->imap->imap_response_info == NULL ||
+      s->imap->imap_response_info->rsp_mailbox_list == NULL)
+    return;
+  for (at = clist_begin(s->imap->imap_response_info->rsp_mailbox_list);
+       at != NULL; at = clist_next(at))
+    note_roles(s, clist_content(at));
+}
+
+char *gd_imap_role(gd_imap *s, const char *role) {
+  int i;
+
+  for (i = 0; i < ROLES; i++)
+    if (strcmp(role, role_names[i]) == 0 && s->roles[i] != NULL)
+      return strdup(s->roles[i]);
+  return strdup("");
+}
+
 char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
   clist *found = NULL;
   clistiter *at;
@@ -351,6 +437,7 @@ char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
 
   if (text == NULL) return NULL;
   text[0] = '\0';
+  forget_roles(s);
   result = mailimap_list(s->imap, "", "*", &found);
   if (result != MAILIMAP_NO_ERROR) {
     say_imap(s, "LIST", result, why, cap);
@@ -359,25 +446,15 @@ char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
   }
   for (at = clist_begin(found); at != NULL; at = clist_next(at)) {
     struct mailimap_mailbox_list *box = clist_content(at);
-    int noselect = box->mb_flag != NULL &&
-                   box->mb_flag->mbf_type == MAILIMAP_MBX_LIST_FLAGS_SFLAG &&
-                   box->mb_flag->mbf_sflag == MAILIMAP_MBX_LIST_SFLAG_NOSELECT;
-    clistiter *f;
 
-    /* A parent deleted while its children stay is \NonExistent (RFC 5258). */
-    if (box->mb_flag != NULL && box->mb_flag->mbf_oflags != NULL)
-      for (f = clist_begin(box->mb_flag->mbf_oflags); f != NULL; f = clist_next(f)) {
-        const struct mailimap_mbx_list_oflag *o = clist_content(f);
-        if (o->of_type == MAILIMAP_MBX_LIST_OFLAG_FLAG_EXT && o->of_flag_ext != NULL &&
-            (strcasecmp(o->of_flag_ext, "NonExistent") == 0 ||
-             strcasecmp(o->of_flag_ext, "Noselect") == 0))
-          noselect = 1;
-      }
-
+    note_roles(s, box);
     append(&text, &used, &room, "%c\t%d\t%s\n",
-           box->mb_delimiter ? box->mb_delimiter : '/', noselect, box->mb_name);
+           box->mb_delimiter ? box->mb_delimiter : '/', is_noselect(box),
+           box->mb_name);
   }
   mailimap_list_result_free(found);
+  if (s->roles[0] == NULL && s->roles[1] == NULL && s->roles[2] == NULL)
+    ask_roles(s);
   return text;
 }
 
@@ -407,6 +484,7 @@ static int ensure_capabilities(gd_imap *s, char *why, size_t cap) {
   }
   s->condstore = mailimap_has_extension(s->imap, "CONDSTORE") ? 1 : 0;
   s->list_status = mailimap_has_extension(s->imap, "LIST-STATUS") ? 1 : 0;
+  s->special_use = mailimap_has_extension(s->imap, "SPECIAL-USE") ? 1 : 0;
   s->caps_checked = 1;
   return 1;
 }

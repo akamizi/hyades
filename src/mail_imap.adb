@@ -206,6 +206,9 @@ package body Mail_Imap is
       return chars_ptr
    with Import, Convention => C, External_Name => "gd_jmap_lsub";
 
+   function I_Role (S : System.Address; Role : chars_ptr) return chars_ptr
+   with Import, Convention => C, External_Name => "gd_imap_role";
+
    function J_Role (S : System.Address; Role : chars_ptr) return chars_ptr
    with Import, Convention => C, External_Name => "gd_jmap_role";
 
@@ -414,10 +417,11 @@ package body Mail_Imap is
       return I_Body (S, unsigned'Value (Key), Length, Why, Cap);
    end C_Body;
 
-   --  The path of the JMAP mailbox with this role, or "".
+   --  The name of the mailbox the server gives this role, or "".
    function Role (S : System.Address; Name : String) return String is
       R : chars_ptr := New_String (Name);
-      P : constant chars_ptr := J_Role (S, R);
+      P : constant chars_ptr :=
+        (if Jmap then J_Role (S, R) else I_Role (S, R));
    begin
       Free (R);
       if P = Null_Ptr then
@@ -1902,6 +1906,39 @@ package body Mail_Imap is
       return "";
    end Named_Like;
 
+   --  Marks the copy here of the mailbox with a role, and no other, for the
+   --  windows to know it by: Mail_Folders.Role_Of.
+   procedure Mark_Role (Base, List, Role, Mailbox : String) is
+      use GNAT.OS_Lib;
+      I    : Natural := List'First;
+      Fd   : File_Descriptor;
+      Done : Boolean;
+   begin
+      while I <= List'Last loop
+         declare
+            Stop : constant Natural :=
+              Ada.Strings.Fixed.Index (List (I .. List'Last), [1 => LF]);
+            Name : constant String := List (I + 4 .. Stop - 1);
+            Dir  : constant String := Local_Path (Base, Name, List (I));
+            Mark : constant String := Dir & Mail_Folders.Role_File (Role);
+         begin
+            if Dir = "" or else not Ada.Directories.Exists (Dir & "/cur") then
+               null;
+            elsif Name /= Mailbox then
+               if Ada.Directories.Exists (Mark) then
+                  Delete_File (Mark, Done);
+               end if;
+            elsif not Ada.Directories.Exists (Mark) then
+               Fd := Create_File (Mark, Binary);
+               if Fd /= Invalid_FD then
+                  Close (Fd);
+               end if;
+            end if;
+            I := Stop + 1;
+         end;
+      end loop;
+   end Mark_Role;
+
    --  Sent messages waiting in the account's own pending directory.
    procedure Flush_Sent (S : System.Address; Base, Sent : String) is
       use GNAT.OS_Lib;
@@ -2158,21 +2195,22 @@ package body Mail_Imap is
                Base : constant String :=
                  Mail_Folders.Root & "/" & Persona;
                I    : Positive := List'First;
-               --  JMAP says which is which; IMAP by the usual names.
+               --  The server says which is which (JMAP, or SPECIAL-USE in
+               --  IMAP); an IMAP one that does not, by the usual names.
+               function Known (Role, By_Name : String) return String is
+                 (if Jmap or else Mail_Imap.Role (S, Role) /= ""
+                  then Mail_Imap.Role (S, Role) else By_Name);
                Trash : constant String :=
-                 (if Jmap then Role (S, "trash")
-                  else Named_Like
+                 Known ("trash", Named_Like
                     (List, "trash", "gel&apy-scht", "deleted items",
                      "deleted messages", "papierkorb"));
                Sent : constant String :=
-                 (if Jmap then Role (S, "sent")
-                  else Named_Like
+                 Known ("sent", Named_Like
                     (List, "sent", "gesendet", "sent items", "sent messages",
                      "posta inviata"));
                --  The same names as junkFolder in qt_shim.cpp.
                Junk : constant String :=
-                 (if Jmap then Role (S, "junk")
-                  else Named_Like
+                 Known ("junk", Named_Like
                     (List, "junk", "spam", "spamverdacht", "junk email",
                      "junk e-mail", "junk mail"));
                Subscribed   : Name_Sets.Set;
@@ -2277,6 +2315,9 @@ package body Mail_Imap is
                      end;
                   end loop;
                end loop;
+               Mark_Role (Base, List, "trash", Trash);
+               Mark_Role (Base, List, "sent", Sent);
+               Mark_Role (Base, List, "junk", Junk);
                D_Boxes := Us (Ada.Calendar.Clock - T_Tmp);
                if Length (Make_Op) = 0 and then not Channel.Stopped then
                   T_Tmp := Ada.Calendar.Clock;

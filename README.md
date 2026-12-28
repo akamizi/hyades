@@ -32,6 +32,9 @@ original author. These are the changes since the fork:
   (up to 10 messages at a time); an optional IMAP trace is available
   through `HYADES_IMAP_TRACE`; and the `CONSTRAINT_ERROR` in
   `Mail_Imap.Mark_Maps.Delete` during Check Mail is fixed.
+- **The server's own Trash, Sent and Junk**: an IMAP server that says which
+  mailbox is which (SPECIAL-USE, RFC 6154) is believed, whatever they are
+  called; the usual names are looked for only when it does not say.
 - **Mailboxes**: the folder context menu has **Delete All Messages**,
   which moves the messages to Trash with Undelete support, asking first
   when unread or queued messages are involved.
