@@ -87,6 +87,11 @@ package body Mail_Imap is
       return int
    with Import, Convention => C, External_Name => "gd_imap_create";
 
+   function I_Count
+     (S : System.Address; Mailbox : chars_ptr; Count : access unsigned;
+      Why : System.Address; Cap : size_t) return int
+   with Import, Convention => C, External_Name => "gd_imap_count";
+
    function I_Uids
      (S : System.Address; Limit : unsigned; Why : System.Address; Cap : size_t)
       return chars_ptr
@@ -1103,6 +1108,37 @@ package body Mail_Imap is
             Check (Done, Name);
             if Done /= 0 and then Ada.Directories.Exists (Dir) then
                Ada.Directories.Delete_Tree (Dir);
+            end if;
+            Free (Box);
+         end;
+      elsif Op = "DELETE-EMPTY" then
+         --  The reorganization's: only a mailbox the server says is empty,
+         --  with nothing of ours still to send it. Otherwise it stays, and
+         --  what it holds with it.
+         declare
+            Box   : chars_ptr := New_String (Name);
+            Count : aliased unsigned := 0;
+            Known : constant int :=
+              (if Jmap then 0 else I_Count (S, Box, Count'Access, Why'Address, Why_Size));
+            Done  : int := 0;
+         begin
+            if Jmap then
+               Refuse (Name & ": not deleted, a JMAP mailbox cannot be counted here");
+            elsif Known = 0 then
+               Refuse (Name & ": not deleted, " & To_Ada (Why));
+            elsif Count > 0 then
+               Refuse (Name & ": not deleted, the server still holds"
+                       & Count'Image & " messages in it");
+            elsif Ada.Directories.Exists (Dir)
+              and then not Pending_Files (Dir).Is_Empty
+            then
+               Refuse (Name & ": not deleted, changes to it still wait for the server");
+            else
+               Done := C_Delete (S, Box, Why'Address, Why_Size);
+               Check (Done, Name);
+               if Done /= 0 and then Ada.Directories.Exists (Dir) then
+                  Ada.Directories.Delete_Tree (Dir);
+               end if;
             end if;
             Free (Box);
          end;

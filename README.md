@@ -191,6 +191,23 @@ have come, or a mailbox joins or leaves, the map is trained anew on
 everything, which takes from a second to half a minute for a few thousand
 messages, in the background.
 
+When the mailboxes you have grown into do not hold together, the map can
+make them anew: Tools > Filters > Reorganize at Next Start asks for an
+account and a number of mailboxes, 7 at first. At the next start, by
+itself, GrumpyDove fetches the whole of the account's mailboxes from the
+server (not only the last messages of each), lets the map gather their
+mail into that many groups by what it is about and who sends it, the
+mailboxes it is in left aside, and names each group after the words most
+its own: a sender's domain, a list, words of the subjects. It then makes a
+mailbox for each group at the top of the account, moves the messages into
+them, carries the moves to the server and deletes the old mailboxes. In,
+Sent, Drafts, Junk and Trash are not touched. An old mailbox is deleted
+only if the server says it is empty and nothing of GrumpyDove's still
+waits for it; otherwise it stays, with what it holds, and the end of the
+reorganization says so. Filing waits until it is over; a stop midway
+resumes at the next start, and the same menu item stops it. Where each
+message went is in `~/.local/share/GrumpyDove/som/reorg-<date>.log`.
+
 Junk mail is the same map's work (Tools > Options > Junk Mail, off at
 first): the junk mailbox is one of its classes. What arrives in an
 account's In gets a junk score, shown in the Junk column: over 50 when the

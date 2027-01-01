@@ -91,6 +91,23 @@ package Mail_Som is
    --  is no model or no junk class in it.
    function Score_File (Path, Raw : String) return Integer;
 
+   type Data_Array is array (Positive range <>) of Counts_Access;
+   type Group_Array is array (Positive range <>) of Natural;
+
+   --  Without labels: the map laid out over Data, its neurons then gathered
+   --  into at most Groups groups by spherical k-means on their prototypes,
+   --  each weighing as many messages as it is nearest to. A message's group
+   --  is its nearest neuron's, 1 for the largest group and so on; all 0
+   --  when stopped or with fewer than two messages.
+   function Cluster
+     (Data : Data_Array; Groups : Positive;
+      Stopped : not null access function return Boolean) return Group_Array;
+
+   --  The words a group of messages may be named after, each once, lower
+   --  case, space-separated: the sender's domain without its top level, the
+   --  list's name and the subject's words, numbers and common words left out.
+   function Name_Words (Raw : String) return String;
+
    --  What Train found, for the log.
    function Summary (M : Model) return String;
 

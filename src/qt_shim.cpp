@@ -1214,6 +1214,7 @@ class Interface {
       sendDue();
     });
     auto_check_->start(60 * 1000);
+    QTimer::singleShot(3000, &window_, [this] { reorgStart(); });
     window_.statusBar()->showMessage("For Help, press F1");
     if (QSettings("GrumpyDove", "GrumpyDove").value("help/tips", true).toBool() &&
         QGuiApplication::platformName() != "offscreen")
@@ -2357,7 +2358,8 @@ class Interface {
     add(tools, "&Task Status", {}, [this] { openTasks(); });
     add(tools, "Stat&istics", {}, [this] { openStatistics(); });
     add(tools, "Task &Errors", {}, [this] { openTaskErrors(); });
-    QAction *active = tools->addMenu("&Filters")->addAction("&Active");
+    QMenu *filters = tools->addMenu("&Filters");
+    QAction *active = filters->addAction("&Active");
     active->setCheckable(true);
     active->setChecked(filing_on_);
     QObject::connect(active, &QAction::toggled, &window_, [this](bool on) {
@@ -2367,6 +2369,7 @@ class Interface {
       say(on ? "Filters on: new mail goes where messages like it are"
              : "Filters off: new mail stays in In");
     });
+    add(filters, "&Reorganize at Next Start...", {}, [this] { askReorganize(); });
     add(tools, "Filter &Report", {}, [this] { openReport(); });
     add(tools, "Link &History", {}, [this] {
       wazoo_.show("links");
@@ -3406,6 +3409,8 @@ class Interface {
       check_new_ = 0;
       check_errors_ = 0;
       server_op_ = true;
+      ++check_runs_;
+      check_rows_.clear();
       logf("imap: %s on the server", qPrintable(op));
       say(op + " on the server...");
       cb_.imap_create(config.constData(), config.size());
@@ -5881,6 +5886,10 @@ class Interface {
   // their own account's mailboxes. Asked: from a menu, so it says so. With
   // filters off and junk on, the maps learn and nothing is filed.
   void fileMail(const QList<QPair<int, int>> &messages, bool asked) {
+    if (reorgActive()) {  // the mailboxes are being made anew
+      if (asked) say("Filters wait for the reorganization to end");
+      return;
+    }
     if (!filingActive()) {
       if (asked) say("Filters are off: Tools > Filters > Active");
       if (!junkActive()) return;
@@ -5911,6 +5920,441 @@ class Interface {
                        [this] { fileMail({}, false); });
     }
     relearn_timer_->start(5000);
+  }
+
+  // ------- Reorganization: an account's mailboxes made anew by the map -------
+  //
+  // Tools > Filters > Reorganize at Next Start: at the next start, and by
+  // itself, the account's filing mailboxes (those filingBoxes gives: not In,
+  // Sent, Junk, Trash...) are emptied into as many new ones as asked, whose
+  // groups and names the map finds alone (Mail_Filing, request R), and then
+  // deleted. One step after another, each only once the one before is done,
+  // the state in the settings under reorg/, so that a stop anywhere resumes:
+  //   fetch   a check with the whole of the mailboxes, not the last 200;
+  //   plan    the groups, the plan kept by Mail_Filing under the run's name;
+  //   create  the new mailboxes, one server operation at a time;
+  //   move    each message into its group's mailbox, a journal of it kept;
+  //   flush   a check, which carries the moves to the server;
+  //   delete  each old mailbox, only if the server says it is empty and
+  //           nothing of ours waits for it (DELETE-EMPTY in mail_imap.adb):
+  //           one that is not stays, with what it holds.
+  // Filing waits meanwhile; junk on arrival goes on.
+
+  struct ReorgMove {
+    int folder;
+    QByteArray file;
+    int group;
+  };
+
+
+  QString reorgState() const {
+    return QSettings("GrumpyDove", "GrumpyDove").value("reorg/state").toString();
+  }
+
+  bool reorgActive() const { return !reorgState().isEmpty(); }
+
+  // The account's line in the tree, by the name it was asked for with.
+  int reorgAccount() const {
+    const QString persona =
+        QSettings("GrumpyDove", "GrumpyDove").value("reorg/account").toString();
+    for (int i : shown)
+      if (folders[i].depth == 0 && folders[i].name == persona) return i;
+    return -1;
+  }
+
+  // The account's personality, whose line in the tree may not be there yet
+  // (never checked here); -1 when there is none of that name.
+  int reorgRow() const {
+    const QString persona =
+        QSettings("GrumpyDove", "GrumpyDove").value("reorg/account").toString();
+    for (int i = 0; i < accounts_.size(); ++i)
+      if (i == 0 ? persona == "Dominant" : accounts_[i].name == persona) return i;
+    return -1;
+  }
+
+  // Whether a check fetches all of row's mailboxes: while its account is
+  // being reorganized, so that nothing is left on the server unseen.
+  bool reorgWhole(int row) { return reorgActive() && reorgRow() == row; }
+
+  QString placeOf(int folder) {
+    char where[4096];
+    const int n = cb_.place(folder, where, sizeof where);
+    return QString::fromUtf8(where, qMax(0, n));
+  }
+
+  // The folder at a place ("persona<TAB>place"), -1 when it is gone.
+  int folderAtPlace(const QString &place) {
+    for (int i : shown)
+      if (placeOf(i) == place) return i;
+    return -1;
+  }
+
+  // The mailbox of this name right under the account, -1 when there is none.
+  int reorgBox(const QString &name) {
+    const int account = reorgAccount();
+    const int at = shown.indexOf(account);
+    for (int k = at + 1; at >= 0 && k < shown.size() && folders[shown[k]].depth > 0; ++k)
+      if (folders[shown[k]].depth == 1 && folders[shown[k]].name == name &&
+          cb_.has_box(shown[k]))
+        return shown[k];
+    return -1;
+  }
+
+  void reorgSet(const QString &state) {
+    QSettings("GrumpyDove", "GrumpyDove").setValue("reorg/state", state);
+    logf("reorganize: %s", qPrintable(state.isEmpty() ? QString("done") : state));
+  }
+
+  QString reorgJournal() const {
+    return QDir::homePath() + "/.local/share/GrumpyDove/som/reorg-" +
+           QSettings("GrumpyDove", "GrumpyDove").value("reorg/run").toString() + ".log";
+  }
+
+  // Tools > Filters > Reorganize at Next Start.
+  void askReorganize() {
+    if (reorgActive()) {
+      if (QMessageBox::question(&window_, "Reorganize",
+                                "A reorganization is under way (" + reorgState() +
+                                    "). Stop it? What is done stays done.",
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) ==
+          QMessageBox::Yes) {
+        reorgStop("stopped by hand");
+      }
+      return;
+    }
+    QStringList names;
+    for (int i : shown)
+      if (folders[i].depth == 0 && filingBoxes(i).size() >= 2) names << folders[i].name;
+    if (names.isEmpty()) {
+      say("No account has two mailboxes to reorganize");
+      return;
+    }
+    bool ok = true;
+    const QString account =
+        names.size() == 1 ? names.first()
+                          : QInputDialog::getItem(&window_, "Reorganize", "Account:",
+                                                  names, 0, false, &ok);
+    if (!ok) return;
+    const int count = QInputDialog::getInt(
+        &window_, "Reorganize at Next Start",
+        "At the next start, the mail of " + account +
+            "'s mailboxes (not In, Sent, Junk, Trash, Drafts) goes into this many "
+            "new mailboxes, grouped and named by the filters' map; the old ones "
+            "are then deleted, on the server too, once it holds nothing in them.\n\n"
+            "New mailboxes:",
+        7, 2, 30, 1, &ok);
+    if (!ok) return;
+    QSettings o("GrumpyDove", "GrumpyDove");
+    o.remove("reorg");
+    o.setValue("reorg/account", account);
+    o.setValue("reorg/count", count);
+    o.setValue("reorg/run", QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
+    o.setValue("reorg/state", "fetch");
+    logf("reorganize: %s into %d mailboxes at the next start", qPrintable(account), count);
+    say(QString("At the next start %1's mailboxes become %2 new ones").arg(account).arg(count));
+  }
+
+  void reorgStop(const QString &why) {
+    logf("reorganize: stopped, %s", qPrintable(why));
+    say("Reorganization stopped: " + why);
+    QSettings o("GrumpyDove", "GrumpyDove");
+    o.remove("reorg");
+    reorg_moves_.clear();
+    reorg_waiting_.clear();
+    if (reorg_timer_) reorg_timer_->stop();
+  }
+
+  void reorgStart() {
+    if (!reorgActive()) return;
+    if (!reorg_timer_) {
+      reorg_timer_ = new QTimer(&window_);
+      QObject::connect(reorg_timer_, &QTimer::timeout, &window_, [this] { reorgTick(); });
+    }
+    logf("reorganize: resumes at %s", qPrintable(reorgState()));
+    reorg_timer_->start(2000);
+  }
+
+  // A check of the account, all of it; false when it could not begin.
+  void reorgCheck() {
+    const int row = reorgRow();
+    reorg_runs_ = check_runs_;
+    reorg_waiting_ = "check";
+    checkMail({row}, false);
+  }
+
+  // Whether the step we wait for is over; Failed says how it went.
+  bool reorgOver(bool &failed) {
+    failed = false;
+    if ((check_timer_ && check_timer_->isActive()) || unlocking_ ||
+        (filing_timer_ && filing_timer_->isActive()))
+      return false;
+    if (reorg_waiting_ == "plan") {
+      failed = reorg_names_.isEmpty();
+      return true;
+    }
+    if (check_runs_ == reorg_runs_) {  // never began: offline, or no passphrase
+      failed = true;
+      return true;
+    }
+    failed = reorg_waiting_ == "check" &&
+             (check_errors_ > 0 || !check_rows_.contains(reorgRow()));
+    return true;
+  }
+
+  void reorgTick() {
+    const QString state = reorgState();
+    if (state.isEmpty()) {
+      reorg_timer_->stop();
+      return;
+    }
+    if (QDateTime::currentMSecsSinceEpoch() < reorg_retry_at_) return;
+    if (!account_ready_) {
+      if (!unlocking_ && !reorg_unlock_asked_) {
+        reorg_unlock_asked_ = true;
+        unlock([](bool) {});
+      }
+      return;
+    }
+    const int account = reorgAccount();
+    if (reorgRow() < 0 || (account < 0 && state != "fetch")) {
+      reorgStop("the account " +
+                QSettings("GrumpyDove", "GrumpyDove").value("reorg/account").toString() + " is not here");
+      return;
+    }
+    if (!reorg_waiting_.isEmpty()) {
+      bool failed = false;
+      if (!reorgOver(failed)) return;
+      const QString was = reorg_waiting_;
+      reorg_waiting_.clear();
+      if (failed) {
+        if (was == "plan") {
+          reorgStop("the map found no groups");
+          return;
+        }
+        if (was == "create") {
+          reorgStop("the mailbox " + reorg_making_ + " could not be made");
+          return;
+        }
+        if (was == "check") {
+          logf("reorganize: the check did not go through, again in a minute");
+          reorg_retry_at_ = QDateTime::currentMSecsSinceEpoch() + 60000;
+          return;
+        }
+      }
+      if (was == "check" && state == "fetch") {
+        if (!QSettings("GrumpyDove", "GrumpyDove").contains("reorg/old")) {
+          // First seen by this check: its mailboxes are now in the tree.
+          const int here = reorgAccount();
+          QStringList old;
+          if (here >= 0)
+            for (int b : filingBoxes(here)) old << placeOf(b);
+          QSettings("GrumpyDove", "GrumpyDove").setValue("reorg/old", old);
+          logf("reorganize: %d mailboxes", int(old.size()));
+        }
+        reorgSet("plan");
+      } else if (was == "check" && state == "flush") {
+        reorgSet("delete");
+      } else if (was == "plan") {
+        reorgNamed();
+        reorgSet("create");
+      } else if (was == "create" && reorgBox(reorg_making_) < 0) {
+        reorgStop("the mailbox " + reorg_making_ + " did not come from the server");
+      }
+      return;  // the next step at the next tick
+    }
+    if ((check_timer_ && check_timer_->isActive()) ||
+        (filing_timer_ && filing_timer_->isActive()))
+      return;
+
+    QSettings o("GrumpyDove", "GrumpyDove");
+    if (state == "fetch") {
+      if (!o.contains("reorg/old") && account >= 0) {
+        QStringList old;
+        for (int b : filingBoxes(account)) old << placeOf(b);
+        o.setValue("reorg/old", old);
+        logf("reorganize: %d mailboxes of %s", int(old.size()),
+             qPrintable(folders[account].name));
+      }
+      say("Reorganizing: fetching all of " + o.value("reorg/account").toString() +
+          "'s mailboxes...");
+      reorgCheck();
+    } else if (state == "plan") {
+      QByteArray config = "R\t" + QByteArray::number(o.value("reorg/count", 7).toInt()) +
+                          '\t' + o.value("reorg/run").toString().toUtf8() + "\nA\n";
+      const int in = inOf(account);
+      if (in >= 0) config += "I\t" + QByteArray::number(in) + '\n';
+      int boxes = 0;
+      for (const QString &place : o.value("reorg/old").toStringList()) {
+        const int b = folderAtPlace(place);
+        if (b >= 0 && cb_.has_box(b)) {
+          config += "F\t" + QByteArray::number(b) + '\n';
+          ++boxes;
+        }
+      }
+      if (boxes == 0) {
+        reorgFinish();
+        return;
+      }
+      reorg_names_.clear();
+      reorg_moves_.clear();
+      reorg_planning_ = true;
+      reorg_waiting_ = "plan";
+      say("Reorganizing: the map groups the messages...");
+      startFiling(config, false);
+    } else if (state == "create") {
+      const QStringList names = o.value("reorg/names").toStringList();
+      for (const QString &name : names) {
+        if (reorgBox(name) >= 0) continue;
+        logf("reorganize: makes %s", qPrintable(name));
+        reorg_making_ = name;
+        if (cb_.can_hold(account) == 2) {
+          reorg_runs_ = check_runs_;
+          reorg_waiting_ = "create";
+          serverOp(account, "CREATE", name);
+        } else {
+          const QByteArray bytes = name.toUtf8();
+          if (cb_.make_folder(account, bytes.constData(), bytes.size(), 1) <= 0) {
+            reorgStop("the mailbox " + name + " could not be made");
+            return;
+          }
+          rereadFolders();
+        }
+        return;  // one at a time
+      }
+      reorgSet("move");
+    } else if (state == "move") {
+      if (reorg_moves_.isEmpty()) {
+        reorgSet("plan");  // stopped after the plan: it is asked again, the same
+        return;
+      }
+      reorgMove();
+    } else if (state == "flush") {
+      say("Reorganizing: the moves go to the server...");
+      reorgCheck();
+    } else if (state == "delete") {
+      QStringList tried = o.value("reorg/tried").toStringList();
+      QStringList old = o.value("reorg/old").toStringList();
+      // The deepest first: a mailbox inside another goes before it.
+      std::sort(old.begin(), old.end(), [](const QString &a, const QString &b) {
+        return a.count('/') > b.count('/');
+      });
+      for (const QString &place : old) {
+        if (tried.contains(place)) continue;
+        tried << place;
+        o.setValue("reorg/tried", tried);
+        const int b = folderAtPlace(place);
+        if (b < 0) continue;
+        long total = 0;
+        const int left = cb_.open(b, &total);
+        const QString name = folders[b].name;
+        if (cb_.can_change(b) == 2) {
+          logf("reorganize: deletes %s, %d messages left here", qPrintable(name), left);
+          releaseFolder(b);
+          reorg_runs_ = check_runs_;
+          reorg_waiting_ = "delete";
+          serverOp(b, "DELETE-EMPTY", "");
+        } else if (cb_.can_change(b) == 1 && left == 0) {
+          releaseFolder(b);
+          cb_.change_folder(b, "", 0, -1);
+          rereadFolders(true);
+        } else {
+          logf("reorganize: %s kept, %d messages in it", qPrintable(name), left);
+        }
+        return;  // one at a time
+      }
+      reorgFinish();
+    }
+  }
+
+  // The names of the map's groups, made unlike every mailbox already under
+  // the account: an old one of the same name would be taken for the new one,
+  // and deleted with it.
+  void reorgNamed() {
+    const int account = reorgAccount();
+    QSet<QString> taken;
+    const int at = shown.indexOf(account);
+    for (int k = at + 1; at >= 0 && k < shown.size() && folders[shown[k]].depth > 0; ++k)
+      taken << folders[shown[k]].name.toLower();
+    QSettings o("GrumpyDove", "GrumpyDove");
+    QStringList names = o.value("reorg/names").toStringList();
+    if (names.isEmpty()) {
+      for (auto it = reorg_names_.cbegin(); it != reorg_names_.cend(); ++it) {
+        QString name = it.value();
+        for (int n = 2; taken.contains(name.toLower()); ++n)
+          name = it.value() + QString(" %1").arg(n);
+        taken << name.toLower();
+        names << name;
+      }
+      QStringList groups;
+      for (int k : reorg_names_.keys()) groups << QString::number(k);
+      o.setValue("reorg/names", names);
+      o.setValue("reorg/groups", groups);
+    }
+    // The group numbers, in the order the names are.
+    const QStringList groups = o.value("reorg/groups").toStringList();
+    reorg_targets_.clear();
+    for (int i = 0; i < groups.size() && i < names.size(); ++i)
+      reorg_targets_[groups[i].toInt()] = names[i];
+    logf("reorganize: %s", qPrintable(names.join(", ")));
+  }
+
+  // A few hundred moves a tick, so that the window stays alive.
+  void reorgMove() {
+    if (reorg_targets_.isEmpty()) reorgNamed();
+    QFile journal(reorgJournal());
+    journal.open(QIODevice::Append | QIODevice::Text);
+    QSet<int> touched;
+    long total = 0;
+    int done = 0;
+    while (!reorg_moves_.isEmpty() && done < 300) {
+      const ReorgMove m = reorg_moves_.takeFirst();
+      ++done;
+      const int target = reorgBox(reorg_targets_.value(m.group));
+      if (target < 0 || m.folder < 0 || m.folder >= folders.size()) continue;
+      if (!touched.contains(m.folder)) cb_.open(m.folder, &total);
+      if (!touched.contains(target)) cb_.open(target, &total);
+      const int id = cb_.id_named(m.folder, m.file.constData(), m.file.size());
+      if (id < 0) continue;
+      const QString subject = header(m.folder, id, "subject");
+      if (cb_.move(m.folder, id, target)) {
+        ++reorg_moved_;
+        touched << m.folder << target;
+        journal.write((folders[m.folder].name + '\t' + folders[target].name + '\t' +
+                       QString::fromUtf8(m.file) + '\t' + subject.simplified() + '\n')
+                          .toUtf8());
+      }
+    }
+    for (int f : touched) refresh(f);
+    if (!reorg_moves_.isEmpty()) {
+      say(QString("Reorganizing: %1 moved, %2 to go").arg(reorg_moved_).arg(reorg_moves_.size()));
+      QTimer::singleShot(0, &window_, [this] {
+        if (reorgState() == "move") reorgMove();
+      });
+      return;
+    }
+    logf("reorganize: %d messages moved, journal in %s", reorg_moved_,
+         qPrintable(reorgJournal()));
+    reorgSet("flush");
+  }
+
+  void reorgFinish() {
+    QSettings o("GrumpyDove", "GrumpyDove");
+    QStringList kept;
+    for (const QString &place : o.value("reorg/old").toStringList()) {
+      const int b = folderAtPlace(place);
+      if (b >= 0) kept << folders[b].name;
+    }
+    const QStringList names = o.value("reorg/names").toStringList();
+    o.remove("reorg");
+    reorg_moves_.clear();
+    reorg_targets_.clear();
+    if (reorg_timer_) reorg_timer_->stop();
+    logf("reorganize: done, %d moved into %s%s", reorg_moved_, qPrintable(names.join(", ")),
+         kept.isEmpty() ? "" : qPrintable("; kept, not empty: " + kept.join(", ")));
+    say(QString("Reorganized into %1 mailboxes").arg(names.size()) +
+        (kept.isEmpty() ? QString() : "; kept, not empty: " + kept.join(", ")));
+    reorg_moved_ = 0;
+    fileMail({}, false);  // the map learns the new mailboxes
   }
 
   void startFiling(const QByteArray &config, bool asked) {
@@ -5958,6 +6402,10 @@ class Interface {
                               folder, target, cb_.last_id(target), false};
           touched << folder << target;
         }
+      } else if (line[0] == 'N' && reorg_planning_ && cells.size() > 2) {
+        reorg_names_[cells[1].toInt()] = QString::fromUtf8(cells[2]);
+      } else if (line[0] == '>' && reorg_planning_ && cells.size() > 3) {
+        reorg_moves_ << ReorgMove{cells[1].toInt(), cells[2], cells[3].toInt()};
       } else if (line[0] == '?') {
         ++filing_left_;
       } else if (line[0] == '+' && cells.size() > 1) {
@@ -5970,6 +6418,11 @@ class Interface {
     if (!touched.isEmpty()) refreshReport();
     if (running) return;
     filing_timer_->stop();
+    if (reorg_planning_) {
+      reorg_planning_ = false;
+      logf("reorganize: %d groups, %d messages to move", int(reorg_names_.size()),
+           int(reorg_moves_.size()));
+    }
     if (filing_moved_ + filing_left_ > 0) {
       logf("filters: %d moved, %d left where they were", filing_moved_, filing_left_);
       if (filing_asked_ || filing_moved_ > 0)
@@ -6828,7 +7281,7 @@ class Interface {
                   a.incoming.toUtf8() + '\t' +
                   QByteArray::number(port) + '\t' +
                   QByteArray::number(a.incoming_security) + '\t' +
-                  QByteArray::number(a.last) + '\t' +
+                  QByteArray::number(reorgWhole(i) ? 0 : a.last) + '\t' +
                   a.user.toUtf8() + '\t' + a.password.toUtf8() + '\t' +
                   QByteArray::number(junkActive() ? junk_cutoff_ : 0) + '\n';
       }
@@ -6843,6 +7296,11 @@ class Interface {
       }
       check_new_ = 0;
       check_errors_ = 0;
+      ++check_runs_;
+      check_rows_.clear();
+      for (int i = 0; i < accounts_.size(); ++i)
+        if (!accounts_[i].incoming.isEmpty() && (only.isEmpty() ? accounts_[i].check : only.contains(i)))
+          check_rows_ << i;
       logf("check mail");
       say("Checking mail...");
       cb_.imap_start(config.constData(), config.size());
@@ -10133,6 +10591,13 @@ class Interface {
   bool filing_on_ = true;               // Tools > Filters > Active
   QTimer *filing_timer_ = nullptr;
   QTimer *relearn_timer_ = nullptr;
+  QTimer *reorg_timer_ = nullptr;        // the reorganization's steps
+  QString reorg_waiting_, reorg_making_;
+  int reorg_runs_ = 0, reorg_moved_ = 0;
+  qint64 reorg_retry_at_ = 0;
+  bool reorg_planning_ = false, reorg_unlock_asked_ = false;
+  QMap<int, QString> reorg_names_, reorg_targets_;  // group, its mailbox's name
+  QList<ReorgMove> reorg_moves_;
   QByteArray filing_queue_;             // the next request, while one runs
   bool filing_asked_ = false, filing_queue_asked_ = false;
   int filing_moved_ = 0, filing_left_ = 0;
@@ -10266,6 +10731,8 @@ class Interface {
   QTimer *send_timer_ = nullptr;
   QTimer *check_timer_ = nullptr;
   int check_new_ = 0, check_errors_ = 0;
+  int check_runs_ = 0;      // checks and server operations begun
+  QList<int> check_rows_;   // the personalities the last check took
   QTableWidget *tasks_table_ = nullptr;
   QMdiSubWindow *find_sub_ = nullptr;
   QTableWidget *find_table_ = nullptr;

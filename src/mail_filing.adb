@@ -1,3 +1,4 @@
+with Ada.Characters.Handling;
 with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Directories;
@@ -48,6 +49,9 @@ package body Mail_Filing is
 
    function Model_Path (In_Path : String) return String is
      (Dir_Of (In_Path) & "/model");
+
+   function Lower (S : String) return String renames
+     Ada.Characters.Handling.To_Lower;
 
    function Trimmed (S : String) return String is
      (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
@@ -652,6 +656,292 @@ package body Mail_Filing is
          raise;
    end Account;
 
+   -----------------------
+   -- Reorganization --
+   -----------------------
+
+   Reorg_Groups : Natural := 0;             -- asked for, 0: filing
+   Reorg_Run    : Unbounded_String;          -- the run's name, for its plan
+   Most_Groups  : constant := 50;
+   Most_Reorg   : constant := 30_000;        -- messages, beyond: a stable part
+
+   --  A name fit for a mailbox: letters, digits, spaces and dashes, the
+   --  first letter capital, at most 40 bytes.
+   function Box_Name (Words : String) return String is
+      R : Unbounded_String;
+   begin
+      for C of Words loop
+         if C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | ' ' | '-' | '_'
+           or else Character'Pos (C) >= 128
+         then
+            Append (R, C);
+         end if;
+      end loop;
+      declare
+         S : String := Trimmed (To_String (R));
+      begin
+         if S'Length > 0 and then S (S'First) in 'a' .. 'z' then
+            S (S'First) := Character'Val (Character'Pos (S (S'First)) - 32);
+         end if;
+         return S (S'First .. S'First - 1 + Natural'Min (S'Length, 40));
+      end;
+   end Box_Name;
+
+   --  Every message of the account's filing mailboxes gathered into groups
+   --  by the map alone, where they are now left aside. Lines out: "N group
+   --  name" for each group, then "> folder file group" for each message,
+   --  the file's name without its flags.
+   --  The plan stays in the account's directory, named by the run: asked
+   --  again (the program stopped meanwhile), the same groups come back, each
+   --  message by its key; one the plan does not know stays where it is.
+   procedure Reorganize (All_Classes : Class_Vectors.Vector; In_Path : String) is
+      Dir       : constant String := Dir_Of (In_Path);
+      Plan_Path : constant String := Dir & "/reorg-plan";
+      Run       : constant String := To_String (Reorg_Run);
+      Plan      : Text_Maps.Map;   -- key, group
+      Names     : Text_Maps.Map;   -- group, name
+      Reused    : Boolean := False;
+      Messages  : Message_Vectors.Vector;
+      Folder_Of : Text_Maps.Map;   -- message path, the interface's folder number
+
+      procedure Plan_Line (Line : String) is
+         A, B : Unbounded_String;
+      begin
+         Split (Line, A, B);
+         if Length (A) = 0 then
+            return;
+         elsif To_String (A) = "#run" then
+            Reused := To_String (B) = Run;
+         elsif Element (A, 1) = '=' then
+            Names.Include (Slice (A, 2, Length (A)), To_String (B));
+         else
+            Plan.Include (To_String (A), To_String (B));
+         end if;
+      end Plan_Line;
+
+      procedure Read_Plan is new For_Lines (Plan_Line);
+
+      function File_Of (Path : String) return String is
+        (Path (Ada.Strings.Fixed.Index (Path, "/", Ada.Strings.Backward) + 1
+               .. Path'Last));
+   begin
+      if In_Path = "" then
+         Problem ("reorganization: the account has no In");
+         return;
+      end if;
+      for C of All_Classes loop
+         exit when Channel.Stopped;
+         if C.What = Filed then
+            declare
+               Here : Message_Vectors.Vector;
+            begin
+               Gather (To_String (C.Path), False, Here);
+               for M of Here loop
+                  Messages.Append (M);
+                  Folder_Of.Include (To_String (M.Path), To_String (C.Folder));
+               end loop;
+            end;
+         end if;
+      end loop;
+      Save_Caches;
+      if Channel.Stopped then
+         return;
+      end if;
+
+      Dirs.Create_Path (Dir);
+      Read_Plan (Plan_Path);
+      if not Reused then
+         Plan.Clear;
+         Names.Clear;
+         declare
+            Total  : constant Natural := Natural (Messages.Length);
+            Chosen : Message_Vectors.Vector;
+         begin
+            for M of Messages loop
+               if Taken (To_String (M.Key), Total, Most_Reorg) then
+                  Chosen.Append (M);
+               end if;
+            end loop;
+            if Natural (Chosen.Length) < 2 * Reorg_Groups then
+               Problem ("reorganization: too few messages," & Total'Image);
+               return;
+            end if;
+            declare
+               Data   : Mail_Som.Data_Array (1 .. Natural (Chosen.Length));
+               Groups : Mail_Som.Group_Array (Data'Range);
+               G      : constant Positive := Positive'Min (Reorg_Groups, Most_Groups);
+               Size   : array (1 .. Most_Groups) of Natural := [others => 0];
+               Text   : Unbounded_String;
+               type Tally is array (1 .. Most_Groups) of Natural;
+               package Tally_Maps is new Ada.Containers.Indefinite_Hashed_Maps
+                 (Key_Type => String, Element_Type => Tally,
+                  Hash => Ada.Strings.Hash, Equivalent_Keys => "=");
+               Words : Tally_Maps.Map;
+               Used  : Text_Maps.Map;  -- names given, lower case
+            begin
+               for K in Data'Range loop
+                  Data (K) := Features_For (To_String (Chosen (K).Key),
+                                            To_String (Chosen (K).Path));
+               end loop;
+               Save_Caches;
+               Mail_Log.Write ("reorganize:" & Data'Length'Image & " messages into"
+                               & G'Image & " groups");
+               Groups := Mail_Som.Cluster (Data, G, Stopped'Access);
+               if Channel.Stopped then
+                  return;
+               end if;
+               if (for all X of Groups => X = 0) then
+                  Problem ("reorganization: the map found no groups");
+                  return;
+               end if;
+
+               --  What each group's messages are called by, in how many.
+               for K in Data'Range loop
+                  declare
+                     Group : constant Natural := Groups (K);
+                     Raw   : constant String :=
+                       Read_File (To_String (Chosen (K).Path), 64 * 1024);
+                     W     : constant String := Mail_Som.Name_Words (Raw);
+                     I     : Positive := W'First;
+                  begin
+                     if Group in Size'Range then
+                        Size (Group) := Size (Group) + 1;
+                        while I <= W'Last loop
+                           declare
+                              Stop : Natural :=
+                                Ada.Strings.Fixed.Index (W (I .. W'Last), " ");
+                           begin
+                              if Stop = 0 then
+                                 Stop := W'Last + 1;
+                              end if;
+                              if Stop > I then
+                                 declare
+                                    Word : constant String := W (I .. Stop - 1);
+                                    T    : Tally := [others => 0];
+                                 begin
+                                    if Words.Contains (Word) then
+                                       T := Words (Word);
+                                    end if;
+                                    T (Group) := T (Group) + 1;
+                                    Words.Include (Word, T);
+                                 end;
+                              end if;
+                              I := Stop + 1;
+                           end;
+                        end loop;
+                     end if;
+                  end;
+               end loop;
+
+               --  A group's name: its words most more frequent in it than
+               --  elsewhere, one or two of them.
+               for Group in 1 .. G loop
+                  exit when Size (Group) = 0;
+                  declare
+                     Inside  : constant Float := Float (Size (Group));
+                     Outside : constant Float :=
+                       Float'Max (1.0, Float (Data'Length) - Inside);
+                     Best    : array (1 .. 3) of Unbounded_String;
+                     Score   : array (1 .. 3) of Float := [others => 0.0];
+                     Name    : Unbounded_String;
+                  begin
+                     for C in Words.Iterate loop
+                        declare
+                           T     : constant Tally := Tally_Maps.Element (C);
+                           Other : Natural := 0;
+                           S     : Float;
+                        begin
+                           for X in T'Range loop
+                              if X /= Group then
+                                 Other := Other + T (X);
+                              end if;
+                           end loop;
+                           S := Float (T (Group)) / Inside - Float (Other) / Outside;
+                           if T (Group) >= Natural'Max (2, Size (Group) / 10) then
+                              for P in Score'Range loop
+                                 if S > Score (P) then
+                                    for Q in reverse P + 1 .. Score'Last loop
+                                       Score (Q) := Score (Q - 1);
+                                       Best (Q) := Best (Q - 1);
+                                    end loop;
+                                    Score (P) := S;
+                                    Best (P) := To_Unbounded_String (Tally_Maps.Key (C));
+                                    exit;
+                                 end if;
+                              end loop;
+                           end if;
+                        end;
+                     end loop;
+                     if Score (1) > 0.05 then
+                        Name := Best (1);
+                        if Score (2) >= 0.6 * Score (1) then
+                           Append (Name, " " & To_String (Best (2)));
+                        end if;
+                     end if;
+                     declare
+                        Base : constant String :=
+                          (if Length (Name) > 0 then Box_Name (To_String (Name)) else "");
+                        Pick : Unbounded_String :=
+                          To_Unbounded_String
+                            (if Base = "" then "Group" & Group'Image else Base);
+                     begin
+                        if Used.Contains (Lower (To_String (Pick)))
+                          and then Length (Best (3)) > 0
+                        then
+                           Pick := To_Unbounded_String
+                             (Box_Name (To_String (Pick) & " " & To_String (Best (3))));
+                        end if;
+                        if Used.Contains (Lower (To_String (Pick))) then
+                           Append (Pick, Group'Image);
+                        end if;
+                        Used.Include (Lower (To_String (Pick)), "");
+                        Names.Include (Trimmed (Group'Image), To_String (Pick));
+                     end;
+                  end;
+               end loop;
+
+               Append (Text, "#run" & Tab & Run & LF);
+               for C in Names.Iterate loop
+                  Append (Text, "=" & Text_Maps.Key (C) & Tab & Text_Maps.Element (C) & LF);
+               end loop;
+               for K in Data'Range loop
+                  if Groups (K) > 0 then
+                     Plan.Include (To_String (Chosen (K).Key), Trimmed (Groups (K)'Image));
+                     Append (Text, To_String (Chosen (K).Key) & Tab
+                             & Trimmed (Groups (K)'Image) & LF);
+                  end if;
+               end loop;
+               Write_File (Plan_Path, To_String (Text));
+               for Group in 1 .. G loop
+                  if Size (Group) > 0 then
+                     Mail_Log.Write ("reorganize: group" & Group'Image & ", "
+                                     & Names (Trimmed (Group'Image)) & ","
+                                     & Size (Group)'Image & " messages");
+                  end if;
+               end loop;
+            end;
+         end;
+      else
+         Mail_Log.Write ("reorganize: the plan of run " & Run & " again");
+      end if;
+
+      for C in Names.Iterate loop
+         Channel.Put ("N" & Tab & Text_Maps.Key (C) & Tab & Clean (Text_Maps.Element (C)));
+      end loop;
+      for M of Messages loop
+         exit when Channel.Stopped;
+         declare
+            Key : constant String := To_String (M.Key);
+            P   : constant String := To_String (M.Path);
+         begin
+            if Plan.Contains (Key) then
+               Channel.Put (">" & Tab & Folder_Of (P) & Tab & Base_Of (File_Of (P))
+                            & Tab & Plan (Key));
+            end if;
+         end;
+      end loop;
+   end Reorganize;
+
    procedure Work (Config : String) is
       Classes  : Class_Vectors.Vector;
       Messages : Asked_Vectors.Vector;
@@ -663,7 +953,11 @@ package body Mail_Filing is
       begin
          if Begun and then not Channel.Stopped then
             begin
-               Account (Classes, To_String (In_Path), Messages);
+               if Reorg_Groups > 0 then
+                  Reorganize (Classes, To_String (In_Path));
+               else
+                  Account (Classes, To_String (In_Path), Messages);
+               end if;
             exception
                when Error : others =>
                   Problem (Ada.Exceptions.Exception_Information (Error));
@@ -709,6 +1003,8 @@ package body Mail_Filing is
          Load_Caches;
       end if;
       Move_Allowed := True;
+      Reorg_Groups := 0;
+      Reorg_Run := Null_Unbounded_String;
       while I <= Config'Last and then not Channel.Stopped loop
          declare
             Stop : constant Natural :=
@@ -719,6 +1015,9 @@ package body Mail_Filing is
             if Line = "A" then
                Finish;
                Begun := True;
+            elsif Line'Length > 2 and then Line (Line'First) = 'R' then
+               Reorg_Groups := Natural'Value (Field (Line, 2));
+               Reorg_Run := To_Unbounded_String (Field (Line, 3));
             elsif Line'Length > 2 and then Line (Line'First) = 'M' then
                Move_Allowed := Line (Line'Last) = '1';
             elsif Line'Length > 2 and then Line (Line'First) = 'F' then

@@ -27,13 +27,20 @@ package Mail_Filing is
    --    I, folder               its In, whose read messages stay there;
    --    J, folder               its junk mailbox;
    --    C, folder, id, path     a message to file, once the account's map
-   --                            has learnt what is in its mailboxes.
+   --                            has learnt what is in its mailboxes;
+   --    R, groups, run          instead of filing (first, for the whole
+   --                            request): the messages of the F mailboxes
+   --                            gathered into that many groups, by the map
+   --                            alone. The plan is kept by the run's name:
+   --                            the same run asked again gives it back.
    --  The worker must be idle (Poll's Running 0): a request waits otherwise.
    procedure Start (Config : System.Address; Len : int)
    with Export, Convention => C, External_Name => "gd_filing_start";
 
    --  Whole lines: "= folder id target" to move a message, "? folder id" for
-   --  one left where it is, "+ count" messages learnt, "! text" a problem.
+   --  one left where it is, "+ count" messages learnt, "! text" a problem;
+   --  for R, "N group name" for each group, then "> folder file group" for
+   --  each message that goes into one, the file's name without its flags.
    function Poll (Buf : System.Address; Cap : int; Running : out int) return int
    with Export, Convention => C, External_Name => "gd_filing_poll";
 
