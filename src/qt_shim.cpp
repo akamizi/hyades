@@ -6364,21 +6364,20 @@ class Interface {
         }
       }
       if (was == "check" && state == "fetch") {
-        if (!QSettings("Hyades", "Hyades").contains("reorg/old")) {
-          // First seen by this check: its mailboxes are now in the tree.
-          const int here = reorgAccount();
-          QStringList old;
-          if (here >= 0)
-            for (int b : reorgBoxes(here)) old << placeOf(b);
-          QSettings("Hyades", "Hyades").setValue("reorg/old", old);
-          logf("reorganize: %d mailboxes", int(old.size()));
-        }
+        // Only now is every mailbox the server has in the tree.
+        const int here = reorgAccount();
+        QStringList old;
+        if (here >= 0)
+          for (int b : reorgBoxes(here)) old << placeOf(b);
+        QSettings("Hyades", "Hyades").setValue("reorg/old", old);
+        logf("reorganize: %d mailboxes", int(old.size()));
         reorgSet("plan");
       } else if (was == "check" && state == "flush") {
         reorgSet("delete");
       } else if (was == "plan") {
         reorgNamed();
-        reorgSet("create");
+        // None to move: all of them are, and may wait here for the server.
+        reorgSet(reorg_moves_.isEmpty() ? "flush" : "create");
       } else if (was == "create" && reorgBox(reorg_making_) < 0) {
         reorgStop("the mailbox " + reorg_making_ + " did not come from the server");
       }
@@ -6390,13 +6389,6 @@ class Interface {
 
     QSettings o("Hyades", "Hyades");
     if (state == "fetch") {
-      if (!o.contains("reorg/old") && account >= 0) {
-        QStringList old;
-        for (int b : reorgBoxes(account)) old << placeOf(b);
-        o.setValue("reorg/old", old);
-        logf("reorganize: %d mailboxes of %s", int(old.size()),
-             qPrintable(folders[account].name));
-      }
       say("Reorganizing: fetching all of " + o.value("reorg/account").toString() +
           "'s mailboxes...");
       reorgCheck();
