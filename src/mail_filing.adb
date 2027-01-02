@@ -1,4 +1,3 @@
-with Ada.Characters.Handling;
 with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Directories;
@@ -15,6 +14,7 @@ with GNAT.SHA1;
 with Mail_Folders;
 with Mail_Junk;
 with Mail_Log;
+with Mail_Names;
 with Mail_Som;
 with Mail_Verdict;
 
@@ -48,9 +48,6 @@ package body Mail_Filing is
 
    function Model_Path (In_Path : String) return String is
      (Dir_Of (In_Path) & "/model");
-
-   function Lower (S : String) return String renames
-     Ada.Characters.Handling.To_Lower;
 
    function Trimmed (S : String) return String is
      (Ada.Strings.Fixed.Trim (S, Ada.Strings.Both));
@@ -798,28 +795,6 @@ package body Mail_Filing is
    Most_Groups  : constant := 50;
    Most_Reorg   : constant := 30_000;        -- messages, beyond: a stable part
 
-   --  A name fit for a mailbox: letters, digits, spaces and dashes, the
-   --  first letter capital, at most 40 bytes.
-   function Box_Name (Words : String) return String is
-      R : Unbounded_String;
-   begin
-      for C of Words loop
-         if C in 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | ' ' | '-' | '_'
-           or else Character'Pos (C) >= 128
-         then
-            Append (R, C);
-         end if;
-      end loop;
-      declare
-         S : String := Trimmed (To_String (R));
-      begin
-         if S'Length > 0 and then S (S'First) in 'a' .. 'z' then
-            S (S'First) := Character'Val (Character'Pos (S (S'First)) - 32);
-         end if;
-         return S (S'First .. S'First - 1 + Natural'Min (S'Length, 40));
-      end;
-   end Box_Name;
-
    --  Every message of the account's filing mailboxes gathered into groups
    --  by the map alone, where they are now left aside. Lines out: "N group
    --  name" for each group, then "> folder file group" for each message,
@@ -1013,21 +988,22 @@ package body Mail_Filing is
                      end if;
                      declare
                         Base : constant String :=
-                          (if Length (Name) > 0 then Box_Name (To_String (Name)) else "");
+                          Mail_Names.Box_Name (To_String (Name));
                         Pick : Unbounded_String :=
                           To_Unbounded_String
                             (if Base = "" then "Group" & Group'Image else Base);
                      begin
-                        if Used.Contains (Lower (To_String (Pick)))
+                        if Used.Contains (Mail_Names.Lower (To_String (Pick)))
                           and then Length (Best (3)) > 0
                         then
                            Pick := To_Unbounded_String
-                             (Box_Name (To_String (Pick) & " " & To_String (Best (3))));
+                             (Mail_Names.Box_Name
+                                (To_String (Pick) & " " & To_String (Best (3))));
                         end if;
-                        if Used.Contains (Lower (To_String (Pick))) then
+                        if Used.Contains (Mail_Names.Lower (To_String (Pick))) then
                            Append (Pick, Group'Image);
                         end if;
-                        Used.Include (Lower (To_String (Pick)), "");
+                        Used.Include (Mail_Names.Lower (To_String (Pick)), "");
                         Names.Include (Trimmed (Group'Image), To_String (Pick));
                      end;
                   end;

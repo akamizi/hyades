@@ -13,6 +13,7 @@ with Interfaces;
 with GNAT.OS_Lib;
 
 with Mail_Header;
+with Mail_Names;
 with Mail_Mime;
 
 package body Mail_Som is
@@ -1177,10 +1178,12 @@ package body Mail_Som is
       Result : Unbounded_String := To_Unbounded_String (" ");
 
       procedure Take (Word : String) is
-         W      : constant String := Lower (Word);
+         W      : constant String := Mail_Names.Lower (Word);
          Digits_In : Natural := 0;
       begin
-         if W'Length < 3 or else W'Length > 30 then
+         if W'Length < 3 or else W'Length > 30
+           or else not Mail_Names.Readable (W)
+         then
             return;
          end if;
          for C of W loop
@@ -1231,7 +1234,7 @@ package body Mail_Som is
       --  The sender's domain, the label before the top level: "github".
       declare
          A       : constant String :=
-           Lower (Trimmed (Mail_Header.Address (Field ("from"))));
+           Trimmed (Mail_Header.Address (Field ("from")));
          At_Sign : constant Natural := Ada.Strings.Fixed.Index (A, "@");
       begin
          if At_Sign > 0 and then At_Sign < A'Last then
@@ -1254,7 +1257,7 @@ package body Mail_Som is
       end;
       --  The list's name, its first label: "<drone-builds.example.org>".
       declare
-         List  : constant String := Lower (Trimmed (Field ("list-id")));
+         List  : constant String := Trimmed (Field ("list-id"));
          Open  : constant Natural := Ada.Strings.Fixed.Index (List, "<");
          First : constant Positive := (if Open = 0 then List'First else Open + 1);
       begin

@@ -7,6 +7,7 @@ with Ada.Directories;
 with Ada.Streams.Stream_IO;
 with Ada.Text_IO; use Ada.Text_IO;
 
+with Mail_Names;
 with Mail_Som; use Mail_Som;
 
 procedure Som_Test is
@@ -174,6 +175,38 @@ begin
    begin
       Expect (W = "vollbio drone-builds success stabbypossum build release",
               "the words to name a group by: " & W);
+   end;
+   --  Letters outside ASCII, as UTF-8: lowered whole, never cut, and what is
+   --  not UTF-8 names nothing.
+   declare
+      E_Grave   : constant String := Character'Val (16#C3#) & Character'Val (16#A8#);
+      A_Grave   : constant String := Character'Val (16#C3#) & Character'Val (16#A0#);
+      Big_A     : constant String := Character'Val (16#C3#) & Character'Val (16#80#);
+      Broken    : constant String := "caff" & Character'Val (16#E8#);
+      Nine      : constant String := "qualit" & A_Grave & " ";
+      W         : constant String := Name_Words
+        ("From: a@citt" & A_Grave & ".it" & LF
+         & "Subject: CITT" & Big_A & " caff" & E_Grave & LF & LF);
+   begin
+      Expect (Mail_Names.Lower ("CITT" & Big_A) = "citt" & A_Grave, "an accent lowered");
+      Expect (Mail_Names.Lower ("citt" & A_Grave) = "citt" & A_Grave, "one lower already");
+      Expect (Mail_Names.Readable ("citt" & A_Grave), "UTF-8 readable");
+      Expect (not Mail_Names.Readable (Broken), "Latin-1 not readable as UTF-8");
+      Expect (Mail_Names.Lower ("C" & Broken) = "c" & Broken, "nor changed but for ASCII");
+      Expect (W = "citt" & A_Grave & " caff" & E_Grave, "accented words to name by: " & W);
+      Expect (Name_Words ("From: a@" & Broken & ".it" & LF & LF) = "caff" & E_Grave,
+              "a Latin-1 address read as such");
+      Expect (Name_Words ("List-Id: <" & Broken & ".x.org>" & LF & LF) = "",
+              "a word that is not UTF-8 left out");
+      Expect (Mail_Names.Box_Name ("citt" & A_Grave & " caff" & E_Grave)
+              = "Citt" & A_Grave & " caff" & E_Grave, "a mailbox's name");
+      Expect (Mail_Names.Box_Name (A_Grave & "b") = Big_A & "b", "its first letter capital");
+      --  Nine bytes each: the fortieth is the first half of an accent.
+      Expect (Mail_Names.Box_Name ("aaaaa " & Nine & Nine & Nine & "qualit" & A_Grave)
+              = "Aaaaa " & Nine & Nine & Nine & "qualit", "cut between letters");
+      Expect (Mail_Names.Box_Name ("a/b: (c) " & E_Grave & "!") = "Ab c " & E_Grave,
+              "signs left out");
+      Expect (Mail_Names.Box_Name ("!?") = "", "nothing but signs");
    end;
 
    if Failed > 0 then
