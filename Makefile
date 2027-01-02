@@ -16,7 +16,7 @@ RPM_DEPS := gcc-gnat gprbuild gcc-c++ make rpm-build binutils qt6-qtbase-devel \
 	libetpan-devel gpgme-devel libcurl-devel gnutls-devel libxml2-devel hunspell-devel \
 	jansson-devel
 
-.PHONY: all check prove run clean desktop deps deb rpm-deps rpm appimage appimage-deps package-deb package-rpm package-appimage
+.PHONY: all check check-reorg prove run clean desktop deps deb rpm-deps rpm appimage appimage-deps package-deb package-rpm package-appimage
 
 QT_INCLUDE ?= /usr/include/$(MULTIARCH)/qt6
 
@@ -76,6 +76,12 @@ check:
 	# python3 and openssl.
 	$(GPRBUILD) -P tests/mail_test.gpr -j$(JOBS) -p -q
 	python3 tests/mail_test.py obj/mail_test/mail_test
+
+# The reorganization from end to end, a few minutes: the program itself
+# against a server of its own. Not in check: it needs user namespaces, gpg
+# and openssl.
+check-reorg: all
+	python3 tests/reorg_test.py bin/hyades
 
 # The SPARK proof of the units marked SPARK_Mode. It needs gnatprove on PATH
 # and nothing else: the standalone FSF tarball of alire-project/GNAT-FSF-builds

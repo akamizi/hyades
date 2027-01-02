@@ -6135,7 +6135,8 @@ class Interface {
   //   plan    the groups, the plan kept by Mail_Filing under the run's name;
   //   create  the new mailboxes, one server operation at a time;
   //   move    each message into its group's mailbox, a journal of it kept;
-  //   flush   a check, which carries the moves to the server;
+  //   flush   a check, which carries the moves to the server. The newest
+  //           messages go last, after a flush of the others (reorgRound);
   //   delete  each old mailbox, only if the server says it is empty and
   //           nothing of ours waits for it (DELETE-EMPTY in mail_imap.adb):
   //           one that is not stays, with what it holds.
@@ -6373,9 +6374,15 @@ class Interface {
         logf("reorganize: %d mailboxes", int(old.size()));
         reorgSet("plan");
       } else if (was == "check" && state == "flush") {
-        reorgSet("delete");
+        QSettings o("Hyades", "Hyades");
+        const bool later = o.value("reorg/later").toBool();
+        // Later goes last: stopped in between, a round too many is no harm.
+        if (later) o.setValue("reorg/rest", true);
+        reorgSet(later ? "plan" : "delete");  // the plan again: what is left
+        o.setValue("reorg/later", false);
       } else if (was == "plan") {
         reorgNamed();
+        reorgRound();
         // None to move: all of them are, and may wait here for the server.
         reorgSet(reorg_moves_.isEmpty() ? "flush" : "create");
       } else if (was == "create" && reorgBox(reorg_making_) < 0) {
@@ -6510,6 +6517,26 @@ class Interface {
     for (int i = 0; i < groups.size() && i < names.size(); ++i)
       reorg_targets_[groups[i].toInt()] = names[i];
     logf("reorganize: %s", qPrintable(names.join(", ")));
+  }
+
+  // Which of the moves planned are for now. The server numbers the messages
+  // of a mailbox as they come, and a check keeps here the last of them, as
+  // many as the account says: so the newest of each group go by themselves,
+  // once the server has the others. Stopped between the two, the plan asked
+  // again gives what is left, and reorg/later tells that the others still
+  // wait to be flushed.
+  void reorgRound() {
+    QSettings o("Hyades", "Hyades");
+    const int keep = accounts_[reorgRow()].last;
+    if (keep <= 0 || o.value("reorg/rest").toBool()) return;
+    QHash<int, int> left;
+    for (const ReorgMove &m : reorg_moves_) ++left[m.group];
+    QList<ReorgMove> older;  // the plan has the oldest first
+    for (const ReorgMove &m : reorg_moves_)
+      if (left[m.group]-- > keep) older << m;
+    if (older.isEmpty() && !o.value("reorg/later").toBool()) return;
+    o.setValue("reorg/later", true);
+    reorg_moves_ = older;
   }
 
   // A few hundred moves a tick, so that the window stays alive.
