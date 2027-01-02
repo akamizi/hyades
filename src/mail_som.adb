@@ -458,6 +458,122 @@ package body Mail_Som is
       return Right;
    end Held_Right;
 
+   --  The map laid out over the messages Learn picks of V: a hexagonal grid
+   --  of about 10 sqrt(N) neurons, at least Least and at most Max_Neurons,
+   --  W wide, each neuron a message at first, then the batch SOM. Labels
+   --  are left to the caller. False when stopped.
+   function Lay_Out
+     (M : in out Model; V : Vec_Array; Learn : Order; Least : Positive;
+      Stopped : not null access function return Boolean) return Boolean
+   is
+      Learn_Count : constant Natural := Learn'Length;
+   begin
+      declare
+         Want : constant Positive := Positive'Max
+           (Least, Natural'Min
+              (Max_Neurons,
+               Natural (10.0 * Sqrt (Float (Learn_Count)))));
+         W : constant Positive := Positive (Float'Ceiling (Sqrt (Float (Want))));
+         H : constant Positive := (Want + W - 1) / W;
+         Count : constant Positive := W * H;
+         X, Y  : Float_Array (1 .. Count);
+         Sum   : Float_Access := new Float_Array (1 .. Count * Dim);
+         Acc   : Float_Array (1 .. Dim);
+         Hits  : Natural_Array (1 .. Count);
+         Sigma_Start : constant Float := Float'Max (1.0, Float (Positive'Max (W, H)) / 2.0);
+         Sigma_End   : constant Float := 0.7;
+
+         function Near (J, B : Positive; Sigma : Float) return Float is
+            D2 : constant Float := (X (J) - X (B)) ** 2 + (Y (J) - Y (B)) ** 2;
+         begin
+            return Exp (-D2 / (2.0 * Sigma * Sigma));
+         end Near;
+      begin
+         M.Neurons := Count;
+         M.Proto := new Float_Array (1 .. Count * Dim);
+         M.Norm := new Float_Array (1 .. Count);
+         M.Label := new Natural_Array (1 .. Count);
+         for J in 1 .. Count loop
+            X (J) := Float ((J - 1) mod W)
+              + (if ((J - 1) / W) mod 2 = 1 then 0.5 else 0.0);
+            Y (J) := Float ((J - 1) / W) * 0.866_025;
+         end loop;
+
+         --  At first each neuron is a message, spread over them.
+         M.Proto.all := [others => 0.0];
+         for J in 1 .. Count loop
+            declare
+               S    : constant Vec_Access :=
+                 V (Learn (((J - 1) * Learn_Count) / Count mod Learn_Count + 1));
+               Base : constant Natural := (J - 1) * Dim;
+            begin
+               for K in 1 .. S.Length loop
+                  M.Proto (Base + 1 + S.Idx (K)) := S.Val (K);
+               end loop;
+               Renorm (M, J);
+            end;
+         end loop;
+
+         --  The batch SOM.
+         for E in 1 .. Epochs loop
+            if Stopped.all then
+               Free_Floats (Sum);
+               return False;
+            end if;
+            declare
+               Sigma : constant Float := Sigma_Start
+                 * (Sigma_End / Sigma_Start) ** (Float (E - 1) / Float (Epochs - 1));
+               Best  : Natural;
+               Cos   : Float;
+            begin
+               Sum.all := [others => 0.0];
+               Hits := [others => 0];
+               for K of Learn loop
+                  Nearest (M, V (K).all, Best, Cos);
+                  Hits (Best) := Hits (Best) + 1;
+                  declare
+                     Base : constant Natural := (Best - 1) * Dim;
+                  begin
+                     for I in 1 .. V (K).Length loop
+                        Sum (Base + 1 + V (K).Idx (I)) :=
+                          Sum (Base + 1 + V (K).Idx (I)) + V (K).Val (I);
+                     end loop;
+                  end;
+               end loop;
+               for J in 1 .. Count loop
+                  declare
+                     Den : Float := 0.0;
+                  begin
+                     Acc := [others => 0.0];
+                     for B in 1 .. Count loop
+                        if Hits (B) > 0 then
+                           declare
+                              H    : constant Float := Near (J, B, Sigma);
+                              Base : constant Natural := (B - 1) * Dim;
+                           begin
+                              if H >= 1.0E-3 then
+                                 for I in 1 .. Dim loop
+                                    Acc (I) := Acc (I) + H * Sum (Base + I);
+                                 end loop;
+                                 Den := Den + H * Float (Hits (B));
+                              end if;
+                           end;
+                        end if;
+                     end loop;
+                     if Den > 0.0 then
+                        M.Proto ((J - 1) * Dim + 1 .. J * Dim) :=
+                          [for I in 1 .. Dim => Acc (I) / Den];
+                        Renorm (M, J);
+                     end if;
+                  end;
+               end loop;
+            end;
+         end loop;
+         Free_Floats (Sum);
+         return True;
+      end;
+   end Lay_Out;
+
    function Train
      (Samples : Sample_Array; Classes : Positive; Junk : Natural;
       Stopped : not null access function return Boolean)
@@ -516,110 +632,12 @@ package body Mail_Som is
             end if;
          end loop;
 
-         --  The grid: about 10 sqrt(N) neurons, at most Max_Neurons, hexagonal,
-         --  W wide.
+         if not Lay_Out (M.all, V, Learn, 2 * Classes, Stopped) then
+            return Give_Up;
+         end if;
          declare
-            Want : constant Positive := Positive'Max
-              (2 * Classes, Natural'Min
-                 (Max_Neurons,
-                  Natural (10.0 * Sqrt (Float (Learn_Count)))));
-            W : constant Positive := Positive (Float'Ceiling (Sqrt (Float (Want))));
-            H : constant Positive := (Want + W - 1) / W;
-            Count : constant Positive := W * H;
-            X, Y  : Float_Array (1 .. Count);
-            Sum   : Float_Access := new Float_Array (1 .. Count * Dim);
-            Acc   : Float_Array (1 .. Dim);
-            Hits  : Natural_Array (1 .. Count);
-            Sigma_Start : constant Float := Float'Max (1.0, Float (Positive'Max (W, H)) / 2.0);
-            Sigma_End   : constant Float := 0.7;
-
-            function Near (J, B : Positive; Sigma : Float) return Float is
-               D2 : constant Float := (X (J) - X (B)) ** 2 + (Y (J) - Y (B)) ** 2;
-            begin
-               return Exp (-D2 / (2.0 * Sigma * Sigma));
-            end Near;
+            Count : constant Positive := M.Neurons;
          begin
-            M.Neurons := Count;
-            M.Proto := new Float_Array (1 .. Count * Dim);
-            M.Norm := new Float_Array (1 .. Count);
-            M.Label := new Natural_Array (1 .. Count);
-            for J in 1 .. Count loop
-               X (J) := Float ((J - 1) mod W)
-                 + (if ((J - 1) / W) mod 2 = 1 then 0.5 else 0.0);
-               Y (J) := Float ((J - 1) / W) * 0.866_025;
-            end loop;
-
-            --  At first each neuron is a message, spread over them.
-            M.Proto.all := [others => 0.0];
-            for J in 1 .. Count loop
-               declare
-                  S    : constant Vec_Access :=
-                    V (Learn (((J - 1) * Learn_Count) / Count mod Learn_Count + 1));
-                  Base : constant Natural := (J - 1) * Dim;
-               begin
-                  for K in 1 .. S.Length loop
-                     M.Proto (Base + 1 + S.Idx (K)) := S.Val (K);
-                  end loop;
-                  Renorm (M.all, J);
-               end;
-            end loop;
-
-            --  The batch SOM.
-            for E in 1 .. Epochs loop
-               if Stopped.all then
-                  Free_Floats (Sum);
-                  return Give_Up;
-               end if;
-               declare
-                  Sigma : constant Float := Sigma_Start
-                    * (Sigma_End / Sigma_Start) ** (Float (E - 1) / Float (Epochs - 1));
-                  Best  : Natural;
-                  Cos   : Float;
-               begin
-                  Sum.all := [others => 0.0];
-                  Hits := [others => 0];
-                  for K of Learn loop
-                     Nearest (M.all, V (K).all, Best, Cos);
-                     Hits (Best) := Hits (Best) + 1;
-                     declare
-                        Base : constant Natural := (Best - 1) * Dim;
-                     begin
-                        for I in 1 .. V (K).Length loop
-                           Sum (Base + 1 + V (K).Idx (I)) :=
-                             Sum (Base + 1 + V (K).Idx (I)) + V (K).Val (I);
-                        end loop;
-                     end;
-                  end loop;
-                  for J in 1 .. Count loop
-                     declare
-                        Den : Float := 0.0;
-                     begin
-                        Acc := [others => 0.0];
-                        for B in 1 .. Count loop
-                           if Hits (B) > 0 then
-                              declare
-                                 H    : constant Float := Near (J, B, Sigma);
-                                 Base : constant Natural := (B - 1) * Dim;
-                              begin
-                                 if H >= 1.0E-3 then
-                                    for I in 1 .. Dim loop
-                                       Acc (I) := Acc (I) + H * Sum (Base + I);
-                                    end loop;
-                                    Den := Den + H * Float (Hits (B));
-                                 end if;
-                              end;
-                           end if;
-                        end loop;
-                        if Den > 0.0 then
-                           M.Proto ((J - 1) * Dim + 1 .. J * Dim) :=
-                             [for I in 1 .. Dim => Acc (I) / Den];
-                           Renorm (M.all, J);
-                        end if;
-                     end;
-                  end loop;
-               end;
-            end loop;
-            Free_Floats (Sum);
 
             --  Each neuron takes the class of the Voters messages nearest to
             --  it, weighted by how near: what the neuron is, not where it
@@ -879,6 +897,383 @@ package body Mail_Som is
          Free (M);
          raise;
    end Train;
+
+   ----------------
+   -- Clustering --
+   ----------------
+
+   function Cluster
+     (Data : Data_Array; Groups : Positive;
+      Stopped : not null access function return Boolean) return Group_Array
+   is
+      N      : constant Natural := Data'Length;
+      Result : Group_Array (Data'Range) := [others => 0];
+      M      : Model_Access := new Model;
+      Df     : array (Slot) of Natural := [others => 0];
+      V      : Vec_Array (1 .. N);
+      Learn  : Order (1 .. N);
+
+      procedure Clean_Up is
+      begin
+         for X of V loop
+            Free_Vec (X);
+         end loop;
+         Free (M);
+      end Clean_Up;
+   begin
+      if N < 2 then
+         Clean_Up;
+         return Result;
+      end if;
+      for C of Data loop
+         for F of C.all loop
+            Df (F.Index) := Df (F.Index) + 1;
+         end loop;
+      end loop;
+      M.Idf := new Float_Array (1 .. Dim);
+      for I in 0 .. Dim - 1 loop
+         M.Idf (I + 1) := Log (Float (N + 1) / Float (Df (I) + 1)) + 1.0;
+      end loop;
+      for K in 1 .. N loop
+         V (K) := Vectorize (M.Idf.all, Data (Data'First + K - 1).all);
+         Learn (K) := K;
+      end loop;
+      if not Lay_Out (M.all, V, Learn, 2 * Groups, Stopped) then
+         Clean_Up;
+         return Result;
+      end if;
+
+      declare
+         Count : constant Positive := M.Neurons;
+         Bmu   : Natural_Array (1 .. N);
+         Hits  : Natural_Array (1 .. Count) := [others => 0];
+         Used  : Natural := 0;
+      begin
+         for K in 1 .. N loop
+            declare
+               Best : Natural;
+               Cos  : Float;
+            begin
+               Nearest (M.all, V (K).all, Best, Cos);
+               Bmu (K) := Best;
+               Hits (Best) := Hits (Best) + 1;
+            end;
+         end loop;
+         for H of Hits loop
+            if H > 0 then
+               Used := Used + 1;
+            end if;
+         end loop;
+
+         --  Spherical k-means over the neurons that have messages, each
+         --  weighing as many as it has: the groups follow the mail, not the
+         --  grid's empty corners.
+         declare
+            G      : constant Positive := Positive'Min (Groups, Used);
+            Cent   : Float_Array (1 .. G * Dim) := [others => 0.0];
+            C_Norm : Float_Array (1 .. G) := [others => 0.0];
+            Owner  : Natural_Array (1 .. Count) := [others => 0];
+            Chosen : Natural_Array (1 .. G) := [others => 0];
+
+            --  The cosine of neuron J to centroid C.
+            function Cos_To (J, C : Positive) return Float is
+               JB  : constant Natural := (J - 1) * Dim;
+               CB  : constant Natural := (C - 1) * Dim;
+               Dot : Float := 0.0;
+            begin
+               if M.Norm (J) <= 0.0 or else C_Norm (C) <= 0.0 then
+                  return -1.0;
+               end if;
+               for I in 1 .. Dim loop
+                  Dot := Dot + M.Proto (JB + I) * Cent (CB + I);
+               end loop;
+               return Dot / (M.Norm (J) * C_Norm (C));
+            end Cos_To;
+
+            --  The cosine between neurons A and B.
+            function Cos_Of (A, B : Positive) return Float is
+               AB  : constant Natural := (A - 1) * Dim;
+               BB  : constant Natural := (B - 1) * Dim;
+               Dot : Float := 0.0;
+            begin
+               if M.Norm (A) <= 0.0 or else M.Norm (B) <= 0.0 then
+                  return -1.0;
+               end if;
+               for I in 1 .. Dim loop
+                  Dot := Dot + M.Proto (AB + I) * M.Proto (BB + I);
+               end loop;
+               return Dot / (M.Norm (A) * M.Norm (B));
+            end Cos_Of;
+
+            procedure Set_Centroid (C, J : Positive) is
+            begin
+               for I in 1 .. Dim loop
+                  Cent ((C - 1) * Dim + I) := M.Proto ((J - 1) * Dim + I);
+               end loop;
+               C_Norm (C) := M.Norm (J);
+            end Set_Centroid;
+         begin
+            --  The seeds, the same every time: the busiest neuron, then each
+            --  time the one whose messages are farthest from every seed.
+            for C in 1 .. G loop
+               declare
+                  Pick : Natural := 0;
+                  Top  : Float := -1.0;
+               begin
+                  for J in 1 .. Count loop
+                     if Hits (J) > 0
+                       and then (for all P of Chosen (1 .. C - 1) => P /= J)
+                     then
+                        declare
+                           Near_Cos : Float := -1.0;
+                           Score    : Float;
+                        begin
+                           for P of Chosen (1 .. C - 1) loop
+                              Near_Cos := Float'Max (Near_Cos, Cos_Of (J, P));
+                           end loop;
+                           Score := (if C = 1 then Float (Hits (J))
+                                     else Float (Hits (J)) * (1.0 - Near_Cos));
+                           if Score > Top then
+                              Top := Score;
+                              Pick := J;
+                           end if;
+                        end;
+                     end if;
+                  end loop;
+                  Chosen (C) := Pick;
+                  Set_Centroid (C, Pick);
+               end;
+            end loop;
+
+            for Round in 1 .. 50 loop
+               exit when Stopped.all;
+               declare
+                  Changed : Boolean := False;
+               begin
+                  for J in 1 .. Count loop
+                     if Hits (J) > 0 then
+                        declare
+                           Best : Positive := 1;
+                           Top  : Float := -2.0;
+                           C_J  : Float;
+                        begin
+                           for C in 1 .. G loop
+                              C_J := Cos_To (J, C);
+                              if C_J > Top then
+                                 Top := C_J;
+                                 Best := C;
+                              end if;
+                           end loop;
+                           if Owner (J) /= Best then
+                              Owner (J) := Best;
+                              Changed := True;
+                           end if;
+                        end;
+                     end if;
+                  end loop;
+                  exit when not Changed and then Round > 1;
+                  Cent := [others => 0.0];
+                  for J in 1 .. Count loop
+                     if Hits (J) > 0 and then M.Norm (J) > 0.0 then
+                        declare
+                           W  : constant Float := Float (Hits (J)) / M.Norm (J);
+                           CB : constant Natural := (Owner (J) - 1) * Dim;
+                           JB : constant Natural := (J - 1) * Dim;
+                        begin
+                           for I in 1 .. Dim loop
+                              Cent (CB + I) := Cent (CB + I) + W * M.Proto (JB + I);
+                           end loop;
+                        end;
+                     end if;
+                  end loop;
+                  for C in 1 .. G loop
+                     declare
+                        Sum : Float := 0.0;
+                     begin
+                        for I in (C - 1) * Dim + 1 .. C * Dim loop
+                           Sum := Sum + Cent (I) * Cent (I);
+                        end loop;
+                        C_Norm (C) := Sqrt (Sum);
+                        if Sum <= 0.0 then
+                           --  Emptied: it keeps its seed.
+                           Set_Centroid (C, Chosen (C));
+                        end if;
+                     end;
+                  end loop;
+               end;
+            end loop;
+            if Stopped.all then
+               Clean_Up;
+               return Result;
+            end if;
+
+            --  The groups numbered by size, the largest first, empty ones
+            --  left out.
+            declare
+               Size   : Natural_Array (1 .. G) := [others => 0];
+               Number : Natural_Array (1 .. G) := [others => 0];
+               Next   : Natural := 0;
+            begin
+               for K in 1 .. N loop
+                  Size (Owner (Bmu (K))) := Size (Owner (Bmu (K))) + 1;
+               end loop;
+               loop
+                  declare
+                     Pick : Natural := 0;
+                  begin
+                     for C in 1 .. G loop
+                        if Number (C) = 0 and then Size (C) > 0
+                          and then (Pick = 0 or else Size (C) > Size (Pick))
+                        then
+                           Pick := C;
+                        end if;
+                     end loop;
+                     exit when Pick = 0;
+                     Next := Next + 1;
+                     Number (Pick) := Next;
+                  end;
+               end loop;
+               for K in 1 .. N loop
+                  Result (Data'First + K - 1) := Number (Owner (Bmu (K)));
+               end loop;
+            end;
+         end;
+      end;
+      Clean_Up;
+      return Result;
+   exception
+      when others =>
+         Clean_Up;
+         raise;
+   end Cluster;
+
+   --  Words no group should be named after.
+   Common : constant array (Positive range <>) of access constant String :=
+     [new String'("your"), new String'("with"), new String'("from"),
+      new String'("this"), new String'("that"), new String'("have"),
+      new String'("been"), new String'("will"), new String'("here"),
+      new String'("about"), new String'("there"), new String'("what"),
+      new String'("della"), new String'("delle"), new String'("degli"),
+      new String'("alla"), new String'("nella"), new String'("sono"),
+      new String'("come"), new String'("anche"), new String'("questo"),
+      new String'("oder"), new String'("nicht"), new String'("eine"),
+      new String'("einer"), new String'("ihre"), new String'("sich"),
+      new String'("wird"), new String'("sind"), new String'("haben"),
+      new String'("fuer"), new String'("mail"), new String'("email"),
+      new String'("e-mail"), new String'("gmail"), new String'("googlemail"),
+      new String'("noreply"), new String'("no-reply"), new String'("info"),
+      new String'("news"), new String'("fwd"), new String'("re"),
+      new String'("und"), new String'("the"), new String'("and"),
+      new String'("for"), new String'("per"), new String'("con"),
+      new String'("mit"), new String'("von"), new String'("der"),
+      new String'("die"), new String'("das"), new String'("den"),
+      new String'("dem"), new String'("des"), new String'("ein"),
+      new String'("you"), new String'("are"), new String'("new"),
+      new String'("not"), new String'("non"), new String'("una"),
+      new String'("del"), new String'("dei"), new String'("les"),
+      new String'("pour"), new String'("sur")];
+
+   function Name_Words (Raw : String) return String is
+      Result : Unbounded_String := To_Unbounded_String (" ");
+
+      procedure Take (Word : String) is
+         W      : constant String := Lower (Word);
+         Digits_In : Natural := 0;
+      begin
+         if W'Length < 3 or else W'Length > 30 then
+            return;
+         end if;
+         for C of W loop
+            if C in '0' .. '9' then
+               Digits_In := Digits_In + 1;
+            end if;
+         end loop;
+         if Digits_In > 0 then
+            return;  -- numbers, dates, ids: nothing to name a group by
+         end if;
+         for C of Common loop
+            if C.all = W then
+               return;
+            end if;
+         end loop;
+         if Ada.Strings.Fixed.Index (To_String (Result), " " & W & " ") = 0 then
+            Append (Result, W & " ");
+         end if;
+      end Take;
+
+      --  Each word of Text, Least letters at least.
+      procedure Take_Words (Text : String; Least : Positive) is
+         I : Natural := Text'First;
+      begin
+         while I <= Text'Last loop
+            if Word_Char (Text (I)) then
+               declare
+                  First : constant Positive := I;
+               begin
+                  while I <= Text'Last
+                    and then (Word_Char (Text (I)) or else Text (I) = '-')
+                  loop
+                     I := I + 1;
+                  end loop;
+                  if I - First >= Least then
+                     Take (Text (First .. I - 1));
+                  end if;
+               end;
+            else
+               I := I + 1;
+            end if;
+         end loop;
+      end Take_Words;
+
+      function Field (Name : String) return String is
+        (Mail_Header.Field (Raw, Name));
+   begin
+      --  The sender's domain, the label before the top level: "github".
+      declare
+         A       : constant String :=
+           Lower (Trimmed (Mail_Header.Address (Field ("from"))));
+         At_Sign : constant Natural := Ada.Strings.Fixed.Index (A, "@");
+      begin
+         if At_Sign > 0 and then At_Sign < A'Last then
+            declare
+               Domain   : constant String := A (At_Sign + 1 .. A'Last);
+               Last_Dot : constant Natural :=
+                 Ada.Strings.Fixed.Index (Domain, ".", Ada.Strings.Backward);
+               Cut      : constant Natural :=
+                 (if Last_Dot > Domain'First
+                  then Ada.Strings.Fixed.Index
+                    (Domain (Domain'First .. Last_Dot - 1), ".", Ada.Strings.Backward)
+                  else 0);
+            begin
+               if Last_Dot > Domain'First then
+                  Take (Domain ((if Cut = 0 then Domain'First else Cut + 1)
+                                .. Last_Dot - 1));
+               end if;
+            end;
+         end if;
+      end;
+      --  The list's name, its first label: "<drone-builds.example.org>".
+      declare
+         List  : constant String := Lower (Trimmed (Field ("list-id")));
+         Open  : constant Natural := Ada.Strings.Fixed.Index (List, "<");
+         First : constant Positive := (if Open = 0 then List'First else Open + 1);
+      begin
+         if List /= "" and then First <= List'Last then
+            declare
+               Dot : constant Natural :=
+                 Ada.Strings.Fixed.Index (List (First .. List'Last), ".");
+            begin
+               Take ((if Dot = 0 then List (First .. List'Last)
+                      else List (First .. Dot - 1)));
+            end;
+         end if;
+      end;
+      Take_Words (Mail_Header.Decode_Words (Field ("subject")), 4);
+      return Trimmed (To_String (Result));
+   exception
+      when others =>
+         return Trimmed (To_String (Result));
+   end Name_Words;
 
    function Class_Count (M : Model) return Natural is (M.Classes);
    function Trained_Count (M : Model) return Natural is (M.Trained);

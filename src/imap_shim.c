@@ -931,6 +931,40 @@ char *gd_imap_lsub(gd_imap *s, char *why, size_t cap) {
   return text;
 }
 
+/* How many messages a mailbox holds on the server, by STATUS: it is not
+   selected, so that it can be deleted next. Returns 1, or 0. */
+int gd_imap_count(gd_imap *s, const char *mailbox, unsigned *count, char *why,
+                  size_t cap) {
+  struct mailimap_status_att_list *wanted = mailimap_status_att_list_new_empty();
+  struct mailimap_mailbox_data_status *status = NULL;
+  clistiter *at;
+  int result, found = 0;
+
+  if (wanted == NULL) return 0;
+  mailimap_status_att_list_add(wanted, MAILIMAP_STATUS_ATT_MESSAGES);
+  result = mailimap_status(s->imap, mailbox, wanted, &status);
+  mailimap_status_att_list_free(wanted);
+  if (result != MAILIMAP_NO_ERROR) {
+    say_imap(s, "STATUS", result, why, cap);
+    return 0;
+  }
+  if (status != NULL && status->st_info_list != NULL)
+    for (at = clist_begin(status->st_info_list); at != NULL; at = clist_next(at)) {
+      struct mailimap_status_info *info = clist_content(at);
+
+      if (info->st_att == MAILIMAP_STATUS_ATT_MESSAGES) {
+        *count = info->st_value;
+        found = 1;
+      }
+    }
+  if (status != NULL) mailimap_mailbox_data_status_free(status);
+  if (!found) {
+    snprintf(why, cap, "STATUS: no message count for %s", mailbox);
+    return 0;
+  }
+  return 1;
+}
+
 /* Makes a mailbox on the server. Returns 1, or 0. */
 int gd_imap_create(gd_imap *s, const char *mailbox, char *why, size_t cap) {
   int result = mailimap_create(s->imap, mailbox);

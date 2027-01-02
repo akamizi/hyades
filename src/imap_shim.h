@@ -40,6 +40,7 @@ int gd_imap_delete(gd_imap *session, const char *mailbox, char *why, size_t cap)
 int gd_imap_subscribe(gd_imap *session, const char *mailbox, int on, char *why, size_t cap);
 char *gd_imap_lsub(gd_imap *session, char *why, size_t cap);
 int gd_imap_create(gd_imap *session, const char *mailbox, char *why, size_t cap);
+int gd_imap_count(gd_imap *session, const char *mailbox, unsigned *count, char *why, size_t cap);
 char *gd_imap_uids(gd_imap *session, unsigned limit, char *why, size_t cap);
 /* The whole message; does not set \Seen. */
 char *gd_imap_body(gd_imap *session, unsigned uid, size_t *length, char *why,

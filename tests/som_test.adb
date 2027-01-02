@@ -141,6 +141,41 @@ begin
    Free (Again);
    Ada.Directories.Delete_File (Path);
 
+   --  Without labels: the three topics come back as three groups, each whole.
+   declare
+      Data   : Data_Array (Samples'Range);
+      Groups : Group_Array (Samples'Range);
+   begin
+      for I in Samples'Range loop
+         Data (I) := Samples (I).Data;
+      end loop;
+      Groups := Cluster (Data, 3, Never'Access);
+      Expect ((for all G of Groups => G in 1 .. 3), "every message in a group");
+      for T in Topic loop
+         declare
+            First : constant Positive := Topic'Pos (T) * Per_Topic + 1;
+         begin
+            Expect ((for all I in First .. First + Per_Topic - 1 =>
+                       Groups (I) = Groups (First)),
+                    "a topic kept whole: " & T'Image);
+         end;
+      end loop;
+      Expect (Groups (1) /= Groups (Per_Topic + 1)
+              and then Groups (1) /= Groups (2 * Per_Topic + 1)
+              and then Groups (Per_Topic + 1) /= Groups (2 * Per_Topic + 1),
+              "the topics apart");
+      Expect (Cluster (Data (1 .. 1), 3, Never'Access) = [0], "one message, no group");
+   end;
+   declare
+      W : constant String := Name_Words
+        ("From: Builds <ci@build.vollbio.de>" & LF
+         & "List-Id: Drone <drone-builds.example.org>" & LF
+         & "Subject: Re: [success] Stabbypossum build 386 for the release" & LF & LF);
+   begin
+      Expect (W = "vollbio drone-builds success stabbypossum build release",
+              "the words to name a group by: " & W);
+   end;
+
    if Failed > 0 then
       Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
    else
