@@ -861,6 +861,18 @@ class Filing:
                 raise RuntimeError(line)
         return learnt, [where[n + 2] for n in range(len(paths))]
 
+    def reorganize(self, groups, run):
+        """(names by group, [(file, group)] in the order they come)"""
+        done = subprocess.run(
+            [PROGRAM, "reorganize", str(groups), run], capture_output=True,
+            text=True, timeout=600, env=dict(os.environ, HOME=self.root,
+                                             HYADES_MAIL=self.root + "/Mail"))
+        cells = [line.split("\t") for line in done.stdout.splitlines()[3:] if line]
+        if done.returncode or {c[0] for c in cells} - {"N", ">"}:
+            raise RuntimeError((done.stdout + done.stderr)[-500:])
+        return ({c[1]: c[2] for c in cells if c[0] == "N"},
+                [(c[2], c[3]) for c in cells if c[0] == ">"])
+
     def file(self, name):
         found, = glob.glob(f"{self.root}/.local/share/Hyades/som/*/{name}")
         return found
@@ -955,6 +967,34 @@ def test_filing_same_id():
            "Alpha" not in where and where.count("Beta") >= 3, where)
 
 
+def test_reorganize():
+    home = Filing(6, each=0)
+    when = {}           # file: its date, in hours
+    hours = list(range(150))
+    home.random.shuffle(hours)
+    for n, hour in enumerate(hours):
+        kind = home.BOXES[n % 3]
+        text = home.mail(kind)
+        if hour:        # the oldest has no date at all
+            text = f"Date: {email.utils.formatdate(1.7e9 + 3600 * hour)}\n" + text
+        # Old mailboxes of no kind: it is the mail that tells.
+        path = home.put(home.BOXES[home.random.randrange(3)], text)
+        when[os.path.basename(path).split(":")[0]] = (hour, kind, path)
+    names, plan = home.reorganize(3, "one")
+    expect("reorganize: every message has a group, and each group a name",
+           len(plan) == 150 and {g for _, g in plan} == set(names), (names, len(plan)))
+    expect("reorganize: a group is of one kind of mail",
+           len({(when[f][1], g) for f, g in plan}) == 3, names)
+    expect("reorganize: the messages come from the oldest to the newest",
+           [when[f][0] for f, _ in plan] == list(range(150)),
+           [when[f][0] for f, _ in plan])
+    for file, _ in plan[:70]:
+        os.remove(when[file][2])
+    again = home.reorganize(3, "one")
+    expect("reorganize: asked again, the same for what is left",
+           again == (names, plan[70:]), again)
+
+
 def one(test):
     try:
         test()
@@ -983,7 +1023,7 @@ try:
                  lambda: test_roles(asked=False), lambda: test_roles(asked=True),
                  test_roles_unselectable, test_roles_refused,
                  test_filing_unknown, test_filing_retrained, test_filing_same_id,
-                 test_filing_small, test_filing_two_accounts,
+                 test_filing_small, test_filing_two_accounts, test_reorganize,
                  lambda: test_filing_corrected("Beta"),
                  lambda: test_filing_corrected("INBOX"))))
 finally:

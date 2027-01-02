@@ -18,6 +18,7 @@
 --                          its In filed: into Alpha, Beta or Gamma;
 --                          their numbers come first; the mail of
 --                          Bcc, if there is any, is learnt too
+--    reorganize <n> <run>  the mail of Alpha, Beta and Gamma in n groups
 
 with Ada.Command_Line;      use Ada.Command_Line;
 with Ada.Directories;
@@ -126,7 +127,8 @@ procedure Mail_Test is
       end loop;
    end Send;
 
-   procedure Filing is
+   --  Plan: the groups and the run's name, or "" to file.
+   procedure Filing (Plan : String := "") is
       function Number (Mailbox : String; Account : String := "Acc") return String is
          Path : constant String :=
            Ada.Environment_Variables.Value ("HYADES_MAIL")
@@ -155,18 +157,21 @@ procedure Mail_Test is
                  & "F" & Tab & Number ("Alpha", Account) & LF
                  & "F" & Tab & Number ("Beta", Account) & LF
                  & "F" & Tab & Number ("Gamma", Account) & LF
-                 & "I" & Tab & Number ("INBOX", Account) & LF
-                 & "J" & Tab & Number ("Junk", Account) & LF);
+                 & "I" & Tab & Number ("INBOX", Account) & LF);
+         if Plan = "" then
+            Append (Config, "J" & Tab & Number ("Junk", Account) & LF);
+         end if;
       end Learn;
    begin
-      Append (Config, "M" & Tab & "1" & LF);
+      Append (Config, (if Plan = "" then "M" & Tab & "1" & LF
+                       else "R" & Tab & Plan & LF));
       if Ada.Directories.Exists
         (Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Bcc")
       then
          Learn ("Bcc");
       end if;
       Learn ("Acc");
-      for K in 2 .. Argument_Count loop
+      for K in 2 .. (if Plan = "" then Argument_Count else 1) loop
          Append (Config, "C" & Tab & Number ("INBOX") & Tab & K'Image & Tab
                  & Argument (K) & LF);
       end loop;
@@ -256,6 +261,8 @@ begin
       Put_Line (Mail_Pgp.Decrypted (Contents (Argument (2)).all));
    elsif Action = "filing" then
       Filing;
+   elsif Action = "reorganize" then
+      Filing (Plan => Argument (2) & Tab & Argument (3));
    elsif Action = "roles" then
       Roles;
    elsif Action = "send" then

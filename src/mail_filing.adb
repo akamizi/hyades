@@ -1,5 +1,6 @@
 with Ada.Containers.Indefinite_Hashed_Maps;
 with Ada.Containers.Indefinite_Vectors;
+with Ada.Containers.Vectors;
 with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Exceptions;
@@ -12,6 +13,7 @@ with GNAT.OS_Lib; use GNAT.OS_Lib;
 with GNAT.SHA1;
 
 with Mail_Folders;
+with Mail_Header;
 with Mail_Junk;
 with Mail_Log;
 with Mail_Names;
@@ -797,8 +799,8 @@ package body Mail_Filing is
 
    --  Every message of the account's filing mailboxes gathered into groups
    --  by the map alone, where they are now left aside. Lines out: "N group
-   --  name" for each group, then "> folder file group" for each message,
-   --  the file's name without its flags.
+   --  name" for each group, then "> folder file group" for each message, the
+   --  oldest first by its Date, the file's name without its flags.
    --  The plan stays in the account's directory, named by the run: asked
    --  again (the program stopped meanwhile), the same groups come back, each
    --  message by its key; one the plan does not know stays where it is.
@@ -1035,18 +1037,43 @@ package body Mail_Filing is
       for C in Names.Iterate loop
          Channel.Put ("N" & Tab & Text_Maps.Key (C) & Tab & Clean (Text_Maps.Element (C)));
       end loop;
-      for M of Messages loop
-         exit when Channel.Stopped;
-         declare
-            Key : constant String := To_String (M.Key);
-            P   : constant String := To_String (M.Path);
-         begin
-            if Plan.Contains (Key) then
-               Channel.Put (">" & Tab & Folder_Of (P) & Tab & Base_Of (File_Of (P))
-                            & Tab & Plan (Key));
+      declare
+         type Line is record
+            Minutes : Long_Long_Integer := 0;
+            Text    : Unbounded_String;
+         end record;
+         function Older (L, R : Line) return Boolean is (L.Minutes < R.Minutes);
+         package Line_Vectors is new Ada.Containers.Vectors (Positive, Line);
+         package By_Date is new Line_Vectors.Generic_Sorting (Older);
+         Lines : Line_Vectors.Vector;
+      begin
+         for M of Messages loop
+            if Channel.Stopped then
+               return;
             end if;
-         end;
-      end loop;
+            declare
+               Key  : constant String := To_String (M.Key);
+               P    : constant String := To_String (M.Path);
+               L    : Line;
+               Text : String (1 .. 40);
+               Last : Natural;
+            begin
+               if Plan.Contains (Key) then
+                  Mail_Header.Parse_Date
+                    (Mail_Header.Field (Read_File (P, 64 * 1024), "date"),
+                     L.Minutes, Text, Last);
+                  L.Text := To_Unbounded_String
+                    (">" & Tab & Folder_Of (P) & Tab & Base_Of (File_Of (P))
+                     & Tab & Plan (Key));
+                  Lines.Append (L);
+               end if;
+            end;
+         end loop;
+         By_Date.Sort (Lines);
+         for L of Lines loop
+            Channel.Put (To_String (L.Text));
+         end loop;
+      end;
    end Reorganize;
 
    procedure Work (Config : String) is
