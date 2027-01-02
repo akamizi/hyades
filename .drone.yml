@@ -191,6 +191,43 @@ steps:
       - cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
       - python3 -I tools/publish_release.py "$${T}" dist
 
+  # The build's outcome by mail, as stabbypossum's: after everything, whether
+  # it went well or not. Needs the secrets SMTP_HOST, SMTP_PORT,
+  # SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM and SMTP_TO; a mail that cannot
+  # go does not fail the build.
+  - name: notify-email
+    depends_on: [publish]
+    image: drillster/drone-email
+    failure: ignore
+    when:
+      status:
+        - success
+        - failure
+    settings:
+      host:
+        from_secret: SMTP_HOST
+      port:
+        from_secret: SMTP_PORT
+      username:
+        from_secret: SMTP_USERNAME
+      password:
+        from_secret: SMTP_PASSWORD
+      from:
+        from_secret: SMTP_FROM
+      recipients:
+        from_secret: SMTP_TO
+      recipients_only: true
+      subject: >
+        [{{ build.status }}] grumpydove #{{ build.number }} {{ build.tag }}
+      body: >
+        Result: {{ build.status }}
+
+        Commit: {{ build.commit }}
+
+        Tag: {{ build.tag }}
+
+        Build log: {{ build.link }}
+
 volumes:
   - name: docker-sock
     host:
