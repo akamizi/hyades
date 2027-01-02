@@ -738,9 +738,13 @@ def test_roles(asked):
     """The server says which mailbox is which, whatever they are called."""
     kind = "roles when asked" if asked else "roles"
     server = Server(INBOX=box(7, 1, 2), Trash=box(2), Sent=box(3), Junk=box(4),
-                    Bin=box(5), Posted=box(6), Rubbish=box(8), Plain=box(9))
+                    Bin=box(5), Posted=box(6), Rubbish=box(8), Plain=box(9),
+                    Old=box(10), Every=box(11), Starred=box(12), Notes=box(13),
+                    Begun=box(14))
     server.roles = {"Bin": "\\HasNoChildren \\Trash", "Posted": "\\sent",
-                    "Rubbish": "\\Junk"}
+                    "Rubbish": "\\Junk", "Old": "\\Archive", "Every": "\\All",
+                    "Starred": "\\Flagged", "Notes": "\\Important",
+                    "Begun": "\\Drafts"}
     server.roles_asked = asked
     home = Home(server)
     home.run("sent", "Subject: s\r\n\r\nhi\r\n")
@@ -757,7 +761,9 @@ def test_roles(asked):
            len(server.boxes["Bin"][1]) == 1 and not server.boxes["Trash"][1], text)
     text = home.run("roles")
     expect(f"{kind}: the windows know them",
-           text == "Bin trash\nPosted sent\nRubbish junk\n", text)
+           sorted(text.splitlines()) == [
+               "Begun apart", "Bin trash", "Every apart", "Notes apart", "Old apart",
+               "Posted sent", "Rubbish junk", "Starred apart"], text)
     server.roles = {"Plain": "\\Trash"}
     home.check()
     text = home.run("roles")

@@ -5,7 +5,6 @@ with Ada.Directories;
 with Ada.Environment_Variables;
 with Ada.Exceptions;
 with Ada.Strings.Fixed;
-with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 
 with Mail_Log;
 
@@ -415,6 +414,8 @@ package body Mail_Folders is
               elsif Dirs.Exists (Box & Role_File ("sent")) then 1
               elsif Dirs.Exists (Box & Role_File ("junk")) then 2
               elsif Dirs.Exists (Box & Role_File ("trash")) then 3
+              elsif (for some Role of Roles_Apart =>
+                       Dirs.Exists (Box & Role_File (To_String (Role)))) then 4
               else 0);
    end Role_Of;
 

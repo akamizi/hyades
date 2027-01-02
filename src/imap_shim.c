@@ -26,9 +26,11 @@
    clients do: a balancer may send a connection to a backend that is gone. */
 enum { NETWORK_SECONDS = 60, HELLO_SECONDS = 15, TRIES = 3 };
 
-/* The SPECIAL-USE attributes (RFC 6154) that Hyades has a use for. */
-enum { ROLES = 3 };
-static const char *const role_names[ROLES] = {"trash", "sent", "junk"};
+/* The SPECIAL-USE attributes (RFC 6154) that Hyades has a use for: the first
+   NEEDED are worth asking for, the others only say what to leave alone. */
+enum { ROLES = 8, NEEDED = 3 };
+static const char *const role_names[ROLES] = {
+  "trash", "sent", "junk", "drafts", "archive", "all", "flagged", "important"};
 
 struct gd_imap {
   mailimap *imap;
@@ -433,7 +435,7 @@ char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
   clistiter *at;
   size_t used = 0, room = 4096;
   char *text = malloc(room);
-  int result;
+  int result, i, known = 0;
 
   if (text == NULL) return NULL;
   text[0] = '\0';
@@ -453,8 +455,8 @@ char *gd_imap_list(gd_imap *s, char *why, size_t cap) {
            box->mb_name);
   }
   mailimap_list_result_free(found);
-  if (s->roles[0] == NULL && s->roles[1] == NULL && s->roles[2] == NULL)
-    ask_roles(s);
+  for (i = 0; i < NEEDED; i++) known += s->roles[i] != NULL;
+  if (known == 0) ask_roles(s);
   return text;
 }
 

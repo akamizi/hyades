@@ -2354,6 +2354,10 @@ package body Mail_Imap is
                Mark_Role (Base, List, "trash", Trash);
                Mark_Role (Base, List, "sent", Sent);
                Mark_Role (Base, List, "junk", Junk);
+               for Role of Mail_Folders.Roles_Apart loop
+                  Mark_Role (Base, List, To_String (Role),
+                             Mail_Imap.Role (S, To_String (Role)));
+               end loop;
                D_Boxes := Us (Ada.Calendar.Clock - T_Tmp);
                if Length (Make_Op) = 0 and then not Channel.Stopped then
                   T_Tmp := Ada.Calendar.Clock;

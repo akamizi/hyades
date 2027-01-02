@@ -194,9 +194,9 @@ procedure Mail_Test is
    procedure Roles is
       Prefix : constant String :=
         Ada.Environment_Variables.Value ("HYADES_MAIL") & "/Acc/";
-      Names  : constant array (int range 1 .. 3) of Unbounded_String :=
+      Names  : constant array (int range 1 .. 4) of Unbounded_String :=
         [To_Unbounded_String ("sent"), To_Unbounded_String ("junk"),
-         To_Unbounded_String ("trash")];
+         To_Unbounded_String ("trash"), To_Unbounded_String ("apart")];
    begin
       for I in int range 0 .. 100 loop
          declare

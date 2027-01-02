@@ -3,6 +3,7 @@
 --  account. A folder keeps its number for as long as the program runs; the
 --  order of the tree is apart from it.
 
+with Ada.Strings.Unbounded; use Ada.Strings.Unbounded;
 with Interfaces.C; use Interfaces.C;
 with System;
 
@@ -46,12 +47,20 @@ package Mail_Folders is
    with Convention => C;
 
    --  What the last check found the mailbox to be on its account's server:
-   --  0 nothing special, 1 the sent mail, 2 the junk, 3 the trash.
+   --  0 nothing special, 1 the sent mail, 2 the junk, 3 the trash, 4 one of
+   --  Roles_Apart.
    function Role_Of (Folder : int) return int
    with Convention => C;
 
+   --  The roles of mailboxes that are not there for what their mail is about.
+   type Role_Names is array (Positive range <>) of Unbounded_String;
+   Roles_Apart : constant Role_Names :=
+     [To_Unbounded_String ("drafts"), To_Unbounded_String ("archive"),
+      To_Unbounded_String ("all"), To_Unbounded_String ("flagged"),
+      To_Unbounded_String ("important")];
+
    --  The empty file that marks a mailbox's directory with its role: "sent",
-   --  "junk" or "trash". Mail_Imap keeps it.
+   --  "junk", "trash" or one of Roles_Apart. Mail_Imap keeps it.
    function Role_File (Role : String) return String;
 
    --  An account's folder as "persona<TAB>place", the place relative to the

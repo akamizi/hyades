@@ -710,7 +710,8 @@ struct Folder {
 };
 
 // What Mail_Folders.Role_Of says of a mailbox on an account's server.
-enum { RoleSent = 1, RoleJunk = 2, RoleTrash = 3 };
+// RoleApart: drafts, archive, all, flagged or important.
+enum { RoleSent = 1, RoleJunk = 2, RoleTrash = 3, RoleApart = 4 };
 
 QList<Folder> folders;  // by number, which never changes while running
 QList<int> shown;       // the numbers in the order of the tree
@@ -6044,7 +6045,9 @@ class Interface {
         hiding = folders[i].depth;
         continue;
       }
-      if (cb_.has_box(i) && cb_.role_of(i) == 0 && !special.contains(name.toLower()))
+      const int role = cb_.role_of(i);
+      if (cb_.has_box(i) && (role == 0 || role == RoleApart) &&
+          !special.contains(name.toLower()))
         boxes << i;
     }
     return boxes;
@@ -6123,8 +6126,8 @@ class Interface {
   // ------- Reorganization: an account's mailboxes made anew by the map -------
   //
   // Tools > Filters > Reorganize at Next Start: at the next start, and by
-  // itself, the account's filing mailboxes (those filingBoxes gives: not In,
-  // Sent, Junk, Trash...) are emptied into as many new ones as asked, whose
+  // itself, the account's mailboxes (those reorgBoxes gives: not In, Sent,
+  // Junk, Trash, Archive...) are emptied into as many new ones as asked, whose
   // groups and names the map finds alone (Mail_Filing, request R), and then
   // deleted. One step after another, each only once the one before is done,
   // the state in the settings under reorg/, so that a stop anywhere resumes:
@@ -6137,6 +6140,27 @@ class Interface {
   //           nothing of ours waits for it (DELETE-EMPTY in mail_imap.adb):
   //           one that is not stays, with what it holds.
   // Filing waits meanwhile; junk on arrival goes on.
+
+  // The mailboxes made anew: those mail is filed into, but the archives, by
+  // their role or name and with all they hold: what is in them was put away.
+  QList<int> reorgBoxes(int account) {
+    static const QStringList archives{
+        "archive", "archives", "archived", "archivio", "archivi", "archiv",
+        "all mail", "tutti i messaggi", "alle nachrichten"};
+    const QList<int> filed = filingBoxes(account);
+    QList<int> boxes;
+    const int at = shown.indexOf(account);
+    int hiding = -1;  // the depth of an archive
+    for (int k = at + 1; at >= 0 && k < shown.size() && folders[shown[k]].depth > 0; ++k) {
+      const int i = shown[k];
+      if (hiding >= 0 && folders[i].depth > hiding) continue;
+      hiding = cb_.role_of(i) == RoleApart || archives.contains(folders[i].name.toLower())
+                   ? folders[i].depth
+                   : -1;
+      if (hiding < 0 && filed.contains(i)) boxes << i;
+    }
+    return boxes;
+  }
 
   struct ReorgMove {
     int folder;
@@ -6222,7 +6246,7 @@ class Interface {
     }
     QStringList names;
     for (int i : shown)
-      if (folders[i].depth == 0 && filingBoxes(i).size() >= 2) names << folders[i].name;
+      if (folders[i].depth == 0 && reorgBoxes(i).size() >= 2) names << folders[i].name;
     if (names.isEmpty()) {
       say("No account has two mailboxes to reorganize");
       return;
@@ -6236,8 +6260,8 @@ class Interface {
     const int count = QInputDialog::getInt(
         &window_, "Reorganize at Next Start",
         "At the next start, the mail of " + account +
-            "'s mailboxes (not In, Sent, Junk, Trash, Drafts) goes into this many "
-            "new mailboxes, grouped and named by the filters' map; the old ones "
+            "'s mailboxes (not In, Sent, Junk, Trash, Drafts, Archive) goes into this "
+            "many new mailboxes, grouped and named by the filters' map; the old ones "
             "are then deleted, on the server too, once it holds nothing in them.\n\n"
             "New mailboxes:",
         7, 2, 30, 1, &ok);
@@ -6345,7 +6369,7 @@ class Interface {
           const int here = reorgAccount();
           QStringList old;
           if (here >= 0)
-            for (int b : filingBoxes(here)) old << placeOf(b);
+            for (int b : reorgBoxes(here)) old << placeOf(b);
           QSettings("Hyades", "Hyades").setValue("reorg/old", old);
           logf("reorganize: %d mailboxes", int(old.size()));
         }
@@ -6368,7 +6392,7 @@ class Interface {
     if (state == "fetch") {
       if (!o.contains("reorg/old") && account >= 0) {
         QStringList old;
-        for (int b : filingBoxes(account)) old << placeOf(b);
+        for (int b : reorgBoxes(account)) old << placeOf(b);
         o.setValue("reorg/old", old);
         logf("reorganize: %d mailboxes of %s", int(old.size()),
              qPrintable(folders[account].name));

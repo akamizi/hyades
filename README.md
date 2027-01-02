@@ -270,8 +270,10 @@ mail into that many groups by what it is about and who sends it, the
 mailboxes it is in left aside, and names each group after the words most
 its own: a sender's domain, a list, words of the subjects. It then makes a
 mailbox for each group at the top of the account, moves the messages into
-them, carries the moves to the server and deletes the old mailboxes. In,
-Sent, Drafts, Junk and Trash are not touched. An old mailbox is deleted
+them,
+carries the moves to the server and deletes the old mailboxes. In, Sent,
+Drafts, Junk and Trash are not touched, nor is an archive, by its name or
+by what the server says of it, with all it holds. An old mailbox is deleted
 only if the server says it is empty and nothing of Hyades' own still
 waits for it; otherwise it stays, with what it holds, and the end of the
 reorganization says so. Filing waits until it is over; a stop midway
