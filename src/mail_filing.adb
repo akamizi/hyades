@@ -793,7 +793,7 @@ package body Mail_Filing is
    Reorg_Groups : Natural := 0;             -- asked for, 0: filing
    Reorg_Run    : Unbounded_String;          -- the run's name, for its plan
    Most_Groups  : constant := 50;
-   Most_Reorg   : constant := 30_000;        -- messages, beyond: a stable part
+   Most_Reorg   : constant := 30_000;        -- messages that lay the map out
 
    --  Every message of the account's filing mailboxes gathered into groups
    --  by the map alone, where they are now left aside. Lines out: "N group
@@ -862,20 +862,14 @@ package body Mail_Filing is
          Plan.Clear;
          Names.Clear;
          declare
-            Total  : constant Natural := Natural (Messages.Length);
-            Chosen : Message_Vectors.Vector;
+            Total : constant Natural := Natural (Messages.Length);
          begin
-            for M of Messages loop
-               if Taken (To_String (M.Key), Total, Most_Reorg) then
-                  Chosen.Append (M);
-               end if;
-            end loop;
-            if Natural (Chosen.Length) < 2 * Reorg_Groups then
+            if Total < 2 * Reorg_Groups then
                Problem ("reorganization: too few messages," & Total'Image);
                return;
             end if;
             declare
-               Data   : Mail_Som.Data_Array (1 .. Natural (Chosen.Length));
+               Data   : Mail_Som.Data_Array (1 .. Total);
                Groups : Mail_Som.Group_Array (Data'Range);
                G      : constant Positive := Positive'Min (Reorg_Groups, Most_Groups);
                Size   : array (1 .. Most_Groups) of Natural := [others => 0];
@@ -888,13 +882,17 @@ package body Mail_Filing is
                Used  : Text_Maps.Map;  -- names given, lower case
             begin
                for K in Data'Range loop
-                  Data (K) := Features_For (To_String (Chosen (K).Key),
-                                            To_String (Chosen (K).Path));
+                  if Channel.Stopped then
+                     Save_Caches;
+                     return;
+                  end if;
+                  Data (K) := Features_For (To_String (Messages (K).Key),
+                                            To_String (Messages (K).Path));
                end loop;
                Save_Caches;
                Mail_Log.Write ("reorganize:" & Data'Length'Image & " messages into"
                                & G'Image & " groups");
-               Groups := Mail_Som.Cluster (Data, G, Stopped'Access);
+               Groups := Mail_Som.Cluster (Data, G, Stopped'Access, Most_Reorg);
                if Channel.Stopped then
                   return;
                end if;
@@ -908,7 +906,7 @@ package body Mail_Filing is
                   declare
                      Group : constant Natural := Groups (K);
                      Raw   : constant String :=
-                       Read_File (To_String (Chosen (K).Path), 64 * 1024);
+                       Read_File (To_String (Messages (K).Path), 64 * 1024);
                      W     : constant String := Mail_Som.Name_Words (Raw);
                      I     : Positive := W'First;
                   begin
@@ -1015,8 +1013,8 @@ package body Mail_Filing is
                end loop;
                for K in Data'Range loop
                   if Groups (K) > 0 then
-                     Plan.Include (To_String (Chosen (K).Key), Trimmed (Groups (K)'Image));
-                     Append (Text, To_String (Chosen (K).Key) & Tab
+                     Plan.Include (To_String (Messages (K).Key), Trimmed (Groups (K)'Image));
+                     Append (Text, To_String (Messages (K).Key) & Tab
                              & Trimmed (Groups (K)'Image) & LF);
                   end if;
                end loop;

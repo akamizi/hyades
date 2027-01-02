@@ -905,14 +905,21 @@ package body Mail_Som is
 
    function Cluster
      (Data : Data_Array; Groups : Positive;
-      Stopped : not null access function return Boolean) return Group_Array
+      Stopped : not null access function return Boolean;
+      Most : Positive := Positive'Last) return Group_Array
    is
       N      : constant Natural := Data'Length;
       Result : Group_Array (Data'Range) := [others => 0];
       M      : Model_Access := new Model;
       Df     : array (Slot) of Natural := [others => 0];
-      V      : Vec_Array (1 .. N);
-      Learn  : Order (1 .. N);
+      L      : constant Natural := Natural'Min (N, Most);
+      V      : Vec_Array (1 .. L);  -- those that lay the map out
+      Learn  : Order (1 .. L);
+
+      --  The message that is the K-th of them, evenly spread over Data.
+      function Spread (K : Positive) return Positive is
+        (Data'First + Natural (Long_Long_Integer (K - 1) * Long_Long_Integer (N)
+                               / Long_Long_Integer (L)));
 
       procedure Clean_Up is
       begin
@@ -935,8 +942,8 @@ package body Mail_Som is
       for I in 0 .. Dim - 1 loop
          M.Idf (I + 1) := Log (Float (N + 1) / Float (Df (I) + 1)) + 1.0;
       end loop;
-      for K in 1 .. N loop
-         V (K) := Vectorize (M.Idf.all, Data (Data'First + K - 1).all);
+      for K in 1 .. L loop
+         V (K) := Vectorize (M.Idf.all, Data (Spread (K)).all);
          Learn (K) := K;
       end loop;
       if not Lay_Out (M.all, V, Learn, 2 * Groups, Stopped) then
@@ -952,10 +959,13 @@ package body Mail_Som is
       begin
          for K in 1 .. N loop
             declare
+               X    : Vec_Access :=
+                 Vectorize (M.Idf.all, Data (Data'First + K - 1).all);
                Best : Natural;
                Cos  : Float;
             begin
-               Nearest (M.all, V (K).all, Best, Cos);
+               Nearest (M.all, X.all, Best, Cos);
+               Free_Vec (X);
                Bmu (K) := Best;
                Hits (Best) := Hits (Best) + 1;
             end;

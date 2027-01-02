@@ -165,6 +165,19 @@ begin
               and then Groups (1) /= Groups (2 * Per_Topic + 1)
               and then Groups (Per_Topic + 1) /= Groups (2 * Per_Topic + 1),
               "the topics apart");
+      --  Laid out by one message in four, the others join the nearest.
+      Groups := Cluster (Data, 3, Never'Access, Most => 30);
+      Expect ((for all G of Groups => G in 1 .. 3), "those beyond the limit in a group");
+      for T in Topic loop
+         declare
+            First : constant Positive := Topic'Pos (T) * Per_Topic + 1;
+         begin
+            Expect ((for all I in Samples'Range =>
+                       (Groups (I) = Groups (First))
+                         = (I in First .. First + Per_Topic - 1)),
+                    "their topic's: " & T'Image);
+         end;
+      end loop;
       Expect (Cluster (Data (1 .. 1), 3, Never'Access) = [0], "one message, no group");
    end;
    declare

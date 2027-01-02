@@ -106,10 +106,13 @@ package Mail_Som is
    --  into at most Groups groups by spherical k-means on their prototypes,
    --  each weighing as many messages as it is nearest to. A message's group
    --  is its nearest neuron's, 1 for the largest group and so on; all 0
-   --  when stopped or with fewer than two messages.
+   --  when stopped or with fewer than two messages. Beyond Most messages,
+   --  as many spread evenly over Data lay the map out, and every other one
+   --  joins the group of the neuron nearest to it.
    function Cluster
      (Data : Data_Array; Groups : Positive;
-      Stopped : not null access function return Boolean) return Group_Array;
+      Stopped : not null access function return Boolean;
+      Most : Positive := Positive'Last) return Group_Array;
 
    --  The words a group of messages may be named after, each once, lower
    --  case, space-separated: the sender's domain without its top level, the
